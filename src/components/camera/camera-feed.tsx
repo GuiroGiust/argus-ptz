@@ -5,6 +5,7 @@ import {
   parseBinaryFrame,
   type FramePacket,
 } from "../../lib/frame-packet";
+import { jpegBytesForDecode } from "./jpeg-decode";
 import type { CameraConnectionStatus } from "../../lib/constants";
 import type { GridOverlay, MarginOverlay } from "../../stores/ui-store";
 import { useCameraCellSize } from "../../hooks/use-camera-cell-size";
@@ -138,12 +139,15 @@ export function CameraFeed({
     // Packed binary frames (004-B Option B) — not base64 JSON.
     const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
     let frameCount = 0;
+    // One JPEG decode at a time. createImageBitmap holds renderer memory until
+    // it settles; queueing every frame is what climbs private bytes.
+    let jpegDecodeBusy = false;
     decodeGenRef.current = 0;
     setHealth("connecting");
     setErrorMsg(null);
 
     channel.onmessage = (raw) => {
-      if (cancelled) return;
+      if (cancelled || jpegDecodeBusy) return;
 
       const packet = parseBinaryFrame(raw);
       if (!packet || packet.data.length === 0) return;
@@ -155,22 +159,30 @@ export function CameraFeed({
       frameCount++;
 
       if (packet.format === PixelFormat.Jpeg) {
+        jpegDecodeBusy = true;
         const gen = ++decodeGenRef.current;
-        // Copy into a fresh buffer so Blob owns stable memory (subarray views can detach).
-        const copy = new Uint8Array(packet.data.byteLength);
-        copy.set(packet.data);
-        const blob = new Blob([copy], { type: "image/jpeg" });
-        createImageBitmap(blob).then((bm) => {
-          // Drop stale async decodes — prevents ImageBitmap leak under load.
-          if (cancelled || gen !== decodeGenRef.current) {
-            bm.close();
-            return;
-          }
-          syncCanvasSize(bm.width, bm.height);
-          if (prevBitmapRef.current) prevBitmapRef.current.close();
-          prevBitmapRef.current = bm;
-          decodedBitmapRef.current = bm;
-        }).catch(() => {});
+        try {
+          const bytes = jpegBytesForDecode(raw, packet.data);
+          const blob = new Blob([bytes], { type: "image/jpeg" });
+          createImageBitmap(blob)
+            .then((bm) => {
+              // Drop stale async decodes — prevents ImageBitmap leak under load.
+              if (cancelled || gen !== decodeGenRef.current) {
+                bm.close();
+                return;
+              }
+              syncCanvasSize(bm.width, bm.height);
+              if (prevBitmapRef.current) prevBitmapRef.current.close();
+              prevBitmapRef.current = bm;
+              decodedBitmapRef.current = bm;
+            })
+            .catch(() => {})
+            .finally(() => {
+              jpegDecodeBusy = false;
+            });
+        } catch {
+          jpegDecodeBusy = false;
+        }
       }
 
       latestFrameRef.current = packet;
