@@ -10,6 +10,23 @@ pub fn needs_software_scale(fw: u32, fh: u32, dw: u32, dh: u32) -> bool {
     !(w_ok && h_ok)
 }
 
+/// Largest request that still pays for a capture-thread JPEG decode.
+/// Grid tiles and the default-window hero sit at or below this.
+/// Maximize steps (960×540, 1280×720) sit above it.
+const SMALL_CELL_MAX_W: u32 = 640;
+const SMALL_CELL_MAX_H: u32 = 480;
+
+/// Capture-thread JPEG decode + RGBA scale (B-034).
+///
+/// Small cells still scale when [`needs_software_scale`] is true (capture is
+/// more than 125% of the request). Larger requests stay MJPEG even then:
+/// a maximized hero (960×540 / 1280×720 against a 1080p capture) is still
+/// over that 125% line, and decoding it only grows the RGBA buffer on the
+/// shared capture thread and the tokio forwarder. The browser scales the JPEG.
+pub fn should_decode_scale(fw: u32, fh: u32, dw: u32, dh: u32) -> bool {
+    dw <= SMALL_CELL_MAX_W && dh <= SMALL_CELL_MAX_H && needs_software_scale(fw, fh, dw, dh)
+}
+
 /// Compute the largest even-dim (w, h) ≤ desired that fits inside `(fw, fh)`
 /// while preserving aspect. Never upscales.
 pub fn fit_inside(fw: u32, fh: u32, dw: u32, dh: u32) -> (u32, u32) {
@@ -81,6 +98,39 @@ mod tests {
     #[test]
     fn scale_threshold_zero_desired_noop() {
         assert!(!needs_software_scale(640, 480, 0, 0));
+        assert!(!should_decode_scale(640, 480, 0, 0));
+    }
+
+    #[test]
+    fn small_cell_downscale_still_decodes() {
+        // Thumbnail and grid / default-window hero.
+        assert!(should_decode_scale(1920, 1080, 320, 180));
+        assert!(should_decode_scale(1920, 1080, 640, 360));
+        assert!(should_decode_scale(1920, 1080, 640, 480));
+        assert!(should_decode_scale(1280, 720, 640, 360));
+        // Just over 125% on a small cell — same decision as needs_software_scale.
+        assert!(needs_software_scale(801, 450, 640, 360));
+        assert!(should_decode_scale(801, 450, 640, 360));
+        // Within 125% — passthrough, unchanged.
+        assert!(!needs_software_scale(800, 450, 640, 360));
+        assert!(!should_decode_scale(800, 450, 640, 360));
+    }
+
+    #[test]
+    fn maximize_hero_stays_mjpeg() {
+        // 1080p capture. These requests are still "capture > 125% of request"
+        // (960*1.25=1200, 1280*1.25=1600), which is why the old gate kept
+        // decoding. The cell grew; the capture did not. Passthrough.
+        assert!(needs_software_scale(1920, 1080, 960, 540));
+        assert!(!should_decode_scale(1920, 1080, 960, 540));
+        assert!(needs_software_scale(1920, 1080, 1280, 720));
+        assert!(!should_decode_scale(1920, 1080, 1280, 720));
+        // 720p capture, 1080p-maximize step. Old gate is on (1280 > 1200).
+        assert!(needs_software_scale(1280, 720, 960, 540));
+        assert!(!should_decode_scale(1280, 720, 960, 540));
+        // Request already within 125% of capture — passthrough as today.
+        assert!(!needs_software_scale(1920, 1080, 1920, 1080));
+        assert!(!should_decode_scale(1920, 1080, 1920, 1080));
     }
 
     // ── fit_inside ──

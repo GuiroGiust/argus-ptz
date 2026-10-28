@@ -1,6 +1,6 @@
 # Bug B-034 — Fullscreen/maximized mode causes FPS drops and controller command slowdown
 
-**Status:** open
+**Status:** fixed
 **Priority:** medium
 **Component:** `uvc_source` / `use-camera-cell-size` / `ptz_controller` / `input_service_windows`
 **Opened:** 2026-07-19
@@ -51,3 +51,15 @@ The app has no true "fullscreen" mode — only maximize (toggleMaximize). The ro
 5. **HID poller unaffected but reads stale** (`input_service_windows.rs:750-786`): The HID poller runs on a dedicated `std::thread` (not tokio), so it continues writing `joystick_values` at 50ms. But the PTZ loop reading those values may lag due to tokio starvation, creating the perception that controller commands are "slowing the whole app."
 
 6. **Self-recovery**: When the window is restored to windowed mode (default 1280x720), CPU usage drops, and the PTZ loop stop reduces lock contention, and short commands don't fully saturate the CPU — hence the "app recovers if the command is short" behavior.
+
+## Correction (2026-10-28)
+
+Step 2 above is inverted. `needs_software_scale` is a **downscale** gate: it is true when capture exceeds 125% of the request, and `fit_inside` / `scale_rgba` never upscale. Maximize does not flip that gate on.
+
+What maximize does change is the output size while the gate stays on. Capture stays at the mode opened at start (profile size, often 1920×1080). The hero request steps from about 640×360 (default window) to 960×540 (1080p maximize) or 1280×720 (1440p maximize). All three are still over the 125% line against 1080p, so every frame was still JPEG-decoded to RGBA, and the scaled buffer got larger (~0.9 MB → ~2.1 MB → ~3.7 MB). That decode and the larger copy run on the capture thread and the tokio frame forwarder, which is the same runtime as the PTZ loop. `ptz_controller` was not the source of the lag.
+
+The UI already caps the active hero at 1920×1080 and cannot see the captured size, so it cannot turn this path off by itself. A 1920×1080 request is the only hero step that already cleared the 125% gate.
+
+## Resolution (2026-10-28)
+
+`should_decode_scale` keeps the 125% test for small cells (request ≤640×480: thumbnail, grid, default-window hero) and leaves larger live targets on MJPEG passthrough. Maximize no longer decode-scales just because the hero cell grew. The browser scales the JPEG. No frontend change.

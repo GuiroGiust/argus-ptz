@@ -212,6 +212,8 @@ RGBA + `putImageData` path exists in the component for `PixelFormat.Rgba8` but U
 
 **Rationale:** Many cameras cannot open a true 320×180 mode; `Closest` may yield 640×360 or even 1280×720. Rather than abandon small-cell budgets, the software fallback kicks in only when needed. The `image` crate (jpeg-only feature) adds ~200 KB to the binary. The fallback is per-frame — no mode switching is needed.
 
+**Revision (B-034):** `needs_software_scale` stays the 125% test. The hot path uses `should_decode_scale`, which is that test **and** a small-cell cap (request ≤640×480). A maximized hero asks for 960×540 or 1280×720 while capture stays at the opened mode (often 1920×1080). That request is still over the 125% line, so the old gate kept decoding and emitted a larger RGBA frame (~0.9 MB at 640×360, ~2.1 MB at 960×540, ~3.7 MB at 1280×720) through the tokio forwarder. Those hero steps now stay MJPEG. The browser already draws JPEG with `createImageBitmap`. Thumbnail, grid, and the default-window 640×360 hero still decode-scale.
+
 ---
 
 ## 16. Frame Transport: Base64 Interim (004-4.6)
