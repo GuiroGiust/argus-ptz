@@ -540,7 +540,7 @@ pub fn apply_curve(input: f64, curve: CurveType, bezier: BezierParams) -> f64 {
 
 ### 7.1 Window & Layout
 
-- 1280×720 default, borderless (`decorations: false`), custom draggable title bar (`data-tauri-drag-region`).
+- 1280×720 default, borderless (`decorations: false`), custom draggable title bar. Header uses `data-tauri-drag-region="deep"` so the label and SVG icon drag; window controls use `data-tauri-drag-region="false"`. Capability `core:window:allow-start-dragging` is required (`core:window:default` does not include it). Double-click maximize is Tauri's drag script (`internal_toggle_maximize`).
 - Responsive via Tailwind breakpoints: `sm` (1280×720 compact) → `2xl` (3440×1440 ultrawide with right panel).
 - Layout modes: Single camera, 2×2 grid, 1+3 picture-in-picture, list view. Persisted in UiStore.
 - CSS Grid for camera area: `grid-cols-[auto-fill_minmax(360px,1fr)]`.
