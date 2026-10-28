@@ -1,6 +1,12 @@
 # Last Session Notes
 
-**Updated:** 2026-07-17
+**Updated:** 2026-10-28
+
+## B-035 second UVC camera (1080p60)
+
+On the GD-NITRO5, OBSBOT at **1080p60** plus a second camera fails with `0xC00D3704`. The same pair at **1080p30** works. Additional UVC captures now cap at 30 fps and the high-rate camera is asked to reopen at 30. A lone camera can still open at 60. See `docs/bugs/bug_B-035.md`.
+
+## Status (2026-07-17)
 
 ## Status
 

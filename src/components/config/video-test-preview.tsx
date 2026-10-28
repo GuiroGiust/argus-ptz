@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
 import { Channel } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useTauri } from "../../hooks/use-tauri";
+import { EVENTS } from "../../lib/constants";
 import { PixelFormat, parseBinaryFrame } from "../../lib/frame-packet";
 
 /** Config Test Video always uses thumbnail-class budget (US-004-5). */
@@ -85,8 +87,18 @@ export function VideoTestPreview({
     let cancelled = false;
     firstFrameRef.current = false;
     let decodeGen = 0;
+    let unlisten: (() => void) | undefined;
     const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
     onStatusRef.current?.("Opening device…", "info");
+
+    // Open can succeed while the first samples fail (second-camera 0xC00D3704).
+    void listen<{ camera_id: string; message: string }>(EVENTS.VIDEO_ERROR, (e) => {
+      if (cancelled || e.payload.camera_id !== "preview") return;
+      onStatusRef.current?.(e.payload.message || "Preview failed", "err");
+    }).then((u) => {
+      if (cancelled) u();
+      else unlisten = u;
+    });
 
     channel.onmessage = (raw) => {
       if (cancelled) return;
@@ -166,6 +178,7 @@ export function VideoTestPreview({
 
     return () => {
       cancelled = true;
+      unlisten?.();
       decodedBitmapRef.current = null;
       rgbaRef.current = null;
       if (prevBitmapRef.current) {
