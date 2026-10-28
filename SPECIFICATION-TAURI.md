@@ -351,6 +351,7 @@ impl TransportRegistry {
 - **Thumbnails:** fixed 320×180, 2 FPS max.
 - **Idle timeout:** 30s inactivity → thumbnail-only JPEG snapshot until reselected.
 - **Per-cell resolution negotiation:** `ResizeObserver` → `set_camera_desired_resolution` Tauri command.
+- **Windows UVC, multiple cameras (as-built, B-035):** Two UVC previews can stream together. A 1080p60 hardware decode plus a second camera can fail with `MF_E_HW_MFT_FAILED_START_STREAMING` (`0xC00D3704`); the same pair at 1080p30 works (GD-NITRO5). When another capture is already open above 30 fps, Argus caps UVC opens at 30 fps, asks that capture to reopen at 30, and retries. If that still fails, one `video-error` is emitted instead of repeated frame-error logs.
 
 ### 5.3 VideoSource Trait
 

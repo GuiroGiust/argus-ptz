@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution};
+use nokhwa::utils::{
+    CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
+};
 use nokhwa::Camera;
 use tauri::Emitter;
 
@@ -73,6 +75,136 @@ fn open_candidates(prefer_w: u32, prefer_h: u32) -> Vec<(u32, u32)> {
     candidates
 }
 
+/// Two 1080p30 streams fit on the GD-NITRO5 hardware decoder. 1080p60 plus
+/// another camera does not (`MF_E_HW_MFT_FAILED_START_STREAMING`, 0xC00D3704).
+const MULTI_CAM_FPS: u32 = 30;
+const PEER_DOWNSHIFT_WAIT: Duration = Duration::from_millis(800);
+
+static UVC_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static UVC_FPS_CAP: AtomicU32 = AtomicU32::new(0);
+static UVC_STREAMS_ABOVE_30: AtomicU32 = AtomicU32::new(0);
+
+struct UvcSlot {
+    fps: u32,
+}
+
+impl Drop for UvcSlot {
+    fn drop(&mut self) {
+        if self.fps > MULTI_CAM_FPS {
+            let _ = UVC_STREAMS_ABOVE_30.fetch_sub(1, Ordering::SeqCst);
+        }
+        let prev = UVC_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            UVC_FPS_CAP.store(0, Ordering::SeqCst);
+            UVC_STREAMS_ABOVE_30.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+fn acquire_uvc_slot() -> UvcSlot {
+    UVC_ACTIVE.fetch_add(1, Ordering::SeqCst);
+    UvcSlot { fps: 0 }
+}
+
+fn set_slot_fps(slot: &mut UvcSlot, fps: u32) {
+    let was_hot = slot.fps > MULTI_CAM_FPS;
+    let now_hot = fps > MULTI_CAM_FPS;
+    if was_hot && !now_hot {
+        let _ = UVC_STREAMS_ABOVE_30.fetch_sub(1, Ordering::SeqCst);
+    } else if !was_hot && now_hot {
+        UVC_STREAMS_ABOVE_30.fetch_add(1, Ordering::SeqCst);
+    }
+    slot.fps = fps;
+}
+
+fn capped_fps(requested: u32) -> u32 {
+    match UVC_FPS_CAP.load(Ordering::SeqCst) {
+        0 => requested,
+        cap => requested.min(cap),
+    }
+}
+
+/// How to open this capture given who else is already streaming.
+///
+/// A lone camera keeps its requested rate (including 60). A second camera
+/// publishes a 30 fps cap when anyone is above that, and waits only while a
+/// peer is still on the high rate so that peer can release the hardware MFT.
+pub(crate) struct OpenPlan {
+    pub fps: u32,
+    pub publish_cap: bool,
+    pub wait_for_peers: bool,
+}
+
+pub(crate) fn negotiate_open_fps(
+    requested: u32,
+    active_including_self: u32,
+    streams_above_30: u32,
+    current_cap: u32,
+) -> OpenPlan {
+    if active_including_self <= 1 {
+        let fps = if current_cap == 0 {
+            requested
+        } else {
+            requested.min(current_cap)
+        };
+        return OpenPlan {
+            fps,
+            publish_cap: false,
+            wait_for_peers: false,
+        };
+    }
+    let peer_hot = streams_above_30 > 0;
+    let want_hot = requested > MULTI_CAM_FPS;
+    if peer_hot || want_hot || current_cap == MULTI_CAM_FPS {
+        OpenPlan {
+            fps: requested.min(MULTI_CAM_FPS),
+            publish_cap: peer_hot || want_hot,
+            wait_for_peers: peer_hot,
+        }
+    } else {
+        OpenPlan {
+            fps: requested,
+            publish_cap: false,
+            wait_for_peers: false,
+        }
+    }
+}
+
+/// nokhwa wraps `MF_E_HW_MFT_FAILED_START_STREAMING` (0xC00D3704) as a
+/// property or frame error. On the GD-NITRO5 this is a decoder budget miss
+/// (1080p60 plus a second camera), not a hard ban on two cameras.
+pub(crate) fn is_hardware_mft_exhausted(err: &str) -> bool {
+    let l = err.to_ascii_lowercase();
+    l.contains("0xc00d3704")
+        || l.contains("lack of hardware resources")
+        || l.contains("hardware mft failed")
+}
+
+/// Shown once in the feed / Test Video status after the 30 fps retry fails.
+pub(crate) fn hardware_mft_user_message() -> &'static str {
+    "Hardware video ran out of resources (0xC00D3704). A 1080p60 stream can block a second camera; 1080p30 can share. Argus asked other cameras to drop to 30 fps and retried. Set the other camera to 30 fps, or close apps using a webcam, then try again."
+}
+
+fn emit_capture_failure(app_handle: &Option<tauri::AppHandle>, camera_id: &str, message: &str) {
+    let Some(ah) = app_handle else {
+        return;
+    };
+    let _ = ah.emit(
+        events::VIDEO_ERROR,
+        events::VideoErrorPayload {
+            camera_id: camera_id.to_string(),
+            message: message.to_string(),
+        },
+    );
+    let _ = ah.emit(
+        events::CAMERA_STATUS_CHANGED,
+        events::CameraStatusPayload {
+            id: camera_id.to_string(),
+            status: "Error".to_string(),
+        },
+    );
+}
+
 /// Try to open the device at Closest to each candidate size until one works.
 fn open_camera_resilient(
     device_index: u32,
@@ -94,19 +226,23 @@ fn open_camera_resilient(
                 Ok(()) => {
                     // Read back actual negotiated size if available after first frame later;
                     // for now store requested snap as baseline.
-                    tracing::info!(
-                        "UVC open ok device={device_index} requested={w}x{h}@{fps}"
-                    );
+                    tracing::info!("UVC open ok device={device_index} requested={w}x{h}@{fps}");
                     return Ok((cam, w, h));
                 }
                 Err(e) => {
                     last_err = format!("open_stream {w}x{h}: {e}");
                     tracing::debug!("UVC open_stream failed {w}x{h}: {e}");
+                    if is_hardware_mft_exhausted(&last_err) {
+                        break;
+                    }
                 }
             },
             Err(e) => {
                 last_err = format!("Camera::new {w}x{h}: {e}");
                 tracing::debug!("UVC Camera::new failed {w}x{h}: {e}");
+                if is_hardware_mft_exhausted(&last_err) {
+                    break;
+                }
             }
         }
     }
@@ -198,18 +334,62 @@ impl VideoSource for UvcVideoSource {
         let join = thread::Builder::new()
             .name(thread_name.clone())
             .spawn(move || {
+                let mut slot = acquire_uvc_slot();
+                let active = UVC_ACTIVE.load(Ordering::SeqCst);
+                let plan = negotiate_open_fps(
+                    fps,
+                    active,
+                    UVC_STREAMS_ABOVE_30.load(Ordering::SeqCst),
+                    UVC_FPS_CAP.load(Ordering::SeqCst),
+                );
+                if plan.publish_cap {
+                    UVC_FPS_CAP.store(MULTI_CAM_FPS, Ordering::SeqCst);
+                    tracing::warn!(
+                        "[{thread_name}] multi-camera hardware budget: capping UVC capture at {MULTI_CAM_FPS} fps"
+                    );
+                }
+                if plan.wait_for_peers {
+                    tracing::info!(
+                        "[{thread_name}] waiting for the other camera to reopen at {MULTI_CAM_FPS} fps"
+                    );
+                    thread::sleep(PEER_DOWNSHIFT_WAIT);
+                }
+
                 // Open once at a standard mode. Do NOT re-open on every ResizeObserver
                 // cell size (e.g. 448×252) — MediaFoundation often fails and leaves the
                 // device unusable. Cell sizing is handled via software scale below.
                 // May temporarily release for UVC PTZ control (dual-open gate).
-                let (cam0, open_w, open_h) =
-                    match open_camera_resilient(device_index, width, height, fps) {
-                        Ok(v) => v,
+                let open_fps = plan.fps;
+                let (cam0, open_w, open_h, mut opened_fps) =
+                    match open_camera_resilient(device_index, width, height, open_fps) {
+                        Ok((cam, w, h)) => (cam, w, h, open_fps),
+                        Err(e) if is_hardware_mft_exhausted(&e.to_string()) => {
+                            UVC_FPS_CAP.store(MULTI_CAM_FPS, Ordering::SeqCst);
+                            let retry_fps = open_fps.min(MULTI_CAM_FPS);
+                            tracing::warn!(
+                                "[{thread_name}] open hit 0xC00D3704 at {open_fps} fps ({e}); retrying at {retry_fps} fps"
+                            );
+                            thread::sleep(PEER_DOWNSHIFT_WAIT);
+                            match open_camera_resilient(device_index, width, height, retry_fps) {
+                                Ok((cam, w, h)) => (cam, w, h, retry_fps),
+                                Err(e2) => {
+                                    tracing::error!(
+                                        "[{thread_name}] {} detail={e2}",
+                                        hardware_mft_user_message()
+                                    );
+                                    let _ = tx.send(Err(AppError::VideoError(
+                                        hardware_mft_user_message().to_string(),
+                                    )));
+                                    return;
+                                }
+                            }
+                        }
                         Err(e) => {
                             let _ = tx.send(Err(e));
                             return;
                         }
                     };
+                set_slot_fps(&mut slot, opened_fps);
                 let mut camera: Option<Camera> = Some(cam0);
                 device_gate.set_video_holding(true);
 
@@ -219,29 +399,74 @@ impl VideoSource for UvcVideoSource {
                 let _ = tx.send(Ok(()));
 
                 let mut consecutive_errors = 0u32;
+                let mut hw_retried = false;
+                let mut downshift_failures = 0u32;
                 const MAX_ERRORS: u32 = 30;
                 let _ = (open_w, open_h); // negotiated open size for logs only
 
                 // Capture stays at the mode opened above for the whole session.
                 // ResizeObserver / thumbnail desired sizes are applied via software
                 // scale only — re-opening the MF device mid-stream breaks many webcams.
-                // Exception: yield to UVC control when dual-open bind fails.
+                // Exceptions: yield to UVC control, and drop to 30 fps when a second
+                // camera needs the hardware MFT budget (B-035).
 
                 while running.load(Ordering::SeqCst) {
+                    let cap = UVC_FPS_CAP.load(Ordering::SeqCst);
+                    if cap > 0 && opened_fps > cap && !device_gate.should_yield() {
+                        tracing::warn!(
+                            "[{thread_name}] {opened_fps} fps exceeds the multi-camera hardware budget; reopening at {cap} fps"
+                        );
+                        camera = None;
+                        device_gate.set_video_holding(false);
+                        set_slot_fps(&mut slot, 0);
+                        match open_camera_resilient(device_index, width, height, cap) {
+                            Ok((c, ow, oh)) => {
+                                camera = Some(c);
+                                opened_fps = cap;
+                                set_slot_fps(&mut slot, cap);
+                                device_gate.set_video_holding(true);
+                                consecutive_errors = 0;
+                                downshift_failures = 0;
+                                hw_retried = false;
+                                tracing::info!("[{thread_name}] reopened ~{ow}x{oh}@{cap}");
+                            }
+                            Err(e) => {
+                                downshift_failures += 1;
+                                tracing::error!(
+                                    "[{thread_name}] reopen at {cap} fps failed ({downshift_failures}): {e}"
+                                );
+                                if downshift_failures >= 5 {
+                                    emit_capture_failure(
+                                        &app_handle,
+                                        &cam_id,
+                                        hardware_mft_user_message(),
+                                    );
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(200));
+                            }
+                        }
+                        continue;
+                    }
+
                     // ── Yield device for IAMCameraControl PTZ ───────────────
                     if device_gate.should_yield() {
                         tracing::debug!("[{thread_name}] yielding UVC device for control");
                         camera = None;
                         device_gate.set_video_holding(false);
+                        set_slot_fps(&mut slot, 0);
                         while running.load(Ordering::SeqCst) && device_gate.should_yield() {
                             thread::sleep(Duration::from_millis(10));
                         }
                         if !running.load(Ordering::SeqCst) {
                             break;
                         }
-                        match open_camera_resilient(device_index, width, height, fps) {
+                        let resume_fps = capped_fps(fps);
+                        match open_camera_resilient(device_index, width, height, resume_fps) {
                             Ok((c, _, _)) => {
                                 camera = Some(c);
+                                opened_fps = resume_fps;
+                                set_slot_fps(&mut slot, resume_fps);
                                 device_gate.set_video_holding(true);
                                 consecutive_errors = 0;
                                 tracing::debug!("[{thread_name}] UVC capture resumed after control yield");
@@ -254,10 +479,16 @@ impl VideoSource for UvcVideoSource {
                                         thread::sleep(Duration::from_millis(10));
                                         continue;
                                     }
-                                    if let Ok((c, _, _)) =
-                                        open_camera_resilient(device_index, width, height, fps)
-                                    {
+                                    let resume_fps = capped_fps(fps);
+                                    if let Ok((c, _, _)) = open_camera_resilient(
+                                        device_index,
+                                        width,
+                                        height,
+                                        resume_fps,
+                                    ) {
                                         camera = Some(c);
+                                        opened_fps = resume_fps;
+                                        set_slot_fps(&mut slot, resume_fps);
                                         device_gate.set_video_holding(true);
                                         break;
                                     }
@@ -268,15 +499,19 @@ impl VideoSource for UvcVideoSource {
                         continue;
                     }
 
-                    let Some(ref mut cam) = camera else {
-                        // No device — wait for reopen path above.
-                        thread::sleep(Duration::from_millis(20));
-                        continue;
+                    let frame_result = match camera.as_mut() {
+                        None => {
+                            // No device — wait for reopen path above.
+                            thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                        Some(cam) => cam.frame(),
                     };
 
-                    match cam.frame() {
+                    match frame_result {
                         Ok(buf) => {
                             consecutive_errors = 0;
+                            hw_retried = false;
                             let fw = buf.resolution().width();
                             let fh = buf.resolution().height();
                             let dw = desired_w.load(Ordering::Relaxed);
@@ -333,34 +568,59 @@ impl VideoSource for UvcVideoSource {
                             }
                         }
                         Err(e) => {
+                            let err_s = e.to_string();
+                            if is_hardware_mft_exhausted(&err_s) {
+                                if !hw_retried {
+                                    hw_retried = true;
+                                    UVC_FPS_CAP.store(MULTI_CAM_FPS, Ordering::SeqCst);
+                                    tracing::warn!(
+                                        "[{thread_name}] 0xC00D3704 at {opened_fps} fps — capping other UVC captures at {MULTI_CAM_FPS} fps and retrying once"
+                                    );
+                                    drop(camera.take());
+                                    device_gate.set_video_holding(false);
+                                    set_slot_fps(&mut slot, 0);
+                                    thread::sleep(PEER_DOWNSHIFT_WAIT);
+                                    let retry_fps = capped_fps(opened_fps.min(MULTI_CAM_FPS));
+                                    match open_camera_resilient(
+                                        device_index,
+                                        width,
+                                        height,
+                                        retry_fps,
+                                    ) {
+                                        Ok((c, _, _)) => {
+                                            camera = Some(c);
+                                            opened_fps = retry_fps;
+                                            set_slot_fps(&mut slot, retry_fps);
+                                            device_gate.set_video_holding(true);
+                                            consecutive_errors = 0;
+                                            continue;
+                                        }
+                                        Err(e2) => {
+                                            tracing::error!(
+                                                "[{thread_name}] {} detail={e2}",
+                                                hardware_mft_user_message()
+                                            );
+                                        }
+                                    }
+                                }
+                                let message = hardware_mft_user_message();
+                                tracing::error!("[{thread_name}] {message} detail={err_s}");
+                                emit_capture_failure(&app_handle, &cam_id, message);
+                                break;
+                            }
                             consecutive_errors += 1;
                             tracing::error!(
-                                "[{thread_name}] Frame error #{consecutive_errors}: {e}"
+                                "[{thread_name}] Frame error #{consecutive_errors}: {err_s}"
                             );
                             if consecutive_errors >= MAX_ERRORS {
                                 tracing::error!(
                                     "[{thread_name}] Exiting after {MAX_ERRORS} consecutive errors"
                                 );
-                                if let Some(ref ah) = app_handle {
-                                    let msg = format!(
-                                        "{MAX_ERRORS} consecutive frame errors"
-                                    );
-                                    let _ = ah.emit(
-                                        events::VIDEO_ERROR,
-                                        events::VideoErrorPayload {
-                                            camera_id: cam_id.clone(),
-                                            message: msg.clone(),
-                                        },
-                                    );
-                                    // Keep store/UI status in sync with fatal capture failure.
-                                    let _ = ah.emit(
-                                        events::CAMERA_STATUS_CHANGED,
-                                        events::CameraStatusPayload {
-                                            id: cam_id.clone(),
-                                            status: "Error".to_string(),
-                                        },
-                                    );
-                                }
+                                emit_capture_failure(
+                                    &app_handle,
+                                    &cam_id,
+                                    &format!("{MAX_ERRORS} consecutive frame errors"),
+                                );
                                 break;
                             }
                             thread::sleep(Duration::from_millis(50));
@@ -371,7 +631,8 @@ impl VideoSource for UvcVideoSource {
             })
             .map_err(|e| AppError::VideoError(format!("Failed to spawn thread: {e}")))?;
 
-        match rx.recv_timeout(Duration::from_secs(5)) {
+        // Multi-cam downshift waits ~800ms, sometimes twice, before the open ack.
+        match rx.recv_timeout(Duration::from_secs(8)) {
             Ok(Ok(())) => {
                 self.join = Some(join);
                 Ok(())
@@ -497,15 +758,57 @@ mod tests {
         // Among fallbacks, 1280×720 must appear before 640×480 (OBSBOT Tiny MF).
         let i720 = c.iter().position(|&m| m == (1280, 720)).expect("720p");
         let i480 = c.iter().position(|&m| m == (640, 480)).expect("480p");
-        assert!(
-            i720 < i480,
-            "expected 1280x720 before 640x480 in {c:?}"
-        );
+        assert!(i720 < i480, "expected 1280x720 before 640x480 in {c:?}");
     }
 
     #[test]
     fn open_candidates_keeps_preferred_first() {
         let c = open_candidates(1280, 720);
         assert_eq!(c[0], (1280, 720));
+    }
+
+    #[test]
+    fn hardware_mft_error_matches_second_camera_log() {
+        let observed = "Could not get device property MF_SOURCE_READER_FIRST_VIDEO_STREAM: Hardware MFT failed to start streaming due to lack of hardware resources. (0xC00D3704)";
+        assert!(is_hardware_mft_exhausted(observed));
+        assert!(is_hardware_mft_exhausted(
+            "Could not capture frame: Hardware MFT failed to start streaming due to lack of hardware resources. (0xC00D3704)"
+        ));
+        assert!(!is_hardware_mft_exhausted("timeout waiting for camera"));
+        assert!(hardware_mft_user_message().contains("0xC00D3704"));
+        assert!(hardware_mft_user_message().contains("1080p30"));
+    }
+
+    #[test]
+    fn lone_camera_keeps_60fps() {
+        let plan = negotiate_open_fps(60, 1, 0, 0);
+        assert_eq!(plan.fps, 60);
+        assert!(!plan.publish_cap);
+        assert!(!plan.wait_for_peers);
+    }
+
+    #[test]
+    fn second_stream_waits_while_a_peer_is_above_30() {
+        // Preview at 10 fps, OBSBOT already open at 60 (GD-NITRO5 repro).
+        let plan = negotiate_open_fps(10, 2, 1, 0);
+        assert_eq!(plan.fps, 10);
+        assert!(plan.publish_cap);
+        assert!(plan.wait_for_peers);
+    }
+
+    #[test]
+    fn second_60fps_request_opens_at_30_when_peer_is_already_30() {
+        let plan = negotiate_open_fps(60, 2, 0, 0);
+        assert_eq!(plan.fps, 30);
+        assert!(plan.publish_cap);
+        assert!(!plan.wait_for_peers);
+    }
+
+    #[test]
+    fn two_30fps_cameras_are_not_capped_further() {
+        let plan = negotiate_open_fps(30, 2, 0, 0);
+        assert_eq!(plan.fps, 30);
+        assert!(!plan.publish_cap);
+        assert!(!plan.wait_for_peers);
     }
 }

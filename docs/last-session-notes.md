@@ -1,6 +1,12 @@
 # Last Session Notes
 
-**Updated:** 2026-07-18
+**Updated:** 2026-10-28
+
+## B-035 second UVC camera (1080p60)
+
+On the GD-NITRO5, OBSBOT at **1080p60** plus a second camera fails with `MF_E_HW_MFT_FAILED_START_STREAMING` (`0xC00D3704`). The same pair at **1080p30** works. `uvc_source` now caps additional captures at 30 fps, asks the high-rate camera to reopen at 30, retries once, and emits a single `video-error` if that still fails. A lone camera can still open at 60. See `docs/bugs/bug_B-035.md`.
+
+## Status (2026-07-18)
 
 ## Status
 

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   PixelFormat,
   parseBinaryFrame,
   type FramePacket,
 } from "../../lib/frame-packet";
 import { jpegBytesForDecode } from "./jpeg-decode";
-import type { CameraConnectionStatus } from "../../lib/constants";
+import { EVENTS, type CameraConnectionStatus } from "../../lib/constants";
 import type { GridOverlay, MarginOverlay } from "../../stores/ui-store";
 import { useCameraCellSize } from "../../hooks/use-camera-cell-size";
 import { HeroOverlay } from "./hero-overlay";
@@ -130,6 +131,25 @@ export function CameraFeed({
       cancelAnimationFrame(rAFIdRef.current);
     };
   }, [drawFrame]);
+
+  // Fatal capture (including MF 0xC00D3704) happens after start_video returns Ok.
+  useEffect(() => {
+    if (!cameraId) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen<{ camera_id: string; message: string }>(EVENTS.VIDEO_ERROR, (e) => {
+      if (e.payload.camera_id !== cameraId) return;
+      setHealth("error");
+      setErrorMsg(e.payload.message || "Camera stream failed");
+    }).then((u) => {
+      if (cancelled) u();
+      else unlisten = u;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [cameraId]);
 
   // ── Session lifecycle: start once per cameraId (do NOT depend on lowResPreview) ──
   useEffect(() => {

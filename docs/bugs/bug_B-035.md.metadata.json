@@ -1,0 +1,9 @@
+{
+  "bugId": "B-035",
+  "title": "Second UVC stream fails when another camera is at 1080p60",
+  "status": "fixed",
+  "priority": "high",
+  "component": "src-tauri/src/video/uvc_source.rs",
+  "createdAt": "2026-10-28",
+  "updatedAt": "2026-10-28"
+}
