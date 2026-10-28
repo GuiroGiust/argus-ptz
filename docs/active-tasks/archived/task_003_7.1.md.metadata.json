@@ -1,0 +1,12 @@
+{
+  "taskId": "003-7.1",
+  "title": "OBSBOT advanced surface gap doc + position query rejection",
+  "epicId": "EPIC-003",
+  "storyId": "US-003-7",
+  "status": "done",
+  "priority": "medium",
+  "effort": "S",
+  "dependencies": [],
+  "createdAt": "2026-07-16T12:00:00Z",
+  "updatedAt": "2026-07-16T12:00:00Z"
+}

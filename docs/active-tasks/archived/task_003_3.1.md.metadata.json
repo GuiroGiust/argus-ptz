@@ -1,0 +1,10 @@
+{
+    "taskId":  "003_3.1",
+    "title":  "Integrate rosc Crate \u0026 OSC Packet Builder",
+    "epic":  "003",
+    "story":  "US-003-3",
+    "status":  "completed",
+    "priority":  "medium",
+    "createdAt":  "2026-06-13T00:00:00Z",
+    "updatedAt":  "2026-07-15T12:00:00Z"
+}

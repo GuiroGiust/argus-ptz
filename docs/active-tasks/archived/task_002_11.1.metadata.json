@@ -1,0 +1,21 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-11",
+  "task": "11.1",
+  "status": "completed",
+  "priority": "high",
+  "files": [
+    "src-tauri/src/models/camera.rs",
+    "src-tauri/src/services/ptz_controller.rs"
+  ],
+  "dependencies": ["US-002-2", "US-002-8"],
+  "acceptance": [
+    "ControllerProfile serializes/deserializes all 6 new fields",
+    "process_speed_axis filters values below dead zone to 0.0",
+    "process_speed_axis applies curve to [0, 1] range correctly",
+    "derive_speed and derive_zoom_speed use new fields",
+    "Old profiles without new fields default gracefully",
+    "cargo clippy passes",
+    "cargo test passes"
+  ]
+}

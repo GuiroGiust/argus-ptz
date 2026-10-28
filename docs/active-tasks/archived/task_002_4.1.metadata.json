@@ -1,0 +1,10 @@
+{
+  "taskId": "002-4.1",
+  "epicId": "EPIC-002",
+  "storyId": "US-002-4",
+  "title": "Backend: Raw report event & vendor profile commands",
+  "status": "completed",
+  "skill": "Windows Controller Integration",
+  "createdAt": "2026-06-14T14:00:00Z",
+  "updatedAt": "2026-06-14T14:00:00Z"
+}

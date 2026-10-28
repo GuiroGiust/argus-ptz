@@ -1,0 +1,9 @@
+﻿{
+    "bugId":  "B-013",
+    "title":  "LIVE bar max is 0x8000 instead of 0xFFFF for unsigned 16-bit axes",
+    "status":  "fixed",
+    "priority":  "high",
+    "component":  "overview-table",
+    "createdAt":  "2026-06-21T18:00:00Z",
+    "updatedAt":  "2026-07-17T00:18:35Z"
+}

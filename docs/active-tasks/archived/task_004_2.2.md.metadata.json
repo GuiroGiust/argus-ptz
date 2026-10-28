@@ -1,0 +1,13 @@
+{
+  "taskId": "004-2.2",
+  "title": "Frame downscale on capture path",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-2",
+  "status": "planned",
+  "priority": "high",
+  "effort": "M",
+  "skill": "Real-time Video Engineer",
+  "dependencies": ["004-1.2", "004-2.1"],
+  "createdAt": "2026-07-11T12:00:00Z",
+  "updatedAt": "2026-07-11T12:00:00Z"
+}

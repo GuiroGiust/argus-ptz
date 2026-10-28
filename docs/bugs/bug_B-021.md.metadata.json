@@ -1,0 +1,13 @@
+﻿{
+    "bugId":  "B-021",
+    "title":  "Camera Configuration Discovered Device Selection",
+    "status":  "fixed",
+    "priority":  "high",
+    "component":  "camera-config-dialog.tsx, discovery-panel.tsx, video-connection-form.tsx",
+    "createdAt":  "2026-07-12T00:00:00Z",
+    "updatedAt":  "2026-07-17T00:18:35Z",
+    "tasks":  [
+                  "B-021-1",
+                  "B-021-2"
+              ]
+}

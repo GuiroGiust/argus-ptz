@@ -1,0 +1,18 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-7",
+  "task": "7.2",
+  "status": "completed",
+  "priority": "medium",
+  "files": [
+    "src/components/controller/controller-remap-dialog.tsx",
+    "src/lib/constants.ts"
+  ],
+  "dependencies": ["task_002_7.1", "task_002_9.2"],
+  "acceptance": [
+    "User can create/edit/delete mappings",
+    "Mappings save and load correctly",
+    "coming in a future update note removed",
+    "tsc --noEmit passes"
+  ]
+}

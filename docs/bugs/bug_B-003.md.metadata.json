@@ -1,0 +1,10 @@
+{
+  "bugId": "B-003",
+  "title": "PS4 controller axis values not detected on Windows",
+  "status": "resolved",
+  "priority": "critical",
+  "component": "input_service",
+  "resolution": "Vendor profile solution (HID descriptor discovery + ControllerByteMapper wizard) provides universal controller support without hardcoded per-controller profiles.",
+  "createdAt": "2026-06-12T04:15:00Z",
+  "updatedAt": "2026-07-11T00:00:00Z"
+}

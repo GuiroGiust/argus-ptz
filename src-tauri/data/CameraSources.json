@@ -1,0 +1,33 @@
+[
+  {
+    "id": "da95da96-3e0b-40e8-8d13-b6f425c51eeb",
+    "source_name": "Webcam (OBSBOT Tiny 2 Lite StreamCamera)",
+    "video": {
+      "protocol": "Uvc",
+      "source_name": "Webcam (OBSBOT Tiny 2 Lite StreamCamera)",
+      "url": ""
+    },
+    "control": {
+      "protocol": "ObsbotOsc",
+      "ip_address": "127.0.0.1",
+      "port": 16284,
+      "serial_port": "",
+      "default_pan_tilt_speed": 0.3,
+      "default_zoom_speed": 0.5
+    },
+    "uvc": {
+      "device_index": 0,
+      "width": 1920,
+      "height": 1080,
+      "frame_rate": 30
+    },
+    "presets": [],
+    "preset_offset": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "status": "Disconnected",
+    "is_active": false
+  }
+]

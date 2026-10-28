@@ -1,0 +1,20 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-7",
+  "task": "7.1",
+  "status": "completed",
+  "priority": "medium",
+  "files": [
+    "src-tauri/src/services/button_action_service.rs",
+    "src-tauri/src/services/mod.rs",
+    "src-tauri/src/lib.rs",
+    "src-tauri/src/services/input_service_windows.rs"
+  ],
+  "dependencies": ["task_002_10.1"],
+  "acceptance": [
+    "Unit test verifies dispatch for 3+ action types",
+    "cargo test passes",
+    "cargo clippy passes",
+    "Button press triggers correct action"
+  ]
+}

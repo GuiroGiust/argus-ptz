@@ -1,0 +1,9 @@
+﻿{
+    "bugId":  "B-015",
+    "title":  "Byte value not centered in byte table cell",
+    "status":  "fixed",
+    "priority":  "low",
+    "component":  "raw-bytes-grid",
+    "createdAt":  "2026-06-21T18:00:00Z",
+    "updatedAt":  "2026-07-17T00:18:35Z"
+}

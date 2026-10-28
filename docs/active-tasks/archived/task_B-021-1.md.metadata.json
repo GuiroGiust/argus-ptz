@@ -1,0 +1,11 @@
+{
+  "taskId": "B-021-1",
+  "bugId": "B-021",
+  "title": "Fix discovered device config form mapping",
+  "status": "completed",
+  "priority": "high",
+  "effort": "S",
+  "dependencies": [],
+  "createdAt": "2026-07-12T22:00:00Z",
+  "updatedAt": "2026-07-13T00:00:00Z"
+}

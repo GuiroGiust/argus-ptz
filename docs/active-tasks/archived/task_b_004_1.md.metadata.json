@@ -1,0 +1,10 @@
+{
+  "taskId": "B-004-1",
+  "title": "Improve app cold start / UI initialization time",
+  "status": "completed",
+  "priority": "high",
+  "bugId": "B-004",
+  "skill": "performance-debugging-specialist",
+  "createdAt": "2026-07-10T00:00:00Z",
+  "updatedAt": "2026-07-10T00:00:00Z"
+}

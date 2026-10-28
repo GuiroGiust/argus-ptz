@@ -1,0 +1,15 @@
+{
+    "taskId":  "003-6.5",
+    "epicId":  "EPIC-003",
+    "storyId":  "US-003-6",
+    "title":  "UVC control tests and hardware matrix",
+    "status":  "completed",
+    "priority":  "low",
+    "effort":  "S",
+    "dependencies":  [
+                         "003-6.2",
+                         "003-6.3"
+                     ],
+    "createdAt":  "2026-07-15T18:00:00Z",
+    "updatedAt":  "2026-07-16T13:00:00Z"
+}

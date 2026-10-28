@@ -1,0 +1,22 @@
+{
+  "taskId": "B-019-1",
+  "bugId": "B-019",
+  "title": "Update Backend to Use Display Name as Key",
+  "status": "completed",
+  "priority": "high",
+  "component": "controller_commands.rs, input_service_windows.rs",
+  "createdAt": "2026-07-09T00:00:00Z",
+  "updatedAt": "2026-07-09T00:00:00Z",
+  "files": [
+    "src-tauri/src/commands/controller_commands.rs",
+    "src-tauri/src/services/input_service_windows.rs"
+  ],
+  "dependencies": [],
+  "acceptanceCriteria": [
+    "set_active_profile command accepts controller_display_name parameter",
+    "Mapping saved with controller_display_name as key",
+    "get_last_used_profile retrieves using controller_display_name",
+    "All existing tests pass",
+    "cargo clippy passes"
+  ]
+}

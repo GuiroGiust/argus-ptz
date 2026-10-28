@@ -1,0 +1,10 @@
+{
+  "taskId": "b_003_1",
+  "bugId": "B-003",
+  "title": "Fix PS4 controller axis values on Windows",
+  "status": "implemented",
+  "priority": "critical",
+  "component": "input_service",
+  "createdAt": "2026-06-12T04:15:00Z",
+  "updatedAt": "2026-06-12T09:00:00Z"
+}

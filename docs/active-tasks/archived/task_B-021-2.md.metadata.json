@@ -1,0 +1,11 @@
+{
+  "taskId": "B-021-2",
+  "bugId": "B-021",
+  "title": "Discovery scan timeout/stop reliability",
+  "status": "completed",
+  "priority": "medium",
+  "effort": "S",
+  "dependencies": [],
+  "createdAt": "2026-07-12T22:00:00Z",
+  "updatedAt": "2026-07-12T23:30:00Z"
+}

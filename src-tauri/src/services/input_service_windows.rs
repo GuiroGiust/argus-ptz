@@ -1,0 +1,806 @@
+#![cfg(target_os = "windows")]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::Duration;
+
+use hidapi::{HidApi, HidDevice};
+use tauri::{AppHandle, Emitter, Manager};
+use tracing;
+
+use crate::events;
+use crate::models::{
+    ActiveProfileChanged, AxisDetail, ByteDelta, ControllerInfo, ControllerProfile, JoystickValues,
+    RawReportPayload, VendorProfile,
+};
+use crate::services::hid_report_parser;
+use crate::services::input_service::AxisUpdate;
+
+/// Path to the last-used-profiles mapping file
+fn last_used_profiles_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let mut dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
+    dir.push("last_used_profiles.json");
+    Ok(dir)
+}
+
+/// Load the last-used-profiles mapping from disk
+fn load_last_used_profiles(app: &AppHandle) -> HashMap<String, String> {
+    let path = match last_used_profiles_path(app) {
+        Ok(p) => p,
+        Err(_) => return HashMap::new(),
+    };
+    let json = match std::fs::read_to_string(&path) {
+        Ok(j) => j,
+        Err(_) => return HashMap::new(),
+    };
+    serde_json::from_str(&json).unwrap_or_default()
+}
+
+/// Get the last used profile name for a controller (key = `VID:PID`).
+pub fn get_last_used_profile(app_handle: &AppHandle, vid_pid_key: &str) -> Option<String> {
+    let mapping = load_last_used_profiles(app_handle);
+    let key = vid_pid_key.to_ascii_uppercase();
+    mapping
+        .get(&key)
+        .cloned()
+        // Legacy entries may have been saved under full controller_id or display name.
+        .or_else(|| mapping.get(vid_pid_key).cloned())
+}
+
+/// Seed bundled controller-profiles into app data dir so users can edit them.
+fn seed_vendor_profiles(app_handle: &AppHandle) -> HashMap<String, VendorProfile> {
+    let profiles_dir = app_handle
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("controller-profiles"));
+
+    let Some(ref dir) = profiles_dir else {
+        tracing::warn!("seed_vendor_profiles: no app data dir — using embedded profiles");
+        return hid_report_parser::load_vendor_profiles(Path::new(""));
+    };
+
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        tracing::warn!("seed_vendor_profiles: create_dir_all failed ({e}) — using embedded profiles");
+        return hid_report_parser::load_vendor_profiles(Path::new(""));
+    }
+
+    // Write each embedded profile as its own JSON file (only if not already present)
+    // so users can edit them.  Use underscore in filename — colon (:) is the
+    // Alternate Data Stream separator on Windows NTFS.
+    for (name, json) in hid_report_parser::BUNDLED_PROFILES {
+        let safe_name = name.replace(':', "_");
+        let target = dir.join(format!("{safe_name}.json"));
+        if !target.exists() {
+            if let Err(e) = std::fs::write(&target, json) {
+                tracing::warn!("seed_vendor_profiles: write '{}' failed: {e}", name);
+            } else {
+                tracing::info!("seed_vendor_profiles: wrote '{}' to app data", name);
+            }
+        }
+    }
+
+    // Now load from app data dir (which should have them)
+    hid_report_parser::load_vendor_profiles(dir)
+}
+
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Short pause between HidApi::new retries on failure.
+const RETRY_INTERVAL: Duration = Duration::from_millis(200);
+/// When no gamepad is present, avoid hammering SetupAPI via refresh_devices().
+const EMPTY_REDISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Case-insensitive axis lookup so profile keys like `LEFT_X` match HID `left_x`.
+fn get_axis_by_name(axes: &HashMap<String, f64>, name: &str) -> f64 {
+    if name.is_empty() {
+        return 0.0;
+    }
+    if let Some(v) = axes.get(name) {
+        return *v;
+    }
+    let want = name.trim().replace(' ', "_").to_ascii_uppercase();
+    axes.iter()
+        .find(|(k, _)| k.replace(' ', "_").to_ascii_uppercase() == want)
+        .map(|(_, v)| *v)
+        .unwrap_or(0.0)
+}
+
+fn profiles_dir(app_handle: &AppHandle) -> Option<PathBuf> {
+    let mut dir = app_handle.path().app_data_dir().ok()?;
+    dir.push("profiles");
+    Some(dir)
+}
+
+fn sanitize_name(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+}
+
+/// Try to load a controller profile from disk by display name.
+fn load_profile_by_name(app_handle: &AppHandle, display_name: &str) -> Option<ControllerProfile> {
+    let dir = profiles_dir(app_handle)?;
+    let path = dir.join(format!("{}.json", sanitize_name(display_name)));
+    let json = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&json).ok()
+}
+
+struct HidPollEntry {
+    device: HidDevice,
+    profile: hid_report_parser::RuntimeProfile,
+    id: String,
+    name: String,
+    vendor_id: u16,
+    product_id: u16,
+}
+
+fn build_info_list(poll_list: &[HidPollEntry], vendor_profiles: &HashMap<String, VendorProfile>) -> Vec<ControllerInfo> {
+    poll_list
+        .iter()
+        .map(|e| {
+            let profile_key = format!("{:04X}:{:04X}", e.vendor_id, e.product_id);
+            let display_name = vendor_profiles
+                .get(&profile_key)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| e.name.clone());
+            ControllerInfo {
+                display_name,
+                id: e.id.clone(),
+                controller_type: "Gamepad".to_string(),
+                available_axes: e.profile.ui_axes.clone(),
+                button_count: e.profile.button_count,
+                has_vendor_profile: vendor_profiles.contains_key(&profile_key),
+                axes: e.profile.runtime.axes.iter().map(|a| AxisDetail {
+                    name: a.name.to_string(),
+                    usage_page: a.usage_page,
+                    usage: a.usage,
+                    link_collection: a.link_collection,
+                    report_id: a.report_id,
+                    logical_min: a.logical_min,
+                    logical_max: a.logical_max,
+                    bit_size: a.bit_size,
+                    byte_offset: a.byte_offset as usize,
+                    hat_direction: a.hat_direction,
+                }).collect(),
+                button_byte_offsets: e.profile.button_byte_offsets.iter().map(|&b| b as usize).collect(),
+            }
+        })
+        .collect()
+}
+
+pub struct HidPoller {
+    running: Arc<AtomicBool>,
+    handle: Mutex<Option<thread::JoinHandle<()>>>,
+    has_controllers: Arc<AtomicBool>,
+}
+
+impl Default for HidPoller {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            handle: Mutex::new(None),
+            has_controllers: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl HidPoller {
+    pub fn start(
+        &self,
+        app_handle: AppHandle,
+        active_profiles: Arc<RwLock<HashMap<String, ControllerProfile>>>,
+        joystick_values: Arc<RwLock<JoystickValues>>,
+        controllers: Arc<Mutex<Vec<ControllerInfo>>>,
+        vendor_profiles_dirty: Arc<AtomicBool>,
+        button_action_service: std::sync::Arc<crate::services::button_action_service::ButtonActionService>,
+    ) {
+        let running = self.running.clone();
+        let has_controllers = self.has_controllers.clone();
+        running.store(true, Ordering::SeqCst);
+
+        let handle = thread::spawn(move || {
+            let thread_id = std::thread::current().id();
+            tracing::info!("HidPoller: thread started, id={:?}", thread_id);
+
+            // Load vendor controller profiles (byte-offset fallbacks for PS4 etc.)
+            let mut vendor_profiles = seed_vendor_profiles(&app_handle);
+            tracing::info!("HidPoller: loaded {} vendor profile(s)", vendor_profiles.len());
+
+            // Create HidApi once — HidApi::new() can be slow on Windows
+            // (2-5s) when enumerating Bluetooth HID devices.
+            let mut api = loop {
+                let t0 = std::time::Instant::now();
+                match HidApi::new() {
+                    Ok(a) => {
+                        tracing::info!(
+                            "HidPoller: HidApi::new() ok in {}ms",
+                            t0.elapsed().as_millis()
+                        );
+                        break a;
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "HidPoller: HidApi::new() FAILED after {}ms: {e:?}",
+                            t0.elapsed().as_millis()
+                        );
+                        thread::sleep(RETRY_INTERVAL);
+                        if !running.load(Ordering::SeqCst) {
+                            tracing::info!("HidPoller stopped during init");
+                            return;
+                        }
+                    }
+                }
+            };
+            let mut first_discovery = true;
+
+            'outer: loop {
+                if !running.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                // Reload vendor profiles from disk if save_vendor_profile wrote one
+                if vendor_profiles_dirty.swap(false, Ordering::SeqCst) {
+                    vendor_profiles = seed_vendor_profiles(&app_handle);
+                    tracing::info!("HidPoller: reloaded {} vendor profile(s)", vendor_profiles.len());
+                }
+
+                // On re-discovery cycles, refresh the device list instead of
+                // recreating HidApi (avoids the expensive SetupAPI enumeration
+                // on Windows when Bluetooth HID devices are present).
+                if !first_discovery {
+                    let t0 = std::time::Instant::now();
+                    if let Err(e) = api.refresh_devices() {
+                        tracing::error!("HidPoller: refresh_devices FAILED: {e:?}");
+                        thread::sleep(RETRY_INTERVAL);
+                        continue 'outer;
+                    }
+                    tracing::debug!(
+                        "HidPoller: refresh_devices in {}ms",
+                        t0.elapsed().as_millis()
+                    );
+                }
+                first_discovery = false;
+
+                let mut poll_list: Vec<HidPollEntry> = Vec::new();
+
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::debug!("HidPoller: HID devices available:");
+                    for info in api.device_list() {
+                        tracing::debug!(
+                            "  {:04X}:{:04X} usage={:04X}:{:04X} path={} mfg={} prod={}",
+                            info.vendor_id(),
+                            info.product_id(),
+                            info.usage_page(),
+                            info.usage(),
+                            info.path().to_string_lossy(),
+                            info.manufacturer_string().unwrap_or("?"),
+                            info.product_string().unwrap_or("?")
+                        );
+                    }
+                }
+
+                for info in api.device_list() {
+                    let vid = info.vendor_id();
+                    let pid = info.product_id();
+
+                    // All controllers go through runtime HID report descriptor discovery
+                    if info.usage_page() != 1 || info.usage() != 5 {
+                        continue;
+                    }
+
+                    // Skip if VID:PID already in poll_list (avoid duplicates from composite devices)
+                    let dev_key = format!("{:04X}:{:04X}", vid, pid);
+                    if poll_list.iter().any(|e| e.id.starts_with(&dev_key)) {
+                        continue;
+                    }
+
+                    let product_name = info
+                        .product_string()
+                        .unwrap_or("Unknown Controller")
+                        .to_string();
+
+                    match hid_report_parser::discover_profile(
+                        &info.path().to_string_lossy(),
+                        &product_name,
+                        vid, pid,
+                        &vendor_profiles,
+                    ) {
+                        Ok(mut rp) => {
+                            let entry_id = format!("{:04X}:{:04X}_{}", vid, pid, poll_list.len());
+                            match api.open_path(info.path()) {
+                                Ok(device) => {
+                                    let axis_names: Vec<String> = rp.runtime.axes.iter()
+                                        .map(|a| a.name.to_string())
+                                        .collect();
+                                    // Initialize controller: send output report to enable
+                                    // standard gamepad input reports (required for PS4 DS4).
+                                    if rp.runtime.output_report_size > 0 {
+                                        let mut init_buf = vec![0u8; rp.runtime.output_report_size as usize];
+                                        init_buf[0] = 0x05; // output report ID (standard DS4)
+                                        init_buf[1] = 0xFF; // enable all features
+                                        if rp.runtime.send_output_report(&init_buf) {
+                                            tracing::info!("HidPoller: sent init output report for '{}'", entry_id);
+                                        } else {
+                                            tracing::debug!("HidPoller: init output report not supported for '{}'", entry_id);
+                                        }
+                                    }
+
+                                    // Write discovery dump to app data dir
+                                    if let Ok(dump_dir) = app_handle.path().app_data_dir() {
+                                        let _ = std::fs::create_dir_all(&dump_dir);
+                                        let dump_path = dump_dir.join(format!("hid_discovery_{:04X}_{:04X}.txt", vid, pid));
+                                        if let Err(e) = std::fs::write(&dump_path, &rp.discovery_dump) {
+                                            tracing::warn!("HidPoller: failed to write discovery dump: {e}");
+                                        }
+                                    }
+
+                                    // Close the CreateFileW handle from discover_profile().
+                                    // The poll loop uses the hidapi handle from open_path(),
+                                    // so keeping two handles to the same device causes
+                                    // Windows HID driver contention on HidD_* calls.
+                                    rp.runtime.close_device();
+
+                                    tracing::info!(
+                                        "HidPoller: discovered '{}' (id={}) — {:04X}:{:04X} axes=[{}] buttons={}",
+                                        product_name, entry_id, vid, pid,
+                                        axis_names.join(", "),
+                                        rp.button_count,
+                                    );
+                                    poll_list.push(HidPollEntry {
+                                        device,
+                                        profile: rp,
+                                        id: entry_id,
+                                        name: product_name,
+                                        vendor_id: vid,
+                                        product_id: pid,
+                                    });
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "HidPoller: failed to open discovered device ({:04X}:{:04X}): {e:?}",
+                                        vid, pid
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "HidPoller: discovery failed for {:04X}:{:04X}: {}",
+                                vid, pid, e
+                            );
+                        }
+                    }
+                }
+
+                has_controllers.store(!poll_list.is_empty(), Ordering::SeqCst);
+
+                if poll_list.is_empty() {
+                    // Quiet: empty HID is normal (keyboard/hotkeys only). Avoid spam every 2s.
+                    tracing::trace!(
+                        "HidPoller: no controllers found — retrying in {}ms",
+                        EMPTY_REDISCOVERY_INTERVAL.as_millis()
+                    );
+                    thread::sleep(EMPTY_REDISCOVERY_INTERVAL);
+                    continue 'outer;
+                }
+
+                let info_list = build_info_list(&poll_list, &vendor_profiles);
+
+                *controllers.lock().unwrap() = info_list.clone();
+                let _ = app_handle.emit(events::CONTROLLER_LIST_CHANGED, info_list);
+
+                let mut poll_count: u64 = 0;
+                let mut previous_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+                let mut previous_buttons: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+                // Offsets that change almost every poll (clocks/counters) — suppress for raw UI spam.
+                let mut noise_hits: HashMap<String, HashMap<usize, u32>> = HashMap::new();
+                let mut noise_mask: HashMap<String, std::collections::HashSet<usize>> = HashMap::new();
+                const NOISE_HIT_THRESHOLD: u32 = 25; // ~1.25s of continuous change at 50ms
+                const NOISE_ONLY_EMIT_EVERY: u64 = 8; // still refresh UI occasionally for clocks
+
+                'poll: while running.load(Ordering::SeqCst) {
+                    poll_count += 1;
+                    let mut i = 0;
+
+                    while i < poll_list.len() {
+                        let (raw_axes, removed, buf_bytes) = {
+                            let entry = &mut poll_list[i];
+                            let report_len = entry.profile.runtime.report_size as usize;
+                            let preferred_rid = entry.profile.runtime.preferred_report_id;
+
+                            // Drain the HID interrupt queue. High-rate secondary reports
+                            // (touchpad / clocks) otherwise starve gamepad reports and
+                            // make sticks feel laggy on multi-RID devices.
+                            let mut by_rid: HashMap<u8, Vec<u8>> = HashMap::new();
+                            let mut last_buf: Option<Vec<u8>> = None;
+                            let mut should_remove = false;
+
+                            let mut first = vec![0u8; report_len];
+                            match entry.device.read_timeout(&mut first, 1) {
+                                Ok(n) if n > 0 => {
+                                    let rid = first.first().copied().unwrap_or(0);
+                                    let owned = first[..report_len.min(n.max(1))].to_vec();
+                                    // Keep full report_len buffer for delta compares
+                                    let mut full = vec![0u8; report_len];
+                                    let copy_n = owned.len().min(report_len);
+                                    full[..copy_n].copy_from_slice(&owned[..copy_n]);
+                                    by_rid.insert(rid, full.clone());
+                                    last_buf = Some(full);
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "HidPoller: read error on '{}' — removing: {e:?}",
+                                        entry.id
+                                    );
+                                    should_remove = true;
+                                }
+                            }
+
+                            if !should_remove {
+                                // Non-blocking drain of any queued reports
+                                for _ in 0..32 {
+                                    let mut b = vec![0u8; report_len];
+                                    match entry.device.read_timeout(&mut b, 0) {
+                                        Ok(n) if n > 0 => {
+                                            let rid = b.first().copied().unwrap_or(0);
+                                            let mut full = vec![0u8; report_len];
+                                            let copy_n = n.min(report_len);
+                                            full[..copy_n].copy_from_slice(&b[..copy_n]);
+                                            by_rid.insert(rid, full.clone());
+                                            last_buf = Some(full);
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+
+                            if should_remove {
+                                (HashMap::new(), true, vec![0u8; report_len])
+                            } else if let Some(buf) = preferred_rid
+                                .and_then(|rid| by_rid.remove(&rid))
+                                .or(last_buf)
+                            {
+                                if poll_count <= 15 || poll_count % 50 == 0 {
+                                    tracing::debug!(
+                                        "HidPoller: poll#{} rid=0x{:02X} (preferred={:?}) bytes={} vendor_mapped={} queued_rids={}",
+                                        poll_count,
+                                        buf.first().copied().unwrap_or(0),
+                                        preferred_rid,
+                                        buf.len(),
+                                        entry.profile.runtime.has_vendor_mappings(),
+                                        by_rid.len() + 1
+                                    );
+                                }
+                                let axes_map = entry.profile.runtime.extract_for_control(&buf);
+                                (axes_map, false, buf)
+                            } else {
+                                (HashMap::new(), false, vec![0u8; report_len])
+                            }
+                        };
+
+                        let controller_id = poll_list[i].id.clone();
+
+                        if removed {
+                            previous_bytes.remove(&controller_id);
+                            // Clear active profile on disconnect
+                            if let Ok(mut profiles) = active_profiles.write() {
+                                profiles.remove(&controller_id);
+                                tracing::info!("HidPoller: cleared active profile for disconnected controller '{}'", controller_id);
+                            }
+                            let _ = app_handle.emit(
+                                events::ACTIVE_PROFILE_CHANGED,
+                                ActiveProfileChanged {
+                                    controller_id: controller_id.clone(),
+                                    profile_name: None,
+                                },
+                            );
+                            poll_list.remove(i);
+                            if poll_list.is_empty() {
+                                has_controllers.store(false, Ordering::SeqCst);
+                                break 'poll;
+                            }
+                            continue;
+                        }
+
+                        // Byte deltas + noise masking (clocks/counters change every report).
+                        let all_deltas: Vec<ByteDelta> = if let Some(prev) = previous_bytes.get(&controller_id)
+                        {
+                            let max_len = prev.len().max(buf_bytes.len());
+                            (0..max_len)
+                                .filter(|&j| {
+                                    j >= buf_bytes.len()
+                                        || j >= prev.len()
+                                        || buf_bytes[j] != prev[j]
+                                })
+                                .map(|j| ByteDelta {
+                                    offset: j,
+                                    is_active: true,
+                                })
+                                .collect()
+                        } else {
+                            (0..buf_bytes.len())
+                                .map(|j| ByteDelta {
+                                    offset: j,
+                                    is_active: true,
+                                })
+                                .collect()
+                        };
+
+                        let hits = noise_hits.entry(controller_id.clone()).or_default();
+                        let mask = noise_mask.entry(controller_id.clone()).or_default();
+                        let changed: std::collections::HashSet<usize> =
+                            all_deltas.iter().map(|d| d.offset).collect();
+                        for off in 0..buf_bytes.len() {
+                            if changed.contains(&off) {
+                                let c = hits.entry(off).or_insert(0);
+                                *c = c.saturating_add(1);
+                                if *c >= NOISE_HIT_THRESHOLD {
+                                    mask.insert(off);
+                                }
+                            } else {
+                                hits.insert(off, 0);
+                            }
+                        }
+
+                        let signal_deltas: Vec<ByteDelta> = all_deltas
+                            .iter()
+                            .filter(|d| !mask.contains(&d.offset))
+                            .cloned()
+                            .collect();
+                        let only_noise =
+                            signal_deltas.is_empty() && !all_deltas.is_empty() && !mask.is_empty();
+
+                        let report_id = buf_bytes.first().copied().unwrap_or(0);
+                        // Emit when meaningful signal changed, or occasionally for full truth
+                        // (so noisy clocks still update slowly without flooding the WebView).
+                        let should_emit_raw = !signal_deltas.is_empty()
+                            || poll_count <= 3
+                            || (only_noise && poll_count % NOISE_ONLY_EMIT_EVERY == 0);
+
+                        if should_emit_raw && (!buf_bytes.is_empty()) {
+                            let emit_deltas = if only_noise {
+                                Vec::new() // no green "delta" spam for pure noise
+                            } else {
+                                signal_deltas
+                            };
+                            let _ = app_handle.emit(
+                                events::CONTROLLER_RAW_REPORT,
+                                RawReportPayload {
+                                    controller_id: controller_id.clone(),
+                                    report_id,
+                                    bytes: buf_bytes.clone(),
+                                    deltas: emit_deltas,
+                                },
+                            );
+                        }
+
+                        if poll_count == 40 && !mask.is_empty() {
+                            tracing::info!(
+                                "HidPoller: noise-masked {} byte offset(s) on '{}' (likely clocks/counters)",
+                                mask.len(),
+                                controller_id
+                            );
+                        }
+
+                        // Extract pressed digital controls, emit set changes, dispatch combos (≤2).
+                        {
+                            use crate::services::button_action_service::normalize_control_name;
+
+                            let entry = &poll_list[i];
+                            let mut current_buttons: std::collections::HashSet<String> =
+                                std::collections::HashSet::new();
+
+                            if entry.profile.runtime.has_vendor_mappings() {
+                                // Vendor SSOT: named buttons + dpad (already UPPERCASE).
+                                for name in entry
+                                    .profile
+                                    .runtime
+                                    .extract_pressed_control_buttons(&buf_bytes)
+                                {
+                                    current_buttons.insert(name);
+                                }
+                            } else {
+                                // Fallback: raw bit labels + dpad direction names.
+                                for &byte_offset in &entry.profile.button_byte_offsets {
+                                    if byte_offset as usize >= buf_bytes.len() {
+                                        continue;
+                                    }
+                                    let byte = buf_bytes[byte_offset as usize];
+                                    for bit in 0..8 {
+                                        if byte & (1 << bit) != 0 {
+                                            current_buttons.insert(normalize_control_name(
+                                                &format!("button_{}_{}", byte_offset, bit),
+                                            ));
+                                        }
+                                    }
+                                }
+                                for dpad_btn in
+                                    entry.profile.runtime.extract_dpad_buttons(&buf_bytes)
+                                {
+                                    current_buttons.insert(normalize_control_name(&dpad_btn));
+                                }
+                            }
+
+                            let prev = previous_buttons.entry(controller_id.clone()).or_default();
+                            let set_changed = *prev != current_buttons;
+
+                            if set_changed {
+                                let newly_pressed: Vec<String> =
+                                    current_buttons.difference(prev).cloned().collect();
+
+                                // Full pressed set for Last Button / Command UI.
+                                let mut buttons_list: Vec<String> =
+                                    current_buttons.iter().cloned().collect();
+                                buttons_list.sort();
+                                let _ = app_handle.emit(
+                                    events::CONTROLLER_BUTTONS_CHANGED,
+                                    serde_json::json!({
+                                        "controller_id": controller_id,
+                                        "buttons": buttons_list,
+                                    }),
+                                );
+
+                                // Individual presses for record mode (already friendly UPPERCASE).
+                                for button_name in &newly_pressed {
+                                    let _ = app_handle.emit(
+                                        events::CONTROLLER_BUTTON_PRESSED,
+                                        serde_json::json!({
+                                            "controller_id": controller_id,
+                                            "button": button_name,
+                                        }),
+                                    );
+                                }
+
+                                // Dispatch only when something was *pressed* (not pure release).
+                                // X then L1 while holding X → first fires X, then fires L1+X.
+                                // 3+ buttons (incl. dpad) → ignored inside dispatch_pressed_set.
+                                if !newly_pressed.is_empty() {
+                                    let profiles =
+                                        active_profiles.read().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(profile) = profiles.get(&controller_id) {
+                                        button_action_service
+                                            .dispatch_pressed_set(&current_buttons, profile);
+                                    }
+                                }
+                            }
+
+                            previous_buttons.insert(controller_id.clone(), current_buttons);
+                        }
+
+                        previous_bytes.insert(controller_id.clone(), buf_bytes);
+                        // Get per-controller active profile (with auto-activation on first poll)
+                        let profile_mapping = {
+                            let profiles = active_profiles.read().unwrap_or_else(|e| e.into_inner());
+                            if let Some(profile) = profiles.get(&controller_id) {
+                                profile.clone()
+                            } else {
+                                // Auto-activate via stable VID:PID key (matches set_active_profile persist).
+                                drop(profiles);
+                                let vid_pid = format!(
+                                    "{:04X}:{:04X}",
+                                    poll_list[i].vendor_id, poll_list[i].product_id
+                                );
+                                if let Some(profile_name) =
+                                    get_last_used_profile(&app_handle, &vid_pid)
+                                {
+                                    tracing::info!(
+                                        "HidPoller: auto-activating last-used profile '{}' for {} ({})",
+                                        profile_name, controller_id, vid_pid
+                                    );
+                                    let mut profiles =
+                                        active_profiles.write().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(profile) = profiles.get(&controller_id).cloned() {
+                                        profile
+                                    } else if let Some(profile) =
+                                        load_profile_by_name(&app_handle, &profile_name)
+                                    {
+                                        profiles.insert(controller_id.clone(), profile.clone());
+                                        let _ = app_handle.emit(
+                                            events::ACTIVE_PROFILE_CHANGED,
+                                            ActiveProfileChanged {
+                                                controller_id: controller_id.clone(),
+                                                profile_name: Some(profile_name),
+                                            },
+                                        );
+                                        profile
+                                    } else {
+                                        tracing::warn!(
+                                            "HidPoller: last-used profile '{}' not found on disk for {}",
+                                            profile_name, vid_pid
+                                        );
+                                        ControllerProfile::default()
+                                    }
+                                } else {
+                                    ControllerProfile::default()
+                                }
+                            }
+                        };
+
+                        // Y-axis inversion handled by profile's invert_tilt in ptz_controller::process_axis
+                        let mut mapped_axes = raw_axes.clone();
+
+                        let lt_raw = get_axis_by_name(&mapped_axes, "lt");
+                        let rt_raw = get_axis_by_name(&mapped_axes, "rt");
+                        let z_axis = (rt_raw - lt_raw).clamp(-1.0, 1.0);
+                        mapped_axes.insert("z_axis".to_string(), z_axis);
+
+                        // Only push axis UI updates when we got a real HID report this tick.
+                        // Empty read_timeout would otherwise flood the WebView with zero frames.
+                        if !raw_axes.is_empty() {
+                            let pan = get_axis_by_name(&mapped_axes, &profile_mapping.pan_axis);
+                            let tilt = get_axis_by_name(&mapped_axes, &profile_mapping.tilt_axis);
+                            let zoom = get_axis_by_name(&mapped_axes, &profile_mapping.zoom_axis);
+                            let pan_speed =
+                                get_axis_by_name(&mapped_axes, &profile_mapping.pan_tilt_speed_axis);
+                            let zoom_speed =
+                                get_axis_by_name(&mapped_axes, &profile_mapping.zoom_speed_axis);
+                            let left_x = get_axis_by_name(&mapped_axes, "left_x");
+                            let left_y = get_axis_by_name(&mapped_axes, "left_y");
+                            let right_x = get_axis_by_name(&mapped_axes, "right_x");
+                            let right_y = get_axis_by_name(&mapped_axes, "right_y");
+
+                            if let Ok(mut js) = joystick_values.write() {
+                                js.pan = pan;
+                                js.tilt = tilt;
+                                js.zoom = zoom;
+                                js.pan_speed = pan_speed;
+                                js.zoom_speed = zoom_speed;
+                                js.left_x = left_x;
+                                js.left_y = left_y;
+                                js.right_x = right_x;
+                                js.right_y = right_y;
+                                js.z_axis = z_axis;
+                                js.named_axes = mapped_axes.clone();
+                            }
+
+                            let _ = app_handle.emit(
+                                events::CONTROLLER_AXIS_CHANGED,
+                                AxisUpdate {
+                                    controller_id: controller_id.clone(),
+                                    pan,
+                                    tilt,
+                                    zoom,
+                                    pan_speed,
+                                    zoom_speed,
+                                    left_x,
+                                    left_y,
+                                    right_x,
+                                    right_y,
+                                    z_axis,
+                                    named_axes: mapped_axes.clone(),
+                                },
+                            );
+                        }
+
+                        i += 1;
+                    }
+
+                    thread::sleep(POLL_INTERVAL);
+                }
+            }
+
+            tracing::info!("HidPoller stopped");
+        });
+
+        *self.handle.lock().unwrap() = Some(handle);
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.handle.lock().unwrap().take() {
+            handle.join().ok();
+        }
+    }
+
+    pub fn has_controllers(&self) -> bool {
+        self.has_controllers.load(Ordering::SeqCst)
+    }
+}

@@ -1,0 +1,9 @@
+﻿{
+    "bugId":  "B-018",
+    "title":  "Wizard \u0027Edit in Byte Mapper\u0027 navigates to blank remap instead of Byte Mapper",
+    "status":  "fixed",
+    "priority":  "high",
+    "component":  "controller-setup-wizard, wizard-step-review, controller-remap-dialog",
+    "createdAt":  "2026-07-07T00:00:00Z",
+    "updatedAt":  "2026-07-17T00:18:35Z"
+}

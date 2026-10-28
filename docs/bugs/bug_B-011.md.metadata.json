@@ -1,0 +1,9 @@
+{
+    "bugId": "B-011",
+    "title": "HID button byte offsets computed from inflated cross-report bit cursor",
+    "status": "fixed",
+    "priority": "high",
+    "component": "hid_report_parser.rs",
+    "createdAt": "2026-06-17T12:00:00Z",
+    "updatedAt": "2026-06-17T12:30:00Z"
+}

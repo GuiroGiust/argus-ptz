@@ -1,0 +1,12 @@
+{
+  "taskId": "004-4.7",
+  "title": "Real get_webcam_resolutions",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-4",
+  "status": "planned",
+  "priority": "medium",
+  "effort": "S",
+  "dependencies": [],
+  "createdAt": "2026-07-12T18:00:00Z",
+  "updatedAt": "2026-07-12T18:00:00Z"
+}

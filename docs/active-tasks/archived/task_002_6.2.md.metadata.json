@@ -1,0 +1,10 @@
+{
+  "taskId": "task_002_6.2",
+  "epicId": "EPIC-002",
+  "storyId": "US-002-6",
+  "status": "completed",
+  "priority": "high",
+  "createdAt": "2026-07-05T00:00:00Z",
+  "updatedAt": "2026-07-06T00:00:00Z",
+  "assignedSkill": "react-zustand-ui-engineer"
+}

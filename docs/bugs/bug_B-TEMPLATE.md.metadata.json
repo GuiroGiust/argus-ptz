@@ -1,0 +1,9 @@
+{
+  "bugId": "B-<id>",
+  "title": "<Short title>",
+  "status": "open",
+  "priority": "<critical | high | medium | low>",
+  "component": "<module or file>",
+  "createdAt": "<ISO date>",
+  "updatedAt": "<ISO date>"
+}

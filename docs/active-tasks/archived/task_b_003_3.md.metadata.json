@@ -1,0 +1,11 @@
+{
+  "taskId": "task_b_003_3",
+  "bugId": "B-003",
+  "title": "HID report descriptor as primary discovery path",
+  "status": "completed",
+  "component": "input_service",
+  "createdAt": "2026-06-13T21:30:00Z",
+  "updatedAt": "2026-06-13T22:00:00Z",
+  "phases": ["A", "B", "C", "D"],
+  "currentPhase": "D"
+}

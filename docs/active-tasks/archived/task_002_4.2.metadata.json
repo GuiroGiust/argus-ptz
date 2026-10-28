@@ -1,0 +1,10 @@
+{
+  "taskId": "002-4.2",
+  "epicId": "EPIC-002",
+  "storyId": "US-002-4",
+  "title": "Frontend: RawBytesGrid, ByteCellPopover, OverviewTable",
+  "status": "completed",
+  "skill": "React + Zustand UI Engineer",
+  "createdAt": "2026-06-14T14:00:00Z",
+  "updatedAt": "2026-06-14T14:00:00Z"
+}

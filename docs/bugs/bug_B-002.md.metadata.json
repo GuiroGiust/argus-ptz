@@ -1,0 +1,9 @@
+{
+  "bugId": "B-002",
+  "title": "White flash on startup before UI loads",
+  "status": "fixed",
+  "priority": "high",
+  "component": "index.html, styles.css, tauri.conf.json",
+  "createdAt": "2026-06-14T00:00:00Z",
+  "updatedAt": "2026-06-14T00:00:00Z"
+}

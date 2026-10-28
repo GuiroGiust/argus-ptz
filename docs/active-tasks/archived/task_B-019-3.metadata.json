@@ -1,0 +1,19 @@
+{
+  "taskId": "B-019-3",
+  "bugId": "B-019",
+  "title": "Verify End-to-End Flow",
+  "status": "completed",
+  "priority": "high",
+  "component": "System-wide verification",
+  "createdAt": "2026-07-09T00:00:00Z",
+  "updatedAt": "2026-07-09T00:00:00Z",
+  "files": [],
+  "dependencies": ["B-019-1", "B-019-2"],
+  "acceptanceCriteria": [
+    "Auto-activation works on app restart",
+    "Badge appears for auto-activated profile",
+    "Profile name shown in PtzControlPanel",
+    "Multiple profile switching works correctly",
+    "Controller disconnect/reconnect preserves profile"
+  ]
+}

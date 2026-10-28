@@ -1,0 +1,284 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import {
+  PixelFormat,
+  parseBinaryFrame,
+  type FramePacket,
+} from "../../lib/frame-packet";
+import type { CameraConnectionStatus } from "../../lib/constants";
+import type { GridOverlay, MarginOverlay } from "../../stores/ui-store";
+import { useCameraCellSize } from "../../hooks/use-camera-cell-size";
+import { HeroOverlay } from "./hero-overlay";
+
+/** Live stream health for the status dot (not stale persisted store status alone). */
+type StreamHealth = "connecting" | "live" | "error" | "stopped";
+
+interface CameraFeedProps {
+  cameraId: string;
+  label: string;
+  status: CameraConnectionStatus;
+  active: boolean;
+  onSelect: (cameraId: string) => void;
+  /** UVC device index (hint) + bound device name */
+  deviceIndex?: number;
+  deviceName?: string;
+  muted?: boolean;
+  /**
+   * Hero/PiP: fill parent bounds (no forced 16:9 height) so docked controls
+   * below the feed cannot be overlapped by a tall aspect-ratio box.
+   */
+  fillContainer?: boolean;
+  /**
+   * PiP sidebar: 320×180 + Thumbnail capture. Changing this must NOT restart
+   * the UVC session — only mode/resolution (fast path for <200 ms switches).
+   */
+  lowResPreview?: boolean;
+  /**
+   * Multi-camera grid: all tiles Live at ≤640×360 for memory/CPU.
+   */
+  multiTile?: boolean;
+  /** Hero camera grid overlay. */
+  gridOverlay?: GridOverlay;
+  /** Hero camera margin/safe-area overlay. */
+  marginOverlay?: MarginOverlay;
+}
+
+export function CameraFeed({
+  cameraId,
+  label,
+  status,
+  active,
+  onSelect,
+  deviceIndex: _deviceIndex,
+  deviceName: _deviceName,
+  fillContainer = false,
+  lowResPreview = false,
+  multiTile = false,
+  gridOverlay = "none",
+  marginOverlay = "none",
+}: CameraFeedProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const latestFrameRef = useRef<FramePacket | null>(null);
+  const decodedBitmapRef = useRef<ImageBitmap | null>(null);
+  const prevBitmapRef = useRef<ImageBitmap | null>(null);
+  const rAFIdRef = useRef(0);
+  const decodeGenRef = useRef(0);
+  const [health, setHealth] = useState<StreamHealth>("connecting");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const videoSizeRef = useRef<{ w: number; h: number } | null>(null);
+  const [, setVideoTick] = useState(0);
+
+  useCameraCellSize(containerRef, {
+    cameraId,
+    isActive: active && !lowResPreview && !multiTile,
+    lowResPreview,
+    multiTile,
+  });
+
+  const syncCanvasSize = useCallback((w: number, h: number) => {
+    const c = canvasRef.current;
+    if (c && (c.width !== w || c.height !== h)) {
+      c.width = w;
+      c.height = h;
+    }
+    const prev = videoSizeRef.current;
+    if (!prev || prev.w !== w || prev.h !== h) {
+      videoSizeRef.current = { w, h };
+      setVideoTick((t) => t + 1);
+    }
+  }, []);
+
+  const clearCanvas = useCallback(() => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, c.width || 16, c.height || 9);
+  }, []);
+
+  const drawFrame = useCallback(() => {
+    const c = canvasRef.current;
+    const frame = latestFrameRef.current;
+    if (!c || !frame) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+
+    if (frame.format === PixelFormat.Jpeg) {
+      const bm = decodedBitmapRef.current;
+      if (bm) ctx.drawImage(bm, 0, 0);
+    } else {
+      syncCanvasSize(frame.width, frame.height);
+      const img = ctx.createImageData(frame.width, frame.height);
+      img.data.set(frame.data);
+      ctx.putImageData(img, 0, 0);
+    }
+  }, [syncCanvasSize]);
+
+  useEffect(() => {
+    let running = true;
+    const loop = () => {
+      if (!running) return;
+      drawFrame();
+      rAFIdRef.current = requestAnimationFrame(loop);
+    };
+    rAFIdRef.current = requestAnimationFrame(loop);
+    return () => {
+      running = false;
+      cancelAnimationFrame(rAFIdRef.current);
+    };
+  }, [drawFrame]);
+
+  // ── Session lifecycle: start once per cameraId (do NOT depend on lowResPreview) ──
+  useEffect(() => {
+    if (!cameraId) return;
+
+    let cancelled = false;
+    // Packed binary frames (004-B Option B) — not base64 JSON.
+    const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
+    let frameCount = 0;
+    decodeGenRef.current = 0;
+    setHealth("connecting");
+    setErrorMsg(null);
+
+    channel.onmessage = (raw) => {
+      if (cancelled) return;
+
+      const packet = parseBinaryFrame(raw);
+      if (!packet || packet.data.length === 0) return;
+      if (packet.camera_id && packet.camera_id !== cameraId) return;
+
+      if (frameCount === 0) {
+        setHealth("live");
+      }
+      frameCount++;
+
+      if (packet.format === PixelFormat.Jpeg) {
+        const gen = ++decodeGenRef.current;
+        // Copy into a fresh buffer so Blob owns stable memory (subarray views can detach).
+        const copy = new Uint8Array(packet.data.byteLength);
+        copy.set(packet.data);
+        const blob = new Blob([copy], { type: "image/jpeg" });
+        createImageBitmap(blob).then((bm) => {
+          // Drop stale async decodes — prevents ImageBitmap leak under load.
+          if (cancelled || gen !== decodeGenRef.current) {
+            bm.close();
+            return;
+          }
+          syncCanvasSize(bm.width, bm.height);
+          if (prevBitmapRef.current) prevBitmapRef.current.close();
+          prevBitmapRef.current = bm;
+          decodedBitmapRef.current = bm;
+        }).catch(() => {});
+      }
+
+      latestFrameRef.current = packet;
+    };
+
+    invoke("start_video", { cameraId, onFrame: channel })
+      .then(() => {
+        if (!cancelled && frameCount === 0) {
+          setHealth("connecting");
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const msg =
+          err && typeof err === "object" && "message" in err
+            ? String((err as { message: string }).message)
+            : String(err);
+        console.error(`[CameraFeed] ${cameraId}:`, err);
+        setHealth("error");
+        setErrorMsg(msg);
+        clearCanvas();
+      });
+
+    return () => {
+      cancelled = true;
+      decodeGenRef.current += 1;
+      latestFrameRef.current = null;
+      decodedBitmapRef.current = null;
+      if (prevBitmapRef.current) {
+        prevBitmapRef.current.close();
+        prevBitmapRef.current = null;
+      }
+      setHealth("stopped");
+      invoke("stop_video", { cameraId }).catch(() => {});
+    };
+  }, [cameraId, syncCanvasSize, clearCanvas]);
+
+  // ── Mode only: Live ↔ Thumbnail without tearing down the session ──
+  useEffect(() => {
+    if (!cameraId) return;
+    // multiTile stays Live (full rate); only PiP sidebar / idle thumbs use Thumbnail.
+    const mode = lowResPreview && !multiTile ? "Thumbnail" : "Live";
+    invoke("set_camera_capture_mode", { cameraId, mode }).catch(() => {});
+  }, [cameraId, lowResPreview, multiTile]);
+
+  const showGreen = health === "live" && status !== "Error";
+  const showRed = health === "error" || status === "Error";
+  const showAmber = health === "connecting" && !showRed;
+
+  return (
+    <div
+      ref={containerRef}
+      className={`relative overflow-hidden rounded-lg bg-black ${active ? "ring-2 ring-accent" : ""} ${
+        fillContainer ? "h-full w-full min-h-0" : ""
+      }`}
+      style={fillContainer ? undefined : { aspectRatio: "16/9" }}
+    >
+      <canvas ref={canvasRef} className="w-full h-full object-contain" />
+      <HeroOverlay
+        grid={gridOverlay}
+        margin={marginOverlay}
+        videoWidth={videoSizeRef.current?.w}
+        videoHeight={videoSizeRef.current?.h}
+      />
+      {health === "error" && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center p-3 pointer-events-none">
+          <p className="text-red-400 text-xs font-medium text-center">No signal</p>
+          {errorMsg && (
+            <p className="text-content-secondary/70 text-[10px] text-center mt-1 line-clamp-3">
+              {errorMsg}
+            </p>
+          )}
+        </div>
+      )}
+      {health === "connecting" && (
+        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+          <p className="text-content-secondary/60 text-xs">…</p>
+        </div>
+      )}
+      <button
+        type="button"
+        onClick={() => onSelect(cameraId)}
+        aria-label={`Select ${label}`}
+        className="absolute inset-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset"
+      />
+      <div className="absolute bottom-0 left-0 right-0 p-2 flex items-center gap-2 pointer-events-none">
+        <span className="text-xs font-medium text-white drop-shadow-md truncate">
+          {active && fillContainer ? (
+            <span className="text-accent-light mr-1.5">●</span>
+          ) : null}
+          {label}
+        </span>
+        {showGreen && (
+          <span
+            className="w-2 h-2 rounded-full bg-green-500 shrink-0"
+            title="Live"
+          />
+        )}
+        {showAmber && (
+          <span
+            className="w-2 h-2 rounded-full bg-amber-400 shrink-0 animate-pulse"
+            title="…"
+          />
+        )}
+        {showRed && (
+          <span className="w-2 h-2 rounded-full bg-red-500 shrink-0" title="Err" />
+        )}
+      </div>
+    </div>
+  );
+}

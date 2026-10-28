@@ -1,0 +1,626 @@
+//! UVC / USB PTZ control transport (`CameraProtocol::Uvc`).
+//!
+//! Windows: DirectShow `IAMCameraControl` (pan/tilt/zoom).
+//! Other OS: compile-time stub returning a clear error.
+
+use async_trait::async_trait;
+use tracing::{debug, info, warn};
+
+use crate::models::{AppError, ControlConnectionSettings, UvcSettings};
+use crate::transports::traits::{CameraTransport, TransportResult};
+
+/// Fraction of full range moved per tick at full stick + full speed.
+const RELATIVE_RANGE_FRACTION: f64 = 0.04;
+
+/// UVC Camera Terminal control transport.
+#[derive(Debug)]
+pub struct UvcControlTransport {
+    device_name: String,
+    device_index: u32,
+}
+
+impl UvcControlTransport {
+    pub fn new(device_name: impl Into<String>, device_index: u32) -> Self {
+        Self {
+            device_name: device_name.into(),
+            device_index,
+        }
+    }
+
+    pub async fn from_settings(settings: &ControlConnectionSettings) -> TransportResult<Self> {
+        let name = settings.uvc_device_name.trim().to_string();
+        let index = settings.uvc_device_index;
+        // Identity may be name and/or index (0 is valid). Open failures surface on first command/probe.
+        let transport = Self::new(name, index);
+        info!(
+            device = %transport.device_name,
+            index = transport.device_index,
+            "UvcControlTransport created"
+        );
+        Ok(transport)
+    }
+
+    pub async fn from_settings_and_uvc(
+        settings: &ControlConnectionSettings,
+        uvc: &UvcSettings,
+    ) -> TransportResult<Self> {
+        let merged = settings.clone().with_uvc_identity(uvc);
+        Self::from_settings(&merged).await
+    }
+
+    /// Capability probe without retaining a long-lived exclusive open.
+    pub async fn probe(&self) -> TransportResult<String> {
+        let name = self.device_name.clone();
+        let index = self.device_index;
+        tokio::task::spawn_blocking(move || backend::probe_device(&name, index))
+            .await
+            .map_err(|e| AppError::Internal(format!("UVC control probe join error: {e}")))?
+    }
+
+    async fn run_blocking<F, T>(&self, f: F) -> TransportResult<T>
+    where
+        F: Fn(&str, u32) -> TransportResult<T> + Send + Sync + 'static,
+        T: Send + 'static,
+    {
+        let name = self.device_name.clone();
+        let index = self.device_index;
+        // Yield UVC video capture if dual-open bind fails (see uvc_device_gate).
+        tokio::task::spawn_blocking(move || {
+            crate::video::uvc_device_gate::with_control_access(
+                &name,
+                index,
+                || f(&name, index),
+                || f(&name, index),
+            )
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("UVC control worker join error: {e}")))?
+    }
+}
+
+#[async_trait]
+impl CameraTransport for UvcControlTransport {
+    async fn send_async(&self, _command: Vec<u8>, _delay_ms: u64) -> TransportResult<()> {
+        Err(AppError::Internal(
+            "UVC control does not accept raw byte commands".into(),
+        ))
+    }
+
+    async fn send_pan_tilt_relative(
+        &self,
+        pan: f64,
+        tilt: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        if pan.abs() < 0.01 && tilt.abs() < 0.01 {
+            // Absolute UVC CT has no continuous "stop" — holding position is a no-op.
+            return Ok(());
+        }
+        let pan = pan.clamp(-1.0, 1.0);
+        let tilt = tilt.clamp(-1.0, 1.0);
+        let speed = speed.clamp(0.0, 1.0).max(0.05);
+        self.run_blocking(move |name, index| {
+            backend::adjust_pan_tilt(name, index, pan, tilt, speed)
+        })
+        .await
+    }
+
+    async fn send_zoom_relative(&self, zoom: f64, speed: f64) -> TransportResult<()> {
+        if zoom.abs() < 0.01 {
+            return Ok(());
+        }
+        let zoom = zoom.clamp(-1.0, 1.0);
+        let speed = speed.clamp(0.0, 1.0).max(0.05);
+        self.run_blocking(move |name, index| backend::adjust_zoom(name, index, zoom, speed))
+            .await
+    }
+
+    async fn send_pan_tilt_absolute(
+        &self,
+        pan: f64,
+        tilt: f64,
+        _speed: f64,
+    ) -> TransportResult<()> {
+        let pan = pan.clamp(-1.0, 1.0);
+        let tilt = tilt.clamp(-1.0, 1.0);
+        self.run_blocking(move |name, index| backend::set_pan_tilt_absolute(name, index, pan, tilt))
+            .await
+    }
+
+    async fn send_zoom_absolute(&self, zoom: f64, _speed: f64) -> TransportResult<()> {
+        let zoom = zoom.clamp(-1.0, 1.0);
+        self.run_blocking(move |name, index| backend::set_zoom_absolute(name, index, zoom))
+            .await
+    }
+
+    async fn recall_preset(
+        &self,
+        pan: f64,
+        tilt: f64,
+        zoom: f64,
+        _focus: f64,
+    ) -> TransportResult<()> {
+        self.send_pan_tilt_absolute(pan, tilt, 0.5).await?;
+        if zoom.abs() > 0.001 {
+            self.send_zoom_absolute(zoom, 0.5).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_command(&self, command: Vec<u8>) -> TransportResult<()> {
+        self.send_async(command, 0).await
+    }
+}
+
+// ── Platform backends ────────────────────────────────────────────────────────
+
+#[cfg(windows)]
+mod backend {
+    use super::*;
+    use windows::core::{Interface, GUID};
+    use windows::Win32::Media::DirectShow::{
+        IBaseFilter, ICreateDevEnum, IAMCameraControl, CameraControl_Flags_Manual,
+        CameraControl_Focus, CameraControl_Pan, CameraControl_Tilt, CameraControl_Zoom,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CreateBindCtx, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, IBindCtx, IEnumMoniker, IMoniker,
+    };
+    use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
+    use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BSTR};
+
+    // Standard DirectShow CLSIDs (not always exported by the windows crate).
+    const CLSID_SYSTEM_DEVICE_ENUM: GUID =
+        GUID::from_u128(0x62be5d10_60eb_11d0_bd3b_00a0c911ce86);
+    const CLSID_VIDEO_INPUT_DEVICE_CATEGORY: GUID =
+        GUID::from_u128(0x860bb310_5d01_11d0_bd3b_00a0c911ce86);
+
+    struct ComGuard;
+    impl ComGuard {
+        fn init() -> TransportResult<Self> {
+            unsafe {
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                // S_OK (0), S_FALSE (1) = already initialized on this thread — both OK.
+                if hr.is_err() && hr.0 != 1 {
+                    // RPC_E_CHANGED_MODE etc.
+                    if hr.0 as u32 != 0x80010106 {
+                        return Err(AppError::Internal(format!(
+                            "CoInitializeEx failed: 0x{:08X}",
+                            hr.0 as u32
+                        )));
+                    }
+                }
+            }
+            Ok(Self)
+        }
+    }
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+
+    struct DeviceCaps {
+        pan: Option<PropRange>,
+        tilt: Option<PropRange>,
+        zoom: Option<PropRange>,
+        #[allow(dead_code)]
+        focus: Option<PropRange>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct PropRange {
+        min: i32,
+        max: i32,
+        step: i32,
+    }
+
+    impl PropRange {
+        fn span(&self) -> i32 {
+            (self.max - self.min).max(1)
+        }
+
+        fn clamp(&self, v: i32) -> i32 {
+            v.clamp(self.min, self.max)
+        }
+
+        fn from_norm(&self, norm: f64) -> i32 {
+            let n = norm.clamp(-1.0, 1.0);
+            let t = (n + 1.0) * 0.5;
+            let v = self.min as f64 + t * self.span() as f64;
+            self.clamp(v.round() as i32)
+        }
+    }
+
+    fn open_camera_control(
+        device_name: &str,
+        device_index: u32,
+    ) -> TransportResult<(IBaseFilter, IAMCameraControl, String)> {
+        unsafe {
+            let dev_enum: ICreateDevEnum =
+                CoCreateInstance(&CLSID_SYSTEM_DEVICE_ENUM, None, CLSCTX_INPROC_SERVER).map_err(
+                    |e| {
+                        AppError::Internal(format!(
+                            "Failed to create SystemDeviceEnum: {e}"
+                        ))
+                    },
+                )?;
+
+            let mut enum_mon: Option<IEnumMoniker> = None;
+            dev_enum
+                .CreateClassEnumerator(&CLSID_VIDEO_INPUT_DEVICE_CATEGORY, &mut enum_mon, 0)
+                .map_err(|e| {
+                    AppError::Internal(format!("CreateClassEnumerator failed: {e}"))
+                })?;
+
+            let enum_mon = enum_mon.ok_or_else(|| {
+                AppError::Internal("No video input devices found".into())
+            })?;
+
+            let bind_ctx: IBindCtx = CreateBindCtx(0).map_err(|e| {
+                AppError::Internal(format!("CreateBindCtx failed: {e}"))
+            })?;
+
+            let mut index: u32 = 0;
+            let mut matched: Option<(IMoniker, String)> = None;
+            let want_name = device_name.trim();
+
+            loop {
+                let mut monikers: [Option<IMoniker>; 1] = [None];
+                let mut fetched = 0u32;
+                let hr = enum_mon.Next(&mut monikers, Some(&mut fetched));
+                if hr.is_err() || fetched == 0 {
+                    break;
+                }
+                let moniker = match monikers[0].take() {
+                    Some(m) => m,
+                    None => break,
+                };
+
+                let friendly = moniker_friendly_name(&moniker).unwrap_or_else(|| {
+                    format!("Video device {index}")
+                });
+
+                let name_match = !want_name.is_empty()
+                    && (friendly.eq_ignore_ascii_case(want_name)
+                        || friendly.to_lowercase().contains(&want_name.to_lowercase())
+                        || want_name.to_lowercase().contains(&friendly.to_lowercase()));
+
+                let index_match = want_name.is_empty() && index == device_index;
+
+                if name_match || index_match {
+                    matched = Some((moniker, friendly));
+                    break;
+                }
+
+                index += 1;
+            }
+
+            let (moniker, friendly) = matched.ok_or_else(|| {
+                if want_name.is_empty() {
+                    AppError::Internal(format!(
+                        "No UVC device at index {device_index}"
+                    ))
+                } else {
+                    AppError::Internal(format!(
+                        "UVC device not found: '{want_name}' (index hint {device_index})"
+                    ))
+                }
+            })?;
+
+            let filter: IBaseFilter = moniker.BindToObject(&bind_ctx, None).map_err(|e| {
+                AppError::Internal(format!(
+                    "Failed to bind video filter for '{friendly}': {e} (device may be busy)"
+                ))
+            })?;
+
+            let cam_ctrl: IAMCameraControl = filter.cast().map_err(|e| {
+                AppError::Internal(format!(
+                    "Device '{friendly}' has no IAMCameraControl (not a UVC PTZ head?): {e}"
+                ))
+            })?;
+
+            Ok((filter, cam_ctrl, friendly))
+        }
+    }
+
+    unsafe fn moniker_friendly_name(moniker: &IMoniker) -> Option<String> {
+        let bind_ctx = CreateBindCtx(0).ok()?;
+        let bag: IPropertyBag = moniker.BindToStorage(&bind_ctx, None).ok()?;
+        let mut var = VARIANT::default();
+        let key = windows::core::w!("FriendlyName");
+        if bag.Read(key, &mut var, None).is_err() {
+            let _ = VariantClear(&mut var);
+            return None;
+        }
+        let name = if var.Anonymous.Anonymous.vt == VT_BSTR {
+            let bstr = &var.Anonymous.Anonymous.Anonymous.bstrVal;
+            bstr.to_string()
+        } else {
+            String::new()
+        };
+        let _ = VariantClear(&mut var);
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    unsafe fn get_range(ctrl: &IAMCameraControl, prop: i32) -> Option<PropRange> {
+        let mut min = 0i32;
+        let mut max = 0i32;
+        let mut step = 1i32;
+        let mut default = 0i32;
+        let mut flags = 0i32;
+        if ctrl
+            .GetRange(prop, &mut min, &mut max, &mut step, &mut default, &mut flags)
+            .is_err()
+        {
+            return None;
+        }
+        if max <= min {
+            return None;
+        }
+        Some(PropRange {
+            min,
+            max,
+            step: step.max(1),
+        })
+    }
+
+    unsafe fn get_value(ctrl: &IAMCameraControl, prop: i32) -> TransportResult<i32> {
+        let mut value = 0i32;
+        let mut flags = 0i32;
+        ctrl.Get(prop, &mut value, &mut flags).map_err(|e| {
+            AppError::Internal(format!("IAMCameraControl::Get failed: {e}"))
+        })?;
+        Ok(value)
+    }
+
+    unsafe fn set_value(ctrl: &IAMCameraControl, prop: i32, value: i32) -> TransportResult<()> {
+        ctrl.Set(prop, value, CameraControl_Flags_Manual.0)
+            .map_err(|e| {
+                AppError::Internal(format!(
+                    "IAMCameraControl::Set failed (prop={prop}, value={value}): {e}"
+                ))
+            })
+    }
+
+    unsafe fn query_caps(ctrl: &IAMCameraControl) -> DeviceCaps {
+        DeviceCaps {
+            pan: get_range(ctrl, CameraControl_Pan.0),
+            tilt: get_range(ctrl, CameraControl_Tilt.0),
+            zoom: get_range(ctrl, CameraControl_Zoom.0),
+            focus: get_range(ctrl, CameraControl_Focus.0),
+        }
+    }
+
+    fn with_control<R>(
+        device_name: &str,
+        device_index: u32,
+        f: impl FnOnce(&IAMCameraControl, &DeviceCaps, &str) -> TransportResult<R>,
+    ) -> TransportResult<R> {
+        let _com = ComGuard::init()?;
+        let (_filter, ctrl, friendly) = open_camera_control(device_name, device_index)?;
+        let caps = unsafe { query_caps(&ctrl) };
+        if caps.pan.is_none() && caps.tilt.is_none() && caps.zoom.is_none() {
+            return Err(AppError::Internal(format!(
+                "Device '{friendly}' exposes no pan/tilt/zoom camera controls"
+            )));
+        }
+        f(&ctrl, &caps, &friendly)
+    }
+
+    pub fn probe_device(device_name: &str, device_index: u32) -> TransportResult<String> {
+        with_control(device_name, device_index, |_ctrl, caps, friendly| {
+            let mut parts = Vec::new();
+            if caps.pan.is_some() {
+                parts.push("pan");
+            }
+            if caps.tilt.is_some() {
+                parts.push("tilt");
+            }
+            if caps.zoom.is_some() {
+                parts.push("zoom");
+            }
+            Ok(format!(
+                "OK — UVC PTZ controls on '{friendly}' ({})",
+                parts.join(", ")
+            ))
+        })
+    }
+
+    fn relative_delta(range: &PropRange, axis: f64, speed: f64) -> i32 {
+        let span = range.span() as f64;
+        let raw = axis * speed * span * RELATIVE_RANGE_FRACTION;
+        let mut d = raw.round() as i32;
+        if d == 0 && axis.abs() > 0.01 {
+            d = range.step * if axis > 0.0 { 1 } else { -1 };
+        }
+        d
+    }
+
+    pub fn adjust_pan_tilt(
+        device_name: &str,
+        device_index: u32,
+        pan: f64,
+        tilt: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        with_control(device_name, device_index, |ctrl, caps, _| unsafe {
+            if pan.abs() >= 0.01 {
+                if let Some(r) = caps.pan {
+                    let cur = get_value(ctrl, CameraControl_Pan.0)?;
+                    let next = r.clamp(cur + relative_delta(&r, pan, speed));
+                    if next != cur {
+                        set_value(ctrl, CameraControl_Pan.0, next)?;
+                        debug!(cur, next, "UVC pan adjusted");
+                    }
+                } else {
+                    warn!("UVC pan not supported on this device");
+                }
+            }
+            if tilt.abs() >= 0.01 {
+                if let Some(r) = caps.tilt {
+                    let cur = get_value(ctrl, CameraControl_Tilt.0)?;
+                    // Screen-up is usually positive tilt stick; many UVC devices invert — leave raw.
+                    let next = r.clamp(cur + relative_delta(&r, tilt, speed));
+                    if next != cur {
+                        set_value(ctrl, CameraControl_Tilt.0, next)?;
+                        debug!(cur, next, "UVC tilt adjusted");
+                    }
+                } else {
+                    warn!("UVC tilt not supported on this device");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn adjust_zoom(
+        device_name: &str,
+        device_index: u32,
+        zoom: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        with_control(device_name, device_index, |ctrl, caps, _| unsafe {
+            let r = caps.zoom.ok_or_else(|| {
+                AppError::Internal("UVC zoom not supported on this device".into())
+            })?;
+            let cur = get_value(ctrl, CameraControl_Zoom.0)?;
+            let next = r.clamp(cur + relative_delta(&r, zoom, speed));
+            if next != cur {
+                set_value(ctrl, CameraControl_Zoom.0, next)?;
+                debug!(cur, next, "UVC zoom adjusted");
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_pan_tilt_absolute(
+        device_name: &str,
+        device_index: u32,
+        pan: f64,
+        tilt: f64,
+    ) -> TransportResult<()> {
+        with_control(device_name, device_index, |ctrl, caps, _| unsafe {
+            if let Some(r) = caps.pan {
+                set_value(ctrl, CameraControl_Pan.0, r.from_norm(pan))?;
+            }
+            if let Some(r) = caps.tilt {
+                set_value(ctrl, CameraControl_Tilt.0, r.from_norm(tilt))?;
+            }
+            if caps.pan.is_none() && caps.tilt.is_none() {
+                return Err(AppError::Internal(
+                    "UVC pan/tilt absolute not supported".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_zoom_absolute(
+        device_name: &str,
+        device_index: u32,
+        zoom: f64,
+    ) -> TransportResult<()> {
+        with_control(device_name, device_index, |ctrl, caps, _| unsafe {
+            let r = caps.zoom.ok_or_else(|| {
+                AppError::Internal("UVC zoom absolute not supported".into())
+            })?;
+            set_value(ctrl, CameraControl_Zoom.0, r.from_norm(zoom))?;
+            Ok(())
+        })
+    }
+
+}
+
+#[cfg(not(windows))]
+mod backend {
+    use super::*;
+
+    pub fn probe_device(_device_name: &str, _device_index: u32) -> TransportResult<String> {
+        Err(AppError::Internal(
+            "UVC PTZ control is only supported on Windows in this build".into(),
+        ))
+    }
+
+    pub fn adjust_pan_tilt(
+        _device_name: &str,
+        _device_index: u32,
+        _pan: f64,
+        _tilt: f64,
+        _speed: f64,
+    ) -> TransportResult<()> {
+        Err(AppError::Internal(
+            "UVC PTZ control is only supported on Windows in this build".into(),
+        ))
+    }
+
+    pub fn adjust_zoom(
+        _device_name: &str,
+        _device_index: u32,
+        _zoom: f64,
+        _speed: f64,
+    ) -> TransportResult<()> {
+        Err(AppError::Internal(
+            "UVC PTZ control is only supported on Windows in this build".into(),
+        ))
+    }
+
+    pub fn set_pan_tilt_absolute(
+        _device_name: &str,
+        _device_index: u32,
+        _pan: f64,
+        _tilt: f64,
+    ) -> TransportResult<()> {
+        Err(AppError::Internal(
+            "UVC PTZ control is only supported on Windows in this build".into(),
+        ))
+    }
+
+    pub fn set_zoom_absolute(
+        _device_name: &str,
+        _device_index: u32,
+        _zoom: f64,
+    ) -> TransportResult<()> {
+        Err(AppError::Internal(
+            "UVC PTZ control is only supported on Windows in this build".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn raw_commands_rejected() {
+        let t = UvcControlTransport::new("none", 0);
+        let err = t.send_async(vec![1, 2, 3], 0).await.unwrap_err();
+        assert!(err.to_string().contains("raw byte"));
+    }
+
+    #[test]
+    fn with_uvc_identity_merges_name() {
+        let settings = ControlConnectionSettings {
+            protocol: CameraProtocol::Uvc,
+            ..Default::default()
+        };
+        let uvc = UvcSettings {
+            device_index: 2,
+            device_name: "My Cam".into(),
+            ..Default::default()
+        };
+        let merged = settings.with_uvc_identity(&uvc);
+        assert_eq!(merged.uvc_device_name, "My Cam");
+        assert_eq!(merged.uvc_device_index, 2);
+    }
+}
+
+// Re-export CameraProtocol for tests module convenience
+#[cfg(test)]
+use crate::models::CameraProtocol;

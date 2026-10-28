@@ -1,0 +1,13 @@
+{
+  "taskId": "004-3.1",
+  "title": "NDI/RTMP stubs + UI Coming Soon + architecture notes",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-3",
+  "status": "planned",
+  "priority": "medium",
+  "effort": "S",
+  "skill": "NDI Integration Specialist",
+  "dependencies": ["004-1.1"],
+  "createdAt": "2026-07-11T12:00:00Z",
+  "updatedAt": "2026-07-11T12:00:00Z"
+}

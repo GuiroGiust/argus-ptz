@@ -1,0 +1,25 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-10",
+  "task": "10.1",
+  "status": "completed",
+  "priority": "high",
+  "files": [
+    "src-tauri/src/state.rs",
+    "src-tauri/src/commands/controller_commands.rs",
+    "src-tauri/src/services/input_service_windows.rs",
+    "src-tauri/src/services/ptz_controller.rs",
+    "src-tauri/src/lib.rs",
+    "src/lib/constants.ts"
+  ],
+  "dependencies": [],
+  "acceptance": [
+    "set_active_profile stores profile in active_profiles map",
+    "clear_active_profile removes entry from map",
+    "HID poller reads per-controller profile",
+    "Auto-activate fires on controller connect",
+    "Auto-clear fires on controller disconnect",
+    "cargo clippy passes",
+    "cargo test passes"
+  ]
+}

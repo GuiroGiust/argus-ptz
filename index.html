@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#000000" />
+    <style>
+      html, body, #root {
+        background: #000000;
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        width: 100%;
+      }
+      /* Minimal pre-React splash — replaced when React mounts into #root */
+      #boot-splash {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #000000;
+        color: #e27500;
+        font: 500 14px/1.4 system-ui, -apple-system, sans-serif;
+        letter-spacing: 0.02em;
+        pointer-events: none;
+        z-index: 0;
+      }
+    </style>
+    <title>Argus PTZ</title>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem("argus-ui-store");
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed.state && parsed.state.theme) {
+              document.documentElement.dataset.theme = parsed.state.theme;
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="boot-splash">Argus PTZ</div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

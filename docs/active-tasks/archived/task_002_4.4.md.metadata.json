@@ -1,0 +1,10 @@
+{
+  "taskId": "002_4.4",
+  "title": "D-pad Mapping in ControllerByteMapper UI",
+  "epic": "002",
+  "story": "US-002-4",
+  "status": "complete",
+  "priority": "high",
+  "createdAt": "2026-06-19T00:00:00Z",
+  "updatedAt": "2026-06-19T00:00:00Z"
+}

@@ -1,0 +1,42 @@
+# Last Session Notes
+
+**Updated:** 2026-07-18
+
+## Status
+
+| Area | Status |
+|------|--------|
+| Hero overlay context menu | **Done** — right-click menu on hero camera, grid + margin overlays, persisted |
+| EPIC-007 UVC image | Settings / Camera Configuration (selected source) |
+| Memory tooling | Tree WS includes WebView2 children |
+| **004-4.8 samples** | Idle 443 / 1-cam 503 / 2-cam 610 MiB tree — **FAIL** vs &lt;250 |
+| Grid multi-tile res | **≤640×360 Live** |
+| Binary frame IPC | **AFPk packed Channel&lt;Vec&lt;u8&gt;&gt;** (no base64 hot path) |
+| HidPoller empty spam | **trace** (no more 2s info spam) |
+
+## Memory samples (operator)
+
+```
+01:14:28  2 live:     tree 610.3 MiB (7 procs) · main 38.7 MiB
+01:19:36  1 live UVC: tree 503.1 MiB (7 procs) · main 34.2 MiB
+01:20:46  idle:       tree 443.2 MiB (7 procs) · main 30.4 MiB
+```
+
+### A. Is something logging / leaking?
+- **Not a disk log** growing the tree — HidPoller was only console `info` every 2s (now `trace`).
+- **~443 MiB idle** = WebView2 baseline (7 processes) with shell loaded.
+- **Growth over long sessions** was partly **ImageBitmap** races (stale decode not closed) — fixed with decode generation counter.
+- Per-cam add is ~60 MiB tree; restart for consistent measure is still good practice.
+
+### B/C code shipped
+1. Grid: `multiTile` → desired res 640×360, all tiles **Live** (no idle Thumbnail demotion).  
+2. Binary IPC: `FramePacket::to_binary_wire` + FE `parseBinaryFrame`.  
+3. HidPoller empty controller retry → `tracing::trace`.  
+
+## Re-measure after rebuild
+Idle / 1-cam / 2-cam tree WS again (expect lower IPC/string cost; WebView2 base still dominates).
+
+## Still open
+- Further memory (shared memory / WebCodecs) if tree still ≫250  
+- OBSBOT B-024…B-027  
+- EPIC-006 AI  

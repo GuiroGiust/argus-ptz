@@ -1,0 +1,363 @@
+use tauri::State;
+use uuid::Uuid;
+
+use crate::models::{AppError, AppErrorDto, CameraProtocol, PtzPose};
+use crate::state::{AppState, ManualPtzOverride};
+
+type CmdResult<T> = Result<T, AppErrorDto>;
+
+/// Build a transport for the active camera's control settings.
+/// Does **not** require Connected status — active camera + valid control is enough.
+async fn create_transport_for_active_camera(
+    state: &State<'_, AppState>,
+) -> Result<(Box<dyn crate::transports::CameraTransport>, String, uuid::Uuid), AppErrorDto> {
+    let (control, name, camera_id) = {
+        let mgr = state
+            .camera_manager
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        let camera = mgr
+            .get_active_camera()
+            .cloned()
+            .ok_or_else(|| AppError::NoActiveCamera.to_dto())?;
+        let control = camera.control.clone().with_uvc_identity(&camera.uvc);
+        (control, camera.source_name, camera.id)
+    };
+
+    if matches!(control.protocol, CameraProtocol::None) {
+        return Err(AppError::Internal("No control configured for active camera".to_string())
+            .to_dto());
+    }
+
+    // Apply default ports when form left port at 0 (same as connect probe).
+    let mut control = control;
+    if control.port == 0 {
+        control.port = match control.protocol {
+            CameraProtocol::ViscaUdp => 52381,
+            CameraProtocol::ObsbotOsc => 16284,
+            _ => control.port,
+        };
+    }
+
+    match control.protocol {
+        CameraProtocol::ViscaUdp | CameraProtocol::ObsbotOsc
+            if control.ip_address.trim().is_empty() =>
+        {
+            return Err(AppError::Internal(format!(
+                "Camera '{name}' has no control IP address"
+            ))
+            .to_dto());
+        }
+        CameraProtocol::Ndi
+            if control.ip_address.trim().is_empty() && control.serial_port.trim().is_empty() =>
+        {
+            return Err(AppError::Internal(format!(
+                "Camera '{name}' has no NDI source name for control"
+            ))
+            .to_dto());
+        }
+        CameraProtocol::ViscaSerial if control.serial_port.trim().is_empty() => {
+            return Err(AppError::Internal(format!(
+                "Camera '{name}' has no serial port configured"
+            ))
+            .to_dto());
+        }
+        CameraProtocol::Uvc
+            if control.uvc_device_name.trim().is_empty() && control.uvc_device_index == 0 =>
+        {
+            // Index 0 + empty name is still valid (first device). Allow.
+        }
+        _ => {}
+    }
+
+    let factory = {
+        let registry = state
+            .transport_registry
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        registry
+            .get_factory(&control.protocol)
+            .ok_or_else(|| AppError::ProtocolNotSupported(control.protocol.clone()).to_dto())?
+    };
+
+    let transport = factory(control)
+        .await
+        .map_err(|e| AppError::TransportError {
+            camera: name.clone(),
+            message: e.to_string(),
+        }
+        .to_dto())?;
+
+    // Continue OBSBOT (and similar) software pose from last known for this camera.
+    state.seed_transport_pose(&camera_id, transport.as_ref());
+
+    Ok((transport, name, camera_id))
+}
+
+/// Last software-tracked pose for a camera (or active camera if id omitted/empty).
+#[tauri::command]
+pub async fn get_last_ptz_pose(
+    state: State<'_, AppState>,
+    camera_id: Option<String>,
+) -> CmdResult<Option<PtzPose>> {
+    let id = if let Some(raw) = camera_id.filter(|s| !s.trim().is_empty()) {
+        Uuid::parse_str(&raw)
+            .map_err(|_| AppError::Internal(format!("Invalid UUID: {raw}")).to_dto())?
+    } else {
+        let mgr = state
+            .camera_manager
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        mgr.get_active_camera_id()
+            .ok_or_else(|| AppError::NoActiveCamera.to_dto())?
+    };
+    Ok(state.get_last_pose(&id))
+}
+
+/// Main Cameras "Speed" slider — **default** mult for pan/tilt & zoom (not camera max speed).
+/// Controller speed axes replace this only when above dead zone.
+#[tauri::command]
+pub async fn set_ui_ptz_speed_scale(state: State<'_, AppState>, scale: f64) -> CmdResult<()> {
+    let s = scale.clamp(0.05, 1.0);
+    if let Ok(mut slot) = state.ui_ptz_speed_scale.write() {
+        *slot = s;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_ui_ptz_speed_scale(state: State<'_, AppState>) -> CmdResult<f64> {
+    Ok(state
+        .ui_ptz_speed_scale
+        .read()
+        .map(|s| *s)
+        .unwrap_or(0.5)
+        .clamp(0.05, 1.0))
+}
+
+/// Arm/disarm stick + discrete camera control (Main Cameras only; off in Remap / other nav).
+#[tauri::command]
+pub async fn set_ptz_input_armed(state: State<'_, AppState>, armed: bool) -> CmdResult<()> {
+    let was = state.is_ptz_input_armed();
+    state.set_ptz_input_armed(armed);
+    if was && !armed {
+        // Drop UI override so we do not resume motion when re-arming mid-drag.
+        if let Ok(mut slot) = state.manual_ptz_override.write() {
+            *slot = None;
+        }
+    }
+    Ok(())
+}
+
+/// Continuous mouse/keyboard **axes** for the PTZ loop (speed comes from `ui_ptz_speed_scale`).
+#[tauri::command]
+pub async fn set_manual_ptz_axes(
+    state: State<'_, AppState>,
+    pan: f64,
+    tilt: f64,
+    zoom: f64,
+) -> CmdResult<()> {
+    let ov = ManualPtzOverride {
+        pan: pan.clamp(-1.0, 1.0),
+        tilt: tilt.clamp(-1.0, 1.0),
+        zoom: zoom.clamp(-1.0, 1.0),
+    };
+    if let Ok(mut slot) = state.manual_ptz_override.write() {
+        *slot = Some(ov);
+    }
+    Ok(())
+}
+
+/// Clear mouse/keyboard override so HID controller axes drive the loop again.
+#[tauri::command]
+pub async fn clear_manual_ptz_axes(state: State<'_, AppState>) -> CmdResult<()> {
+    if let Ok(mut slot) = state.manual_ptz_override.write() {
+        *slot = None;
+    }
+    Ok(())
+}
+
+/// One-shot PTZ (rarely needed). Prefer `set_manual_ptz_axes` for continuous drag.
+/// Still used as a fallback when the control loop is not running.
+#[tauri::command]
+pub async fn send_ptz_one_shot(
+    state: State<'_, AppState>,
+    pan: f64,
+    tilt: f64,
+    zoom: f64,
+    speed: f64,
+) -> CmdResult<()> {
+    // Prefer loop path when it is already running — update override only.
+    let loop_running = state
+        .ptz_controller
+        .read()
+        .map(|c| c.is_running())
+        .unwrap_or(false);
+    if loop_running {
+        // Update default mult + axes; loop applies mult × camera defaults.
+        let s = speed.clamp(0.05, 1.0);
+        if let Ok(mut slot) = state.ui_ptz_speed_scale.write() {
+            *slot = s;
+        }
+        return set_manual_ptz_axes(state, pan, tilt, zoom).await;
+    }
+
+    let (transport, name, camera_id) = create_transport_for_active_camera(&state).await?;
+    let camera_name = name.clone();
+
+    transport
+        .send_pan_tilt_relative(pan, tilt, speed)
+        .await
+        .map_err(|e| AppError::TransportError {
+            camera: camera_name.clone(),
+            message: e.to_string(),
+        }
+        .to_dto())?;
+
+    if zoom.abs() > 0.01 {
+        transport
+            .send_zoom_relative(zoom, speed)
+            .await
+            .map_err(|e| AppError::TransportError {
+                camera: name,
+                message: e.to_string(),
+            }
+            .to_dto())?;
+    }
+
+    state.record_transport_pose(camera_id, transport.as_ref());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_ptz_stop(state: State<'_, AppState>) -> CmdResult<()> {
+    // Always clear UI override first so the loop stops driving axes.
+    if let Ok(mut slot) = state.manual_ptz_override.write() {
+        *slot = None;
+    }
+
+    let loop_running = state
+        .ptz_controller
+        .read()
+        .map(|c| c.is_running())
+        .unwrap_or(false);
+    if loop_running {
+        // Loop will see zero controller axes and send stop on its cached transport.
+        return Ok(());
+    }
+
+    let (transport, name, camera_id) = create_transport_for_active_camera(&state).await?;
+
+    transport
+        .send_pan_tilt_relative(0.0, 0.0, 0.0)
+        .await
+        .map_err(|e| AppError::TransportError {
+            camera: name,
+            message: e.to_string(),
+        }
+        .to_dto())?;
+
+    state.record_transport_pose(camera_id, transport.as_ref());
+    Ok(())
+}
+
+/// Fire a Controller Remap action by exact name (`DEFAULT_ACTIONS` / combo-resolved names).
+/// Shared path for UI buttons and HID remap → same OBSBOT/VISCA handlers.
+#[tauri::command]
+pub async fn dispatch_button_action(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+) -> CmdResult<()> {
+    crate::services::button_action_service::execute_action(&app, &state, action.trim())
+        .await
+        .map_err(|e| e.to_dto())
+}
+
+#[tauri::command]
+pub async fn recall_preset(
+    state: State<'_, AppState>,
+    camera_id: String,
+    preset_number: u32,
+) -> CmdResult<()> {
+    crate::commands::preset_commands::recall_preset_with_offset(&state, &camera_id, preset_number)
+        .await
+}
+
+#[tauri::command]
+pub async fn send_raw_command(
+    state: State<'_, AppState>,
+    command: Vec<u8>,
+) -> CmdResult<()> {
+    let (transport, name, _id) = create_transport_for_active_camera(&state).await?;
+
+    transport
+        .send_command(command)
+        .await
+        .map_err(|e| AppError::TransportError {
+            camera: name,
+            message: e.to_string(),
+        }
+        .to_dto())?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn export_cameras(state: State<'_, AppState>) -> CmdResult<String> {
+    let cameras = {
+        let mgr = state
+            .camera_manager
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        mgr.get_cameras()
+    };
+
+    serde_json::to_string_pretty(&cameras)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize: {e}")).to_dto())
+}
+
+#[tauri::command]
+pub async fn start_ptz_control(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<()> {
+    let controller = state
+        .ptz_controller
+        .read()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+    controller.start(app_handle);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn stop_ptz_control(state: State<'_, AppState>) -> CmdResult<()> {
+    let controller = state
+        .ptz_controller
+        .read()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+    controller.stop();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn import_cameras(
+    state: State<'_, AppState>,
+    json: String,
+) -> CmdResult<usize> {
+    let sources: Vec<crate::models::CameraSource> = serde_json::from_str(&json)
+        .map_err(|e| AppError::Internal(format!("Failed to parse: {e}")).to_dto())?;
+
+    let count = sources.len();
+    {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        for source in sources {
+            let _ = mgr.add_camera(source);
+        }
+    }
+
+    Ok(count)
+}

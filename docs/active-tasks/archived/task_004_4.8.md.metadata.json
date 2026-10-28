@@ -1,0 +1,12 @@
+{
+  "taskId": "004-4.8",
+  "title": "Manual verification and budget notes",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-4",
+  "status": "planned",
+  "priority": "medium",
+  "effort": "S",
+  "dependencies": ["004-4.1", "004-4.6"],
+  "createdAt": "2026-07-12T18:00:00Z",
+  "updatedAt": "2026-07-12T18:00:00Z"
+}

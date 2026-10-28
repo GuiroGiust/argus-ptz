@@ -1,0 +1,13 @@
+{
+  "taskId": "004-1.5",
+  "title": "Camera grid shell + store video lifecycle",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-1",
+  "status": "completed",
+  "priority": "high",
+  "effort": "M",
+  "skill": "React + Zustand UI Engineer",
+  "dependencies": ["004-1.4"],
+  "createdAt": "2026-07-11T12:00:00Z",
+  "updatedAt": "2026-07-11T12:00:00Z"
+}

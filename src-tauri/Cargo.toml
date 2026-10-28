@@ -1,0 +1,76 @@
+[package]
+name = "argus-ptz"
+version = "0.1.0"
+description = "Argus PTZ - Cross-platform PTZ camera control"
+authors = ["Antigravity"]
+license = "MIT"
+repository = ""
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "argus_ptz_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+# Faster production cold start / smaller binary (spec: cold start < 2s)
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Debug builds still need usable runtime speed (HID/WebView); full opt-level=0 is sluggish.
+[profile.dev]
+opt-level = 1
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util"] }
+uuid = { version = "1", features = ["v4"] }
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+async-trait = "0.1"
+nokhwa = { version = "0.10", features = ["input-msmf"] }
+base64 = "0.22"
+rosc = "0.3"
+serialport = "4"
+tokio-serial = "5"
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+futures-util = { version = "0.3", features = ["sink"] }
+sha2 = "0.10"
+libloading = "0.8"
+
+# gilrs is only used on non-Windows (Windows uses raw hidapi)
+[target.'cfg(not(windows))'.dependencies]
+gilrs = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+hidapi = "2"
+winapi = { version = "0.3", features = ["playsoundapi"] }
+windows = { version = "0.61", features = [
+    "Foundation_Collections",
+    "Foundation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_Media_DirectShow",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_IO",
+    "Win32_System_Ole",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }

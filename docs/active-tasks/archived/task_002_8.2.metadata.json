@@ -1,0 +1,17 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-8",
+  "task": "8.2",
+  "status": "completed",
+  "priority": "medium",
+  "files": [
+    "src-tauri/src/services/input_service_windows.rs",
+    "src-tauri/src/services/ptz_controller.rs"
+  ],
+  "dependencies": ["task_002_10.1"],
+  "acceptance": [
+    "Speed axis values populate JoystickValues.pan_speed and zoom_speed",
+    "PTZ control loop uses speed axis values",
+    "cargo clippy passes"
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-10",
+  "task": "10.2",
+  "status": "completed",
+  "priority": "high",
+  "files": [
+    "src/stores/controller-store.ts",
+    "src/components/controller/controller-remap-dialog.tsx",
+    "src/components/ptz/ptz-control-panel.tsx"
+  ],
+  "dependencies": ["task_002_10.1"],
+  "acceptance": [
+    "Profile dropdown select auto-activates profile",
+    "Profile load auto-activates profile",
+    "Green Active badge shown in dialog",
+    "Active profile name shown in PtzControlPanel",
+    "tsc --noEmit passes"
+  ]
+}

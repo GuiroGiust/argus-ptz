@@ -1,0 +1,12 @@
+{
+  "taskId": "004-5.1",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-5",
+  "title": "Config Test Video low-res preview",
+  "status": "completed",
+  "priority": "high",
+  "effort": "M",
+  "notEpic": "EPIC-005",
+  "createdAt": "2026-07-12T23:00:00Z",
+  "updatedAt": "2026-07-13T01:00:00Z"
+}

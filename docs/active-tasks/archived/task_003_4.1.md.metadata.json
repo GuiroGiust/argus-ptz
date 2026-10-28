@@ -1,0 +1,10 @@
+{
+    "taskId":  "003_4.1",
+    "title":  "Camera Configuration Dialog UI",
+    "epic":  "003",
+    "story":  "US-003-4",
+    "status":  "completed",
+    "priority":  "medium",
+    "createdAt":  "2026-06-13T00:00:00Z",
+    "updatedAt":  "2026-07-15T12:00:00Z"
+}

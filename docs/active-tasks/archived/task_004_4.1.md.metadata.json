@@ -1,0 +1,12 @@
+{
+  "taskId": "004-4.1",
+  "title": "Protocol string SSOT (UVC/Uvc/NDI)",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-4",
+  "status": "planned",
+  "priority": "high",
+  "effort": "S",
+  "dependencies": [],
+  "createdAt": "2026-07-12T18:00:00Z",
+  "updatedAt": "2026-07-12T18:00:00Z"
+}

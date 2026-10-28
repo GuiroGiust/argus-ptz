@@ -1,0 +1,9 @@
+{
+  "bugId": "B-026",
+  "title": "OBSBOT OSC Kelvin color temperature presets no effect",
+  "status": "open",
+  "priority": "medium",
+  "component": "obsbot_osc",
+  "createdAt": "2026-07-16T00:00:00Z",
+  "updatedAt": "2026-07-16T00:00:00Z"
+}

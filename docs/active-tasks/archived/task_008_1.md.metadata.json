@@ -1,0 +1,9 @@
+{
+  "id": "task_008_1",
+  "epic": "EPIC-008",
+  "title": "Keyboard Hotkey Mapping",
+  "status": "done",
+  "created": "2026-07-16",
+  "updated": "2026-07-17",
+  "notes": "Operator polish: hold release, modifier latch, tilt sign, connect status"
+}

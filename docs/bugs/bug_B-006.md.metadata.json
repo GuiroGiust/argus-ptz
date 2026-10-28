@@ -1,0 +1,9 @@
+﻿{
+    "bugId":  "B-006",
+    "title":  "~6 second lag in HID Byte Mapping dialog (controller input to raw byte display)",
+    "status":  "fixed",
+    "priority":  "critical",
+    "component":  "input_service_windows, hid_report_parser",
+    "createdAt":  "2026-06-14T23:00:00Z",
+    "updatedAt":  "2026-06-14T23:30:00Z"
+}

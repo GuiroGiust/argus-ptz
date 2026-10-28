@@ -1,0 +1,16 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-9",
+  "task": "9.2",
+  "status": "completed",
+  "priority": "high",
+  "files": [
+    "src/components/controller/controller-remap-dialog.tsx"
+  ],
+  "dependencies": ["task_002_9.1"],
+  "acceptance": [
+    "tsc --noEmit passes",
+    "Re-run Quick Setup button visible in Device section when vendor profile exists",
+    "Button opens pre-populated wizard"
+  ]
+}

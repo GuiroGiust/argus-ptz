@@ -1,0 +1,9 @@
+{
+  "bugId": "B-017",
+  "title": "Wizard Back button skips to very first step instead of previous stage",
+  "status": "fixed",
+  "priority": "high",
+  "component": "controller-setup-wizard",
+  "createdAt": "2026-07-06T00:00:00Z",
+  "updatedAt": "2026-07-07T00:00:00Z"
+}

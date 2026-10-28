@@ -1,0 +1,9 @@
+{
+  "bugId": "B-029",
+  "title": "Controller Preset Load ignored app software presets on OBSBOT",
+  "status": "fixed",
+  "priority": "high",
+  "component": "button_action_service",
+  "createdAt": "2026-07-16T00:00:00Z",
+  "updatedAt": "2026-07-16T00:00:00Z"
+}

@@ -1,0 +1,9 @@
+{
+  "bugId": "B-019",
+  "title": "Profile Not Auto-Loaded on App Restart",
+  "status": "fixed",
+  "priority": "high",
+  "component": "input_service_windows.rs, controller_commands.rs, controller-store",
+  "createdAt": "2026-07-09T00:00:00Z",
+  "updatedAt": "2026-07-11T00:00:00Z"
+}

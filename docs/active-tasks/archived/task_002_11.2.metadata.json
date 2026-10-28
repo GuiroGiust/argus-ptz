@@ -1,0 +1,20 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-11",
+  "task": "11.2",
+  "status": "completed",
+  "priority": "high",
+  "files": [
+    "src/lib/constants.ts",
+    "src/components/controller/controller-remap-dialog.tsx"
+  ],
+  "dependencies": ["Task 11.1"],
+  "acceptance": [
+    "Speed axis rows show dead zone slider (0-0.5)",
+    "Speed axis rows show curve selector (Linear/Exponential/Bezier)",
+    "Speed Bezier editor renders and is draggable",
+    "All fields persist through profile save/load",
+    "Auto-activation loads new fields correctly",
+    "tsc --noEmit passes"
+  ]
+}

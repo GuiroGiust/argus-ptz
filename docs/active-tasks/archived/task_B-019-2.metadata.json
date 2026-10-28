@@ -1,0 +1,21 @@
+{
+  "taskId": "B-019-2",
+  "bugId": "B-019",
+  "title": "Update Frontend to Pass Display Name",
+  "status": "completed",
+  "priority": "high",
+  "component": "controller-store.ts, controller-remap-dialog.tsx",
+  "createdAt": "2026-07-09T00:00:00Z",
+  "updatedAt": "2026-07-09T00:00:00Z",
+  "files": [
+    "src/stores/controller-store.ts",
+    "src/components/controller/controller-remap-dialog.tsx"
+  ],
+  "dependencies": ["B-019-1"],
+  "acceptanceCriteria": [
+    "Frontend passes controller_display_name to backend",
+    "Active profile badge shows correctly",
+    "PtzControlPanel shows active profile name",
+    "tsc --noEmit passes"
+  ]
+}

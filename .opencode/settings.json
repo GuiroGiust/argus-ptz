@@ -1,0 +1,5 @@
+{
+    "$schema": "https://opencode.ai/config.json",
+    "lsp": true,
+    "lsp.rust-analyzer.checkOnSave.command": "clippy"
+}

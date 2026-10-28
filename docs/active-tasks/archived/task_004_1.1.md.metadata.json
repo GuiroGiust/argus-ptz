@@ -1,0 +1,13 @@
+{
+  "taskId": "004-1.1",
+  "title": "VideoSource trait, FramePacket, VideoManager + AppState",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-1",
+  "status": "completed",
+  "priority": "high",
+  "effort": "M",
+  "skill": "Tauri Rust Architect",
+  "dependencies": ["EPIC-001"],
+  "createdAt": "2026-07-11T12:00:00Z",
+  "updatedAt": "2026-07-12T12:00:00Z"
+}

@@ -1,0 +1,8 @@
+﻿{
+    "taskId":  "b_006_1",
+    "bugId":  "B-006",
+    "title":  "Fix ~6 second lag in HID Byte Mapping dialog",
+    "status":  "completed",
+    "createdAt":  "2026-06-14T23:00:00Z",
+    "updatedAt":  "2026-06-14T23:30:00Z"
+}

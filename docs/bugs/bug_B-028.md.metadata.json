@@ -1,0 +1,9 @@
+{
+  "bugId": "B-028",
+  "title": "Default Speed Up/Down have no effect on OBSBOT Tiny 2",
+  "status": "fixed",
+  "priority": "low",
+  "component": "button_action_service",
+  "createdAt": "2026-07-16T00:00:00Z",
+  "updatedAt": "2026-07-16T00:00:00Z"
+}

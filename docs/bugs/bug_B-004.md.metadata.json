@@ -1,0 +1,9 @@
+{
+  "bugId": "B-004",
+  "title": "UI initialization is slow (white/blank screen persists too long)",
+  "status": "fixed",
+  "priority": "medium",
+  "component": "App.tsx, main.tsx, use-controller-poll.ts, ui-store.ts, app-shell.tsx, lib.rs, input_service",
+  "createdAt": "2026-06-14T00:00:00Z",
+  "updatedAt": "2026-07-10T00:00:00Z"
+}

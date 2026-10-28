@@ -1,0 +1,9 @@
+{
+  "taskId": "task_b_003_3",
+  "type": "implementation_plan",
+  "title": "HID report descriptor as primary discovery path",
+  "status": "planned",
+  "component": "input_service",
+  "createdAt": "2026-06-13T21:30:00Z",
+  "updatedAt": "2026-06-13T21:30:00Z"
+}

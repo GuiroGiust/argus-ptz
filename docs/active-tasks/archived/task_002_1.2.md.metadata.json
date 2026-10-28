@@ -1,0 +1,9 @@
+﻿{
+  "taskId": "task_002_1.2",
+  "epicId": "EPIC-002",
+  "status": "completed",
+  "createdAt": "2026-06-08T00:00:00Z",
+  "updatedAt": "2026-06-09T12:00:00Z",
+  "assignedSkill": "tauri-rust-architect",
+  "notes": "Post-completion gap fix added: InputService must also write to AppState.joystick_values for PtzController to read."
+}

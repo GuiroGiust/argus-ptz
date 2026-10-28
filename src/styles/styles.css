@@ -1,0 +1,69 @@
+/* ── Theme CSS Custom Properties ── */
+
+:root,
+[data-theme="dark"] {
+  --color-bg-primary: #1E1E1E;
+  --color-bg-secondary: #202021;
+  --color-bg-tertiary: #252526;
+  --color-border: #505050;
+  /* Low-contrast dividers (alpha on theme border) — works where Tailwind /opacity on CSS vars fails */
+  --color-border-subtle: #50505040;
+  --color-text-primary: #f9fafb;
+  --color-text-secondary: #9ca3af;
+  --color-accent: #e27500;
+  --color-accent-light: #ffa632;
+  --color-sidebar-bg: #000000;
+  --color-sidebar-border: #0e141b;
+}
+
+[data-theme="light"] {
+  --color-bg-primary: #ffffff;
+  --color-bg-secondary: #f3f4f6;
+  --color-bg-tertiary: #e5e7eb;
+  --color-border: #d1d5db;
+  --color-border-subtle: #e5e7eb40;
+  --color-text-primary: #111827;
+  --color-text-secondary: #6b7280;
+  --color-accent: #e27500;
+  --color-accent-light: #fcb962;
+  --color-sidebar-bg: #f9fafb;
+  --color-sidebar-border: #e5e7eb;
+}
+
+/* ── Drag region ── */
+
+[data-tauri-drag-region] {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ── Dark scrollbar ── */
+
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.scrollbar-thin::-webkit-scrollbar-track {
+  background: var(--color-bg-secondary);
+}
+
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 3px;
+}
+
+.scrollbar-thin::-webkit-scrollbar-thumb:hover {
+  background: var(--color-text-secondary);
+}
+
+/* ── Native select dark theme ── */
+
+select {
+  color-scheme: dark;
+}
+
+select option {
+  background-color: var(--color-bg-secondary);
+  color: var(--color-text-primary);
+}

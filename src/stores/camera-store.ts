@@ -1,0 +1,250 @@
+import { create } from "zustand";
+import { immer } from "zustand/middleware/immer";
+
+import type { CameraConnectionStatus, CameraSource } from "../lib/constants";
+import { useTauri } from "../hooks/use-tauri";
+
+interface CameraState {
+  cameras: CameraSource[];
+  activeCameraId: string | null;
+  loading: boolean;
+  error: string | null;
+}
+
+interface CameraActions {
+  fetchCameras: () => Promise<void>;
+  addCamera: (source: CameraSource) => Promise<CameraSource | null>;
+  updateCamera: (source: CameraSource) => Promise<void>;
+  removeCamera: (id: string) => Promise<void>;
+  selectActiveCamera: (id: string) => Promise<void>;
+  connectCamera: (id: string) => Promise<void>;
+  disconnectCamera: (id: string) => Promise<void>;
+  updateCameraStatus: (id: string, status: CameraConnectionStatus) => void;
+  setActiveCameraId: (id: string | null) => void;
+  /** Apply active id from backend event (controller Select/Next) without re-invoking select. */
+  applyActiveCameraId: (id: string) => void;
+  upsertCamera: (source: CameraSource) => void;
+  removeCameraLocal: (id: string) => void;
+  /** Local-only offset patch (after set/clear offset commands — no full update_camera). */
+  patchPresetOffset: (id: string, offset: [number, number, number]) => void;
+  clearError: () => void;
+}
+
+type CameraStore = CameraState & CameraActions;
+
+const api = useTauri();
+
+function plainCamera(source: CameraSource): CameraSource {
+  return JSON.parse(JSON.stringify(source)) as CameraSource;
+}
+
+export const useCameraStore = create<CameraStore>()(
+  immer((set, get) => ({
+    cameras: [],
+    activeCameraId: null,
+    loading: false,
+    error: null,
+
+    fetchCameras: async () => {
+      set((state) => {
+        state.loading = true;
+        state.error = null;
+      });
+      try {
+        const cameras = (await api.getCameras()).map(plainCamera);
+        const activeId = cameras.find((c) => c.is_active)?.id ?? null;
+        set((state) => {
+          state.cameras = cameras;
+          state.activeCameraId = activeId;
+          state.loading = false;
+        });
+        // Probe control for restored active camera so status is honest after restart.
+        if (activeId) {
+          void get().connectCamera(activeId);
+        }
+      } catch (err) {
+        set((state) => {
+          state.error = api.getErrorMessage(err);
+          state.loading = false;
+        });
+      }
+    },
+
+    addCamera: async (source) => {
+      set((state) => {
+        state.loading = true;
+        state.error = null;
+      });
+      try {
+        const created = await api.addCamera(source);
+        const plain = plainCamera(created);
+        set((state) => {
+          state.cameras.push(plain);
+          state.loading = false;
+        });
+        return plain;
+      } catch (err) {
+        console.error("[camera-store] addCamera failed:", err);
+        set((state) => {
+          state.error = api.getErrorMessage(err);
+          state.loading = false;
+        });
+        return null;
+      }
+    },
+
+    updateCamera: async (source) => {
+      set((state) => {
+        state.error = null;
+      });
+      try {
+        await api.updateCamera(source);
+        set((state) => {
+          const idx = state.cameras.findIndex((c) => c.id === source.id);
+          if (idx !== -1) state.cameras[idx] = plainCamera(source);
+        });
+      } catch (err) {
+        set((state) => {
+          state.error = api.getErrorMessage(err);
+        });
+      }
+    },
+
+    removeCamera: async (id) => {
+      set((state) => {
+        state.error = null;
+      });
+      try {
+        await api.removeCamera(id);
+        get().removeCameraLocal(id);
+      } catch (err) {
+        set((state) => {
+          state.error = api.getErrorMessage(err);
+        });
+      }
+    },
+
+    selectActiveCamera: async (id) => {
+      set((state) => {
+        state.error = null;
+      });
+      try {
+        await api.selectActiveCamera(id);
+        set((state) => {
+          state.cameras.forEach((c) => {
+            c.is_active = c.id === id;
+          });
+          state.activeCameraId = id;
+        });
+        // Control probe: `useCameraEvents` also reacts to `camera-selected`.
+        // Call here as well so status updates even if the event listener is late.
+        void get().connectCamera(id);
+      } catch (err) {
+        set((state) => {
+          state.error = api.getErrorMessage(err);
+        });
+      }
+    },
+
+    connectCamera: async (id) => {
+      // Avoid flapping to Connecting when already up — backend skips the probe
+      // for Connected/Streaming and used to leave FE stuck on Connecting
+      // (common when re-selecting the active camera or double-calling connect).
+      const prev = get().cameras.find((c) => c.id === id)?.status;
+      const alreadyOk = prev === "Connected" || prev === "Streaming";
+      if (!alreadyOk) {
+        get().updateCameraStatus(id, "Connecting");
+      }
+      try {
+        await api.connectCamera(id);
+        // If still Connecting after success, status event was missed or backend
+        // short-circuited — restore previous OK status or assume Connected.
+        const cur = get().cameras.find((c) => c.id === id)?.status;
+        if (cur === "Connecting") {
+          if (alreadyOk && prev) {
+            get().updateCameraStatus(id, prev);
+          } else {
+            get().updateCameraStatus(id, "Connected");
+          }
+        }
+      } catch (err) {
+        set((state) => {
+          state.error = api.getErrorMessage(err);
+        });
+        // Backend already set Error + emitted; keep local Error if event was missed.
+        if (get().cameras.find((c) => c.id === id)?.status === "Connecting") {
+          get().updateCameraStatus(id, "Error");
+        }
+      }
+    },
+
+    disconnectCamera: async (id) => {
+      try {
+        await api.disconnectCamera(id);
+        get().updateCameraStatus(id, "Disconnected");
+      } catch (err) {
+        set((state) => {
+          state.error = api.getErrorMessage(err);
+        });
+      }
+    },
+
+    updateCameraStatus: (id, status) => {
+      set((state) => {
+        const camera = state.cameras.find((c) => c.id === id);
+        if (camera) camera.status = status;
+      });
+    },
+
+    setActiveCameraId: (id) => {
+      set((state) => {
+        state.activeCameraId = id;
+      });
+    },
+
+    applyActiveCameraId: (id) => {
+      set((state) => {
+        state.cameras.forEach((c) => {
+          c.is_active = c.id === id;
+        });
+        state.activeCameraId = id;
+      });
+    },
+
+    upsertCamera: (source) => {
+      const plain = plainCamera(source);
+      set((state) => {
+        const idx = state.cameras.findIndex((c) => c.id === plain.id);
+        if (idx === -1) {
+          state.cameras.push(plain);
+        } else {
+          state.cameras[idx] = plain;
+        }
+      });
+    },
+
+    removeCameraLocal: (id) => {
+      set((state) => {
+        state.cameras = state.cameras.filter((c) => c.id !== id);
+        if (state.activeCameraId === id) {
+          state.activeCameraId = null;
+        }
+      });
+    },
+
+    patchPresetOffset: (id, offset) => {
+      set((state) => {
+        const cam = state.cameras.find((c) => c.id === id);
+        if (cam) {
+          cam.preset_offset = offset;
+        }
+      });
+    },
+
+    clearError: () => {
+      set((state) => {
+        state.error = null;
+      });
+    },
+  })),
+);

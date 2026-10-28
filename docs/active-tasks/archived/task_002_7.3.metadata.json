@@ -1,0 +1,18 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-7",
+  "task": "7.3",
+  "status": "completed",
+  "priority": "low",
+  "files": [
+    "src/components/controller/controller-remap-dialog.tsx"
+  ],
+  "dependencies": ["task_002_7.2"],
+  "acceptance": [
+    "Record mode captures button press and fills field",
+    "Press a button... prompt shown during capture",
+    "Auto-exits after capture",
+    "Changed row highlighted briefly",
+    "tsc --noEmit passes"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "task_id": "004-6.1",
+  "epic": "004",
+  "status": "in_progress",
+  "priority": "high",
+  "effort": "M",
+  "skill": "react-zustand-ui-engineer",
+  "created": "2026-07-15",
+  "updated": "2026-07-15",
+  "files_modified": [
+    "src/stores/ui-store.ts",
+    "src/components/layout/app-shell.tsx",
+    "src/components/camera/camera-grid.tsx",
+    "src/components/ptz/ptz-control-panel.tsx",
+    "src/components/layout/menu-bar.tsx"
+  ]
+}

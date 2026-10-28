@@ -1,0 +1,8 @@
+﻿{
+  "taskId": "3.4",
+  "epic": "EPIC-002",
+  "title": "Live Axis Feedback, Zoom Bar & AxisValueIndicator",
+  "status": "complete",
+  "updatedAt": "2026-06-11T22:45:00Z",
+  "implementationPlan": "task_3.4_implementation_plan.md"
+}

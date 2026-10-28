@@ -1,0 +1,11 @@
+{
+  "taskId": "001-7.4",
+  "epicId": "EPIC-001",
+  "storyId": "US-001-7",
+  "title": "E2E verification + spec notes",
+  "status": "planned",
+  "priority": "medium",
+  "effort": "S",
+  "createdAt": "2026-07-15T12:00:00Z",
+  "updatedAt": "2026-07-15T12:00:00Z"
+}

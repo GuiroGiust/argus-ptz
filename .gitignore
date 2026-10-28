@@ -1,0 +1,32 @@
+﻿# deps / build
+node_modules/
+dist/
+src-tauri/target/
+*.exe
+*.dll
+*.pdb
+
+# logs / local
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# env / secrets
+.env
+.env.*
+!.env.example
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# test / coverage
+coverage/
+.nyc_output/
+
+# OneDrive / OS noise
+~$*
+*.tmp

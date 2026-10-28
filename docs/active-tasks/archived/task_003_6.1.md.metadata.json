@@ -1,0 +1,11 @@
+{
+    "taskId":  "003-6.1",
+    "epicId":  "EPIC-003",
+    "storyId":  "US-003-6",
+    "title":  "UVC Control spike MF/DirectShow",
+    "status":  "completed",
+    "priority":  "medium",
+    "effort":  "S",
+    "createdAt":  "2026-07-15T18:00:00Z",
+    "updatedAt":  "2026-07-16T13:00:00Z"
+}

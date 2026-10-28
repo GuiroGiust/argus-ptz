@@ -1,0 +1,13 @@
+{
+  "taskId": "004-2.1",
+  "title": "useCameraCellSize + set_camera_desired_resolution",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-2",
+  "status": "completed",
+  "priority": "high",
+  "effort": "S",
+  "skill": "React + Zustand UI Engineer",
+  "dependencies": ["004-1.5"],
+  "createdAt": "2026-07-11T12:00:00Z",
+  "updatedAt": "2026-07-11T12:00:00Z"
+}

@@ -1,0 +1,9 @@
+{
+  "bugId": "B-031",
+  "title": "OBSBOT internal coordinates not refreshed after preset load",
+  "status": "open",
+  "priority": "high",
+  "component": "obsbot_osc / hardware preset recall",
+  "createdAt": "2026-07-19",
+  "updatedAt": "2026-07-19"
+}

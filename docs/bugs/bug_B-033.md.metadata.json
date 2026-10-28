@@ -1,0 +1,9 @@
+{
+  "bugId": "B-033",
+  "title": "App window cannot be dragged by title bar",
+  "status": "open",
+  "priority": "high",
+  "component": "menu-bar / Tauri window drag region",
+  "createdAt": "2026-07-19",
+  "updatedAt": "2026-07-19"
+}

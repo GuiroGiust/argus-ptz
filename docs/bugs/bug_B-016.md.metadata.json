@@ -1,0 +1,9 @@
+{
+  "bugId": "B-016",
+  "title": "Manual Dpad Offset defaults to 0 instead of HID parser's logical_min",
+  "status": "fixed",
+  "priority": "medium",
+  "component": "controller-byte-mapper",
+  "createdAt": "2026-07-04T18:00:00Z",
+  "updatedAt": "2026-07-04T18:00:00Z"
+}

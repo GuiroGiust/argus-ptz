@@ -1,0 +1,9 @@
+{
+  "bugId": "B-012",
+  "title": "Debug log slice panic on controllers with small HID reports",
+  "status": "fixed",
+  "priority": "critical",
+  "component": "input_service_windows",
+  "createdAt": "2026-06-21T01:56:00Z",
+  "updatedAt": "2026-06-21T01:56:00Z"
+}

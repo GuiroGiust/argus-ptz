@@ -1,0 +1,12 @@
+{
+  "taskId": "004-4.4",
+  "title": "Streaming/Error status + video-error event",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-4",
+  "status": "planned",
+  "priority": "high",
+  "effort": "M",
+  "dependencies": [],
+  "createdAt": "2026-07-12T18:00:00Z",
+  "updatedAt": "2026-07-12T18:00:00Z"
+}

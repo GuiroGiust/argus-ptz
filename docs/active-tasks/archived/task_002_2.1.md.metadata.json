@@ -1,0 +1,11 @@
+﻿{
+  "taskId": "task_002_2.1",
+  "epicId": "EPIC-002",
+  "documentType": "task",
+  "status": "completed",
+  "createdAt": "2026-06-09T00:00:00Z",
+  "updatedAt": "2026-06-09T12:00:00Z",
+  "assignedSkill": "tauri-rust-architect",
+  "estimatedEffort": "S",
+  "dependencies": ["EPIC-001"]
+}

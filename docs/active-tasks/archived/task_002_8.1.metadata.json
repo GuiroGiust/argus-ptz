@@ -1,0 +1,17 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-8",
+  "task": "8.1",
+  "status": "completed",
+  "priority": "medium",
+  "files": [
+    "src/components/controller/controller-remap-dialog.tsx"
+  ],
+  "dependencies": [],
+  "acceptance": [
+    "Speed axis dropdowns render with available axes",
+    "Live value indicator shows current raw axis value",
+    "Selected value persists through save/load",
+    "tsc --noEmit passes"
+  ]
+}

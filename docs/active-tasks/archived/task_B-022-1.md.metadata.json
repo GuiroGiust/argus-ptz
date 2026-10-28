@@ -1,0 +1,11 @@
+{
+  "taskId": "B-022-1",
+  "bugId": "B-022",
+  "title": "Fix frame format deserialize + preview diagnostics",
+  "status": "completed",
+  "priority": "high",
+  "effort": "M",
+  "dependencies": [],
+  "createdAt": "2026-07-12T22:00:00Z",
+  "updatedAt": "2026-07-13T00:00:00Z"
+}

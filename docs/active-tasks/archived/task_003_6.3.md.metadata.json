@@ -1,0 +1,14 @@
+{
+    "taskId":  "003-6.3",
+    "epicId":  "EPIC-003",
+    "storyId":  "US-003-6",
+    "title":  "Config UI UVC control protocol",
+    "status":  "completed",
+    "priority":  "medium",
+    "effort":  "S",
+    "dependencies":  [
+                         "003-6.2"
+                     ],
+    "createdAt":  "2026-07-15T18:00:00Z",
+    "updatedAt":  "2026-07-16T13:00:00Z"
+}

@@ -1,0 +1,10 @@
+{
+    "taskId":  "003_2.1",
+    "title":  "Implement ViscaSerialTransport Async Client",
+    "epic":  "003",
+    "story":  "US-003-2",
+    "status":  "completed",
+    "priority":  "medium",
+    "createdAt":  "2026-06-13T00:00:00Z",
+    "updatedAt":  "2026-07-15T12:00:00Z"
+}

@@ -1,0 +1,9 @@
+﻿{
+    "bugId":  "B-014",
+    "title":  "Dpad neutral state not configurable in popover; HID Byte Mapping always sets logical [0,7]",
+    "status":  "fixed",
+    "priority":  "high",
+    "component":  "hid_report_parser, byte-cell-popover",
+    "createdAt":  "2026-06-21T18:00:00Z",
+    "updatedAt":  "2026-07-17T00:18:35Z"
+}

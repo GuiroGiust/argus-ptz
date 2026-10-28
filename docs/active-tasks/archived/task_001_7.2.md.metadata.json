@@ -1,0 +1,11 @@
+{
+  "taskId": "001-7.2",
+  "epicId": "EPIC-001",
+  "storyId": "US-001-7",
+  "title": "Auto-start PTZ loop + None guards",
+  "status": "planned",
+  "priority": "high",
+  "effort": "M",
+  "createdAt": "2026-07-15T12:00:00Z",
+  "updatedAt": "2026-07-15T12:00:00Z"
+}

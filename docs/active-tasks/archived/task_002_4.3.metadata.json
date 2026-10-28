@@ -1,0 +1,14 @@
+{
+  "taskId": "002-4.3",
+  "title": "Hat Switch Decoding",
+  "epic": "EPIC-002",
+  "status": "completed",
+  "createdAt": "2026-06-19T00:00:00Z",
+  "updatedAt": "2026-06-19T00:00:00Z",
+  "files": [
+    "src-tauri/src/services/hid_report_parser.rs",
+    "src-tauri/src/models/camera.rs",
+    "src-tauri/src/services/input_service_windows.rs",
+    "SPECIFICATION-TAURI.md"
+  ]
+}

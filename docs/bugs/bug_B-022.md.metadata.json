@@ -1,0 +1,17 @@
+﻿{
+    "bugId":  "B-022",
+    "title":  "Video Connection Preview Not Working",
+    "status":  "fixed",
+    "priority":  "high",
+    "component":  "camera-feed.tsx, frame.rs, frame-packet.ts, video-connection-form.tsx",
+    "createdAt":  "2026-07-12T00:00:00Z",
+    "updatedAt":  "2026-07-17T00:18:35Z",
+    "tasks":  [
+                  "B-022-1",
+                  "B-022-2"
+              ],
+    "relatedTasks":  [
+                         "004-4.1",
+                         "004-4.4"
+                     ]
+}

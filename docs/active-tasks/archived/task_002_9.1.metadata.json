@@ -1,0 +1,16 @@
+{
+  "epic": "EPIC-002",
+  "story": "US-002-9",
+  "task": "9.1",
+  "status": "completed",
+  "priority": "high",
+  "files": [
+    "src/components/controller/controller-setup-wizard.tsx"
+  ],
+  "dependencies": [],
+  "acceptance": [
+    "tsc --noEmit passes",
+    "Wizard with existingProfile pre-fills review step",
+    "User can navigate back from review to individual steps"
+  ]
+}

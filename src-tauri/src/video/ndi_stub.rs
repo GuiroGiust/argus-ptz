@@ -1,0 +1,32 @@
+use crate::models::{AppError, VideoSourceConfig};
+use super::traits::{CaptureMode, VideoSource};
+
+pub struct NdiVideoSource;
+
+impl NdiVideoSource {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl VideoSource for NdiVideoSource {
+    fn start(&mut self) -> Result<(), AppError> {
+        Err(AppError::VideoError("NDI video sources are not yet implemented — coming soon".into()))
+    }
+
+    fn stop(&mut self) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn configure(&mut self, _config: VideoSourceConfig) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn set_desired_resolution(&mut self, _width: u32, _height: u32) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn set_mode(&mut self, _mode: CaptureMode) -> Result<(), AppError> {
+        Ok(())
+    }
+}

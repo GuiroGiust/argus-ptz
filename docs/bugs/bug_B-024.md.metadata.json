@@ -1,0 +1,9 @@
+{
+  "bugId": "B-024",
+  "title": "OBSBOT OSC Focus Near moves focus far",
+  "status": "open",
+  "priority": "medium",
+  "component": "obsbot_osc",
+  "createdAt": "2026-07-16T00:00:00Z",
+  "updatedAt": "2026-07-16T00:00:00Z"
+}

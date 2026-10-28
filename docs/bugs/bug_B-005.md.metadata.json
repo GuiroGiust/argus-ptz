@@ -1,0 +1,9 @@
+{
+  "bugId": "B-005",
+  "title": "nokhwa webcam enumeration fails: input-msmf feature not enabled",
+  "status": "fixed",
+  "priority": "medium",
+  "component": "src-tauri/Cargo.toml, discovery_service.rs",
+  "createdAt": "2026-06-13T14:00:00Z",
+  "updatedAt": "2026-06-13T14:30:00Z"
+}

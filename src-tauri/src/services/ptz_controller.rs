@@ -1,0 +1,566 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tauri::{AppHandle, Manager};
+use uuid::Uuid;
+
+use crate::models::{
+    BezierParams, CameraProtocol, ControllerProfile, CurveType, JoystickValues, VendorProfile,
+};
+use crate::state::AppState;
+use crate::transports::CameraTransport;
+
+type JoinHandle = tauri::async_runtime::JoinHandle<()>;
+
+const PTZ_LOOP_INTERVAL: Duration = Duration::from_millis(50);
+
+fn process_axis(
+    raw: f64,
+    invert: bool,
+    dead_zone: f64,
+    curve: CurveType,
+    bezier: &BezierParams,
+) -> f64 {
+    let value = if invert { -raw } else { raw };
+    if value.abs() < dead_zone {
+        0.0
+    } else {
+        crate::services::curve_engine::apply_curve(value, curve, bezier.clone())
+    }
+}
+
+/// Fallback if UI Speed scale is missing (matches frontend DEFAULT_SPEED_MULTIPLIER).
+const DEFAULT_SPEED_MULTIPLIER: f64 = 0.5;
+
+fn is_trigger_axis_name(name: &str) -> bool {
+    matches!(
+        name.trim().replace(' ', "_").to_ascii_lowercase().as_str(),
+        "lt" | "rt"
+            | "l2"
+            | "r2"
+            | "zl"
+            | "zr"
+            | "brake"
+            | "gas"
+            | "accelerator"
+            | "throttle"
+            | "l2_trigger"
+            | "r2_trigger"
+            | "left_trigger"
+            | "right_trigger"
+    )
+}
+
+/// Fallback rest when vendor calibration is missing: triggers −1, sticks 0.
+fn default_rest_for_axis_name(name: &str) -> f64 {
+    if is_trigger_axis_name(name) {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+/// Map bipolar axis value to press amount [0, 1] relative to calibrated rest.
+#[inline]
+fn speed_axis_press_amount(raw: f64, rest: f64) -> f64 {
+    let r = rest.clamp(-1.0, 1.0);
+    let v = raw.clamp(-1.0, 1.0);
+    let deflection = (v - r).abs();
+    let max_deflection = (-1.0 - r).abs().max((1.0 - r).abs());
+    if max_deflection <= f64::EPSILON {
+        return 0.0;
+    }
+    (deflection / max_deflection).clamp(0.0, 1.0)
+}
+
+fn lookup_rest(rests: &HashMap<String, f64>, axis_name: &str) -> f64 {
+    if axis_name.is_empty() {
+        return 0.0;
+    }
+    if let Some(r) = rests.get(axis_name) {
+        return *r;
+    }
+    let want = axis_name.trim().replace(' ', "_").to_ascii_lowercase();
+    for (k, v) in rests {
+        if k.trim().replace(' ', "_").to_ascii_lowercase() == want {
+            return *v;
+        }
+    }
+    default_rest_for_axis_name(axis_name)
+}
+
+/// Speed mult for pan/tilt or zoom — **exactly two sources**:
+/// 1. `default_mult` — Main Cameras Speed slider (or 0.5 fallback)
+/// 2. Controller speed axis — only when press is **above** dead zone (replaces default, does not multiply)
+///
+/// Then scaled by camera config only: `mult * camera_default_speed`.
+fn resolve_speed_mult(
+    speed_axis: &str,
+    raw: f64,
+    rests: &HashMap<String, f64>,
+    dead_zone: f64,
+    default_mult: f64,
+) -> f64 {
+    let default_mult = default_mult.clamp(0.05, 1.0);
+    if speed_axis.is_empty() {
+        return default_mult;
+    }
+    let rest = lookup_rest(rests, speed_axis);
+    let press = speed_axis_press_amount(raw, rest);
+    if press <= dead_zone {
+        default_mult
+    } else {
+        press.clamp(0.0, 1.0)
+    }
+}
+
+fn derive_speed(
+    profile: &ControllerProfile,
+    joystick: &JoystickValues,
+    camera_default_speed: f64,
+    rests: &HashMap<String, f64>,
+    ui_default_mult: f64,
+) -> f64 {
+    let mult = resolve_speed_mult(
+        &profile.pan_tilt_speed_axis,
+        joystick.pan_speed,
+        rests,
+        profile.pan_tilt_speed_dead_zone,
+        ui_default_mult,
+    );
+    (mult * camera_default_speed.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+fn derive_zoom_speed(
+    profile: &ControllerProfile,
+    joystick: &JoystickValues,
+    camera_default_speed: f64,
+    rests: &HashMap<String, f64>,
+    ui_default_mult: f64,
+) -> f64 {
+    let mult = resolve_speed_mult(
+        &profile.zoom_speed_axis,
+        joystick.zoom_speed,
+        rests,
+        profile.zoom_speed_dead_zone,
+        ui_default_mult,
+    );
+    (mult * camera_default_speed.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+fn vid_pid_from_controller_id(controller_id: &str) -> String {
+    let parts: Vec<&str> = controller_id.split(':').collect();
+    if parts.len() >= 2 {
+        let pid = if parts[1].len() > 4 {
+            &parts[1][..4]
+        } else {
+            parts[1]
+        };
+        format!("{}:{}", parts[0], pid)
+    } else {
+        controller_id.to_string()
+    }
+}
+
+fn vendor_profile_path(app: &AppHandle, vid_pid: &str) -> Option<PathBuf> {
+    let mut dir = app.path().app_data_dir().ok()?;
+    dir.push("controller-profiles");
+    dir.push(format!("{}.json", vid_pid.replace(':', "_")));
+    Some(dir)
+}
+
+/// Load normalized rests from vendor profile axes that have calibrated `rest`.
+fn load_vendor_rests(app: &AppHandle, controller_id: &str) -> HashMap<String, f64> {
+    let mut map = HashMap::new();
+    let vid_pid = vid_pid_from_controller_id(controller_id);
+    let Some(path) = vendor_profile_path(app, &vid_pid) else {
+        return map;
+    };
+    let Ok(json) = fs::read_to_string(&path) else {
+        return map;
+    };
+    let Ok(profile) = serde_json::from_str::<VendorProfile>(&json) else {
+        return map;
+    };
+    for (name, def) in profile.axes {
+        if def.mapping_type == "button" || def.mapping_type == "dpad" {
+            continue;
+        }
+        if let Some(r) = def.rest {
+            map.insert(name, r.clamp(-1.0, 1.0));
+        }
+    }
+    map
+}
+
+pub struct PtzController {
+    running: Arc<AtomicBool>,
+    handle: Mutex<Option<JoinHandle>>,
+}
+
+impl Default for PtzController {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            handle: Mutex::new(None),
+        }
+    }
+}
+
+impl PtzController {
+    pub fn start(&self, app_handle: AppHandle) {
+        if self.is_running() {
+            return;
+        }
+
+        let running = self.running.clone();
+        running.store(true, Ordering::SeqCst);
+
+        let handle = tauri::async_runtime::spawn(async move {
+            run_loop(app_handle, running).await;
+        });
+
+        *self.handle.lock().unwrap() = Some(handle);
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.handle.lock().unwrap().take();
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+}
+
+async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
+    let mut interval = tokio::time::interval(PTZ_LOOP_INTERVAL);
+    let mut cached_transport: Option<(Uuid, Box<dyn CameraTransport>)> = None;
+    let mut last_values = JoystickValues::default();
+    let mut last_stop_request = Instant::now();
+    let mut stop_cycle_count = 0u32;
+    let mut cached_rests: HashMap<String, f64> = HashMap::new();
+    let mut cached_rests_for: String = String::new();
+    let mut rest_reload_ticks: u32 = 0;
+    let mut last_create_fail_log: Option<(Uuid, Instant)> = None;
+    let mut was_armed = true;
+
+    tracing::info!("PTZ control loop started");
+
+    while running.load(Ordering::SeqCst) {
+        interval.tick().await;
+
+        let (joystick, profile, active_camera, manual, ui_speed_scale, armed) = {
+            let state = app_handle.state::<AppState>();
+            let armed = state.is_ptz_input_armed();
+            let js = state
+                .joystick_values
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let manual = state
+                .manual_ptz_override
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let ui_speed_scale = state
+                .ui_ptz_speed_scale
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clamp(0.05, 1.0);
+            // Get the first active profile from the per-controller map.
+            // TODO: In the future, we should track which controller is assigned to which camera
+            // and look up the profile by controller_id instead of using the first one.
+            let prof = state
+                .active_profiles
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .next()
+                .cloned();
+            let camera = state
+                .camera_manager
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_active_camera()
+                .cloned();
+            (js, prof, camera, manual, ui_speed_scale, armed)
+        };
+
+        // Outside Main Cameras (or Remap open): no stick/mouse PTZ. Drop transport so
+        // reconnect seeds cleanly; do not send continuous motion.
+        if !armed {
+            if was_armed {
+                // Best-effort stop on cached transport when leaving Cameras.
+                if let Some((_, ref transport)) = cached_transport {
+                    let _ = transport.send_pan_tilt_relative(0.0, 0.0, 0.0).await;
+                    let _ = transport.send_zoom_relative(0.0, 0.0).await;
+                }
+                was_armed = false;
+            }
+            cached_transport = None;
+            last_values = JoystickValues::default();
+            continue;
+        }
+        was_armed = true;
+
+        let Some(camera) = active_camera else {
+            cached_transport = None;
+            continue;
+        };
+
+        // Video-only cameras: no transport, quiet skip (do not spam warnings).
+        if matches!(camera.control.protocol, CameraProtocol::None) {
+            cached_transport = None;
+            continue;
+        }
+
+        let needs_recreate = cached_transport
+            .as_ref()
+            .map(|(id, _)| *id != camera.id)
+            .unwrap_or(true);
+
+        if needs_recreate {
+            let transport_registry = {
+                let state_ref = app_handle.state::<AppState>();
+                let reg = state_ref.transport_registry.clone();
+                drop(state_ref);
+                reg
+            };
+            let mut control = camera.control.clone().with_uvc_identity(&camera.uvc);
+            if control.port == 0 {
+                control.port = match control.protocol {
+                    CameraProtocol::ViscaUdp => 52381,
+                    CameraProtocol::ObsbotOsc => 16284,
+                    _ => control.port,
+                };
+            }
+            let factory = transport_registry
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_factory(&control.protocol);
+            match factory {
+                Some(f) => match f(control).await {
+                    Ok(t) => {
+                        // Seed OBSBOT software pose so relative steps continue across recreates.
+                        {
+                            let state = app_handle.state::<AppState>();
+                            state.seed_transport_pose(&camera.id, t.as_ref());
+                        }
+                        cached_transport = Some((camera.id, t));
+                        last_create_fail_log = None;
+                    }
+                    Err(e) => {
+                        cached_transport = None;
+                        let should_log = last_create_fail_log
+                            .map(|(id, t)| id != camera.id || t.elapsed() >= Duration::from_secs(5))
+                            .unwrap_or(true);
+                        if should_log {
+                            tracing::warn!(
+                                "Failed to create transport for {}: {e}",
+                                camera.source_name
+                            );
+                            last_create_fail_log = Some((camera.id, Instant::now()));
+                        }
+                        continue;
+                    }
+                },
+                None => {
+                    cached_transport = None;
+                    let should_log = last_create_fail_log
+                        .map(|(id, t)| id != camera.id || t.elapsed() >= Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if should_log {
+                        tracing::warn!("No transport factory for {:?}", camera.control.protocol);
+                        last_create_fail_log = Some((camera.id, Instant::now()));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let Some((_, ref transport)) = cached_transport else {
+            continue;
+        };
+
+        // Re-sync software pose from global last_ptz_pose every tick.
+        // Preset recall / one-shot absolute run on ephemeral transports; without this,
+        // the cached OBSBOT transport keeps pre-recall yaw/pitch and the next relative
+        // move snaps the head back to the old position.
+        {
+            let state = app_handle.state::<AppState>();
+            state.seed_transport_pose(&camera.id, transport.as_ref());
+        }
+
+        let profile = profile.unwrap_or_default();
+        rest_reload_ticks = rest_reload_ticks.saturating_add(1);
+        let need_rest_reload = profile.controller_id != cached_rests_for
+            || rest_reload_ticks >= 40 // ~2s: pick up Capture rest / Quick Setup saves
+            || (cached_rests.is_empty()
+                && !profile.controller_id.is_empty()
+                && (!profile.pan_tilt_speed_axis.is_empty() || !profile.zoom_speed_axis.is_empty()));
+        if need_rest_reload && !profile.controller_id.is_empty() {
+            cached_rests = load_vendor_rests(&app_handle, &profile.controller_id);
+            cached_rests_for = profile.controller_id.clone();
+            rest_reload_ticks = 0;
+        }
+
+        // Camera-configured max/base speeds (Settings). Only other scale is mult below.
+        let camera_pt_speed = camera.control.default_pan_tilt_speed as f64;
+        let camera_zoom_speed = camera.control.default_zoom_speed as f64;
+        // UI Speed slider = default mult; controller speed axes replace it above dead zone.
+        let ui_default_mult = ui_speed_scale.clamp(0.05, 1.0);
+
+        // Mouse/keyboard: axes from override; speed same model as controller.
+        let (pan, tilt, zoom, speed, zoom_speed) = if let Some(m) = manual {
+            let s = (ui_default_mult * camera_pt_speed).clamp(0.0, 1.0);
+            let zs = (ui_default_mult * camera_zoom_speed).clamp(0.0, 1.0);
+            (
+                m.pan.clamp(-1.0, 1.0),
+                m.tilt.clamp(-1.0, 1.0),
+                m.zoom.clamp(-1.0, 1.0),
+                s,
+                zs,
+            )
+        } else {
+            let speed = derive_speed(
+                &profile,
+                &joystick,
+                camera_pt_speed,
+                &cached_rests,
+                ui_default_mult,
+            );
+            let zoom_speed = derive_zoom_speed(
+                &profile,
+                &joystick,
+                camera_zoom_speed,
+                &cached_rests,
+                ui_default_mult,
+            );
+            let pan = process_axis(
+                joystick.pan,
+                profile.invert_pan,
+                profile.pan_dead_zone,
+                profile.pan_curve,
+                &profile.pan_bezier,
+            );
+            let tilt = process_axis(
+                joystick.tilt,
+                profile.invert_tilt,
+                profile.tilt_dead_zone,
+                profile.tilt_curve,
+                &profile.tilt_bezier,
+            );
+            let zoom = process_axis(
+                joystick.zoom,
+                profile.invert_zoom,
+                profile.zoom_dead_zone,
+                profile.zoom_curve,
+                &profile.zoom_bezier,
+            );
+            (pan, tilt, zoom, speed, zoom_speed)
+        };
+
+        // Keep loop transport aligned with last global pose (mouse one-shots may have
+        // advanced it on a different transport instance).
+        {
+            let state = app_handle.state::<AppState>();
+            state.seed_transport_pose(&camera.id, transport.as_ref());
+        }
+
+        let moving = pan != 0.0 || tilt != 0.0 || zoom != 0.0;
+        if !moving {
+            let was_moving = last_values.pan != 0.0
+                || last_values.tilt != 0.0
+                || last_values.zoom != 0.0;
+            let debounce_ms = if stop_cycle_count == 0 { 800 } else { 300 };
+
+            if was_moving || last_stop_request.elapsed() >= Duration::from_millis(debounce_ms) {
+                transport.send_pan_tilt_relative(0.0, 0.0, 0.0).await.ok();
+                if zoom != last_values.zoom {
+                    transport.send_zoom_relative(0.0, 0.0).await.ok();
+                }
+                last_stop_request = Instant::now();
+                stop_cycle_count += 1;
+            }
+            // Do NOT record pose while idle — would overwrite progress from mouse one-shots
+            // with a stale loop-transport pose (often stuck at 0° for OBSBOT).
+        } else {
+            transport
+                .send_pan_tilt_relative(pan, tilt, speed)
+                .await
+                .ok();
+            transport.send_zoom_relative(zoom, zoom_speed).await.ok();
+            stop_cycle_count = 0;
+            let state = app_handle.state::<AppState>();
+            state.record_transport_pose(camera.id, transport.as_ref());
+        }
+
+        last_values = JoystickValues {
+            pan,
+            tilt,
+            pan_speed: speed,
+            zoom,
+            zoom_speed,
+            left_x: joystick.left_x,
+            left_y: joystick.left_y,
+            right_x: joystick.right_x,
+            right_y: joystick.right_y,
+            z_axis: joystick.z_axis,
+            named_axes: joystick.named_axes.clone(),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_press_from_trigger_rest() {
+        assert!((speed_axis_press_amount(-1.0, -1.0) - 0.0).abs() < 1e-9);
+        assert!((speed_axis_press_amount(0.0, -1.0) - 0.5).abs() < 1e-9);
+        assert!((speed_axis_press_amount(1.0, -1.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn speed_press_from_stick_rest() {
+        assert!((speed_axis_press_amount(0.0, 0.0) - 0.0).abs() < 1e-9);
+        assert!((speed_axis_press_amount(1.0, 0.0) - 1.0).abs() < 1e-9);
+        assert!((speed_axis_press_amount(-1.0, 0.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn speed_mult_default_or_controller_not_both() {
+        let rests = HashMap::new();
+        // Idle trigger (rest -1, raw -1) → default mult only
+        let m = resolve_speed_mult("lt", -1.0, &rests, 0.05, 0.5);
+        assert!((m - 0.5).abs() < 1e-9);
+        let m2 = resolve_speed_mult("lt", -1.0, &rests, 0.05, 0.75);
+        assert!((m2 - 0.75).abs() < 1e-9);
+        // Full press → controller value, not default * press
+        let m3 = resolve_speed_mult("lt", 1.0, &rests, 0.05, 0.5);
+        assert!((m3 - 1.0).abs() < 1e-9);
+        // Unmapped axis → default only
+        let m4 = resolve_speed_mult("", 1.0, &rests, 0.05, 0.4);
+        assert!((m4 - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stick_center_rest_uses_default() {
+        let rests = HashMap::new();
+        // Stick rest at 0 → press 0 → default
+        let m = resolve_speed_mult("left_x", 0.0, &rests, 0.05, 0.5);
+        assert!((m - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn default_rest_heuristic() {
+        assert!((default_rest_for_axis_name("lt") - (-1.0)).abs() < 1e-9);
+        assert!((default_rest_for_axis_name("left_x") - 0.0).abs() < 1e-9);
+    }
+}

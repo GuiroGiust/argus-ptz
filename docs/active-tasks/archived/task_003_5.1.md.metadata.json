@@ -1,0 +1,12 @@
+{
+    "taskId":  "003-5.1",
+    "epicId":  "EPIC-003",
+    "storyId":  "US-003-5",
+    "title":  "Fix Add Camera + error UX",
+    "status":  "completed",
+    "priority":  "high",
+    "effort":  "S",
+    "notEpic":  "EPIC-005",
+    "createdAt":  "2026-07-12T23:00:00Z",
+    "updatedAt":  "2026-07-15T12:00:00Z"
+}

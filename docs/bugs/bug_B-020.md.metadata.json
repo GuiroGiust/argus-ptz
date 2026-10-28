@@ -1,0 +1,9 @@
+{
+  "bugId": "B-020",
+  "title": "HID Byte Mapping performance drops with multiple report IDs",
+  "status": "fixed",
+  "priority": "medium",
+  "component": "hid_report_parser.rs, controller-remap-dialog.tsx",
+  "createdAt": "2026-07-11T00:00:00Z",
+  "updatedAt": "2026-07-11T00:00:00Z"
+}

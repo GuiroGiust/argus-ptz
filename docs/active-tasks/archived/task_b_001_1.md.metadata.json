@@ -1,0 +1,11 @@
+{
+  "taskId": "B-001-1",
+  "bugId": "B-001",
+  "title": "Fix controller detection at startup & connect/disconnect sounds",
+  "status": "completed",
+  "priority": "high",
+  "component": "input_service.rs, state.rs, lib.rs, controller_commands.rs, use-controller-poll.ts, controller-remap-dialog.tsx",
+  "createdAt": "2026-06-11T23:20:00Z",
+  "updatedAt": "2026-06-13T03:30:00Z",
+  "implementationPlan": "task_b_001_1_implementation_plan.md"
+}

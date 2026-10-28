@@ -1,0 +1,111 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
+use uuid::Uuid;
+
+use crate::models::{ControllerProfile, JoystickValues, PtzPose};
+use crate::services::{
+    CameraManager, DiscoveryService, InputService, LatencyMonitor, ObsService, PatrolService,
+    PtzController,
+};
+use crate::transports::{CameraTransport, TransportRegistry};
+use crate::video::VideoManager;
+
+/// UI mouse/keyboard **axes** only (pan/tilt/zoom in [-1, 1]).
+/// Speed uses `ui_ptz_speed_scale` (Speed slider) or controller speed-axis override — not stored here.
+#[derive(Debug, Clone, Copy)]
+pub struct ManualPtzOverride {
+    pub pan: f64,
+    pub tilt: f64,
+    pub zoom: f64,
+}
+
+pub struct AppState {
+    pub camera_manager: Arc<RwLock<CameraManager>>,
+    pub ptz_controller: Arc<RwLock<PtzController>>,
+    pub input_service: Arc<RwLock<InputService>>,
+    pub discovery_service: Arc<RwLock<DiscoveryService>>,
+    pub transport_registry: Arc<RwLock<TransportRegistry>>,
+    pub active_profiles: Arc<RwLock<HashMap<String, ControllerProfile>>>,
+    pub configured_controller_names: Arc<RwLock<HashSet<String>>>,
+    pub joystick_values: Arc<RwLock<JoystickValues>>,
+    /// When `Some`, PTZ loop uses these axes instead of HID joystick (mouse/keyboard).
+    pub manual_ptz_override: Arc<RwLock<Option<ManualPtzOverride>>>,
+    /// Main Cameras "Speed" slider [0.05, 1]: **default** mult for pan/tilt & zoom.
+    /// Replaced only when a controller speed axis is above its dead zone.
+    /// Final send speed = mult × camera.control.default_{pan_tilt,zoom}_speed.
+    pub ui_ptz_speed_scale: Arc<RwLock<f64>>,
+    /// Last software-tracked PTZ pose per camera (OBSBOT absolute coords, etc.).
+    pub last_ptz_pose: Arc<RwLock<HashMap<Uuid, PtzPose>>>,
+    /// Legacy flag (UI/query); prefer latency_monitor_svc.
+    pub latency_monitor: Arc<RwLock<bool>>,
+    pub latency_monitor_svc: Arc<RwLock<LatencyMonitor>>,
+    pub patrol_service: Arc<RwLock<PatrolService>>,
+    pub obs_service: Arc<ObsService>,
+    pub video_manager: Arc<RwLock<VideoManager>>,
+    /// When false, PTZ loop and discrete camera actions are suppressed (not on Main Cameras,
+    /// or Controller Remap is open).
+    pub ptz_input_armed: Arc<AtomicBool>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            camera_manager: Arc::new(RwLock::new(CameraManager::default())),
+            ptz_controller: Arc::new(RwLock::new(PtzController::default())),
+            input_service: Arc::new(RwLock::new(InputService::default())),
+            discovery_service: Arc::new(RwLock::new(DiscoveryService::default())),
+            transport_registry: Arc::new(RwLock::new(TransportRegistry::new())),
+            active_profiles: Arc::new(RwLock::new(HashMap::new())),
+            configured_controller_names: Arc::new(RwLock::new(HashSet::new())),
+            joystick_values: Arc::new(RwLock::new(JoystickValues::default())),
+            manual_ptz_override: Arc::new(RwLock::new(None)),
+            ui_ptz_speed_scale: Arc::new(RwLock::new(0.5)),
+            last_ptz_pose: Arc::new(RwLock::new(HashMap::new())),
+            latency_monitor: Arc::new(RwLock::new(false)),
+            latency_monitor_svc: Arc::new(RwLock::new(LatencyMonitor::default())),
+            patrol_service: Arc::new(RwLock::new(PatrolService::default())),
+            obs_service: Arc::new(ObsService::default()),
+            video_manager: Arc::new(RwLock::new(VideoManager::new())),
+            // Start armed; FE sets false when leaving Main Cameras / opening Remap.
+            ptz_input_armed: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
+impl AppState {
+    pub fn is_ptz_input_armed(&self) -> bool {
+        self.ptz_input_armed.load(Ordering::SeqCst)
+    }
+
+    pub fn set_ptz_input_armed(&self, armed: bool) {
+        self.ptz_input_armed.store(armed, Ordering::SeqCst);
+    }
+
+    pub fn get_last_pose(&self, id: &Uuid) -> Option<PtzPose> {
+        self.last_ptz_pose
+            .read()
+            .ok()
+            .and_then(|m| m.get(id).copied())
+    }
+
+    pub fn set_last_pose(&self, id: Uuid, pose: PtzPose) {
+        if let Ok(mut m) = self.last_ptz_pose.write() {
+            m.insert(id, pose);
+        }
+    }
+
+    /// Seed transport from last known pose and record pose after commands.
+    pub fn seed_transport_pose(&self, id: &Uuid, transport: &dyn CameraTransport) {
+        if let Some(pose) = self.get_last_pose(id) {
+            transport.seed_pose(pose.pan, pose.tilt, pose.zoom);
+        }
+    }
+
+    pub fn record_transport_pose(&self, id: Uuid, transport: &dyn CameraTransport) {
+        if let Some((pan, tilt, zoom)) = transport.current_pose() {
+            self.set_last_pose(id, PtzPose { pan, tilt, zoom });
+        }
+    }
+}

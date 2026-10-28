@@ -1,0 +1,9 @@
+{
+  "bugId": "B-001",
+  "title": "Controller not detected at app startup & no connect/disconnect sounds",
+  "status": "fixed",
+  "priority": "high",
+  "component": "input_service.rs, state.rs, controller_commands.rs, use-controller-poll.ts, controller-remap-dialog.tsx",
+  "createdAt": "2026-06-11T23:15:00Z",
+  "updatedAt": "2026-06-13T03:30:00Z"
+}

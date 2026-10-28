@@ -1,0 +1,306 @@
+//! Keyboard hotkey bindings (EPIC-008).
+//!
+//! Chord identity uses `KeyboardEvent.code` strings (e.g. `KeyQ`, `Digit1`, `ArrowLeft`).
+//! Display order is always Ctrl → Alt → Shift → key.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Simultaneous modifiers + one non-modifier key (`KeyboardEvent.code`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct HotkeyChord {
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+    /// `KeyboardEvent.code` (preferred) — e.g. `KeyQ`, `F1`, `ArrowUp`.
+    pub key: String,
+}
+
+impl HotkeyChord {
+    pub fn new(ctrl: bool, alt: bool, shift: bool, key: impl Into<String>) -> Self {
+        Self {
+            ctrl,
+            alt,
+            shift,
+            key: key.into(),
+        }
+    }
+
+    /// Normalize key token and drop empty / pure-modifier codes.
+    pub fn canonicalize(mut self) -> Option<Self> {
+        self.key = self.key.trim().to_string();
+        if self.key.is_empty() || is_modifier_code(&self.key) {
+            return None;
+        }
+        Some(self)
+    }
+
+    /// Human-readable chord: `Ctrl+Alt+Shift+T`.
+    pub fn display_string(&self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if self.ctrl {
+            parts.push("Ctrl".into());
+        }
+        if self.alt {
+            parts.push("Alt".into());
+        }
+        if self.shift {
+            parts.push("Shift".into());
+        }
+        parts.push(code_to_label(&self.key));
+        parts.join("+")
+    }
+}
+
+/// On-disk format for `{app_data}/HotkeyBindings.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HotkeyBindingsFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    /// action name → chord (only bound actions).
+    #[serde(default)]
+    pub bindings: HashMap<String, HotkeyChord>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+impl Default for HotkeyBindingsFile {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            bindings: default_hotkey_bindings(),
+        }
+    }
+}
+
+/// Continuous PTZ hold actions (not in controller `DEFAULT_ACTIONS`).
+pub const HOLD_ACTIONS: &[&str] = &[
+    "Pan Left",
+    "Pan Right",
+    "Tilt Up",
+    "Tilt Down",
+    "Zoom In",
+    "Zoom Out",
+];
+
+/// Seed matching the legacy `useKeyboardPtz` map (`KeyboardEvent.code`).
+pub fn default_hotkey_bindings() -> HashMap<String, HotkeyChord> {
+    let mut m = HashMap::new();
+    m.insert("Tilt Up".into(), HotkeyChord::new(false, false, false, "ArrowUp"));
+    m.insert(
+        "Tilt Down".into(),
+        HotkeyChord::new(false, false, false, "ArrowDown"),
+    );
+    m.insert(
+        "Pan Left".into(),
+        HotkeyChord::new(false, false, false, "ArrowLeft"),
+    );
+    m.insert(
+        "Pan Right".into(),
+        HotkeyChord::new(false, false, false, "ArrowRight"),
+    );
+    m.insert(
+        "Zoom In".into(),
+        HotkeyChord::new(false, false, false, "PageUp"),
+    );
+    m.insert(
+        "Zoom Out".into(),
+        HotkeyChord::new(false, false, false, "PageDown"),
+    );
+    m
+}
+
+/// True for Control*/Alt*/Shift*/Meta* codes that must never be the primary key.
+pub fn is_modifier_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ControlLeft"
+            | "ControlRight"
+            | "AltLeft"
+            | "AltRight"
+            | "ShiftLeft"
+            | "ShiftRight"
+            | "MetaLeft"
+            | "MetaRight"
+            | "OSLeft"
+            | "OSRight"
+    )
+}
+
+/// Short label for UI (`KeyQ` → `Q`, `Digit1` → `1`, `ArrowLeft` → `←`).
+pub fn code_to_label(code: &str) -> String {
+    match code {
+        "ArrowUp" => "↑".into(),
+        "ArrowDown" => "↓".into(),
+        "ArrowLeft" => "←".into(),
+        "ArrowRight" => "→".into(),
+        "PageUp" => "PageUp".into(),
+        "PageDown" => "PageDown".into(),
+        "Escape" => "Esc".into(),
+        "Backspace" => "Backspace".into(),
+        "Enter" => "Enter".into(),
+        "Space" => "Space".into(),
+        "Tab" => "Tab".into(),
+        "Home" => "Home".into(),
+        "End" => "End".into(),
+        "Insert" => "Insert".into(),
+        "Delete" => "Delete".into(),
+        "NumpadAdd" => "Num+".into(),
+        "NumpadSubtract" => "Num-".into(),
+        "NumpadMultiply" => "Num*".into(),
+        "NumpadDivide" => "Num/".into(),
+        "Equal" => "=".into(),
+        "Minus" => "-".into(),
+        "Comma" => ",".into(),
+        "Period" => ".".into(),
+        "Slash" => "/".into(),
+        "Backslash" => "\\".into(),
+        "Semicolon" => ";".into(),
+        "Quote" => "'".into(),
+        "BracketLeft" => "[".into(),
+        "BracketRight" => "]".into(),
+        "Backquote" => "`".into(),
+        c if c.starts_with("Key") && c.len() == 4 => c[3..].to_string(),
+        c if c.starts_with("Digit") && c.len() == 6 => c[5..].to_string(),
+        c if c.starts_with("Numpad") && c.len() == 7 => format!("Num{}", &c[6..]),
+        c if c.starts_with('F') && c.len() <= 3 && c[1..].chars().all(|ch| ch.is_ascii_digit()) => {
+            c.to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Find action that already owns this chord (if any).
+pub fn find_chord_conflict(
+    bindings: &HashMap<String, HotkeyChord>,
+    chord: &HotkeyChord,
+    except_action: Option<&str>,
+) -> Option<String> {
+    bindings.iter().find_map(|(action, existing)| {
+        if Some(action.as_str()) == except_action {
+            return None;
+        }
+        if existing == chord {
+            Some(action.clone())
+        } else {
+            None
+        }
+    })
+}
+
+pub fn hotkey_bindings_path(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("HotkeyBindings.json")
+}
+
+pub fn load_hotkey_bindings(app_data_dir: &Path) -> Result<HotkeyBindingsFile, String> {
+    let path = hotkey_bindings_path(app_data_dir);
+    if !path.exists() {
+        return Ok(HotkeyBindingsFile::default());
+    }
+    let json = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read HotkeyBindings.json: {e}"))?;
+    let mut file: HotkeyBindingsFile = serde_json::from_str(&json)
+        .map_err(|e| format!("Failed to parse HotkeyBindings.json: {e}"))?;
+    // Drop invalid chords.
+    file.bindings
+        .retain(|_, c| c.clone().canonicalize().is_some());
+    Ok(file)
+}
+
+pub fn save_hotkey_bindings(app_data_dir: &Path, file: &HotkeyBindingsFile) -> Result<(), String> {
+    std::fs::create_dir_all(app_data_dir)
+        .map_err(|e| format!("Failed to create app data dir: {e}"))?;
+    let path = hotkey_bindings_path(app_data_dir);
+    let json = serde_json::to_string_pretty(file)
+        .map_err(|e| format!("Failed to serialize hotkeys: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| format!("Failed to write HotkeyBindings.json: {e}"))?;
+    Ok(())
+}
+
+/// Result of assigning a chord (conflict auto-replace).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetHotkeyResult {
+    pub bindings: HashMap<String, HotkeyChord>,
+    /// Previous owner of this chord, if any (cleared by replace).
+    pub replaced_action: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_order_ctrl_alt_shift_key() {
+        let c = HotkeyChord::new(true, true, true, "KeyT");
+        assert_eq!(c.display_string(), "Ctrl+Alt+Shift+T");
+    }
+
+    #[test]
+    fn canonicalize_rejects_modifier_only() {
+        assert!(HotkeyChord::new(true, false, false, "ControlLeft")
+            .canonicalize()
+            .is_none());
+        assert!(HotkeyChord::new(false, false, false, "ArrowLeft")
+            .canonicalize()
+            .is_some());
+    }
+
+    #[test]
+    fn conflict_detection() {
+        let mut m = HashMap::new();
+        m.insert(
+            "Select Camera 1".into(),
+            HotkeyChord::new(false, false, false, "F1"),
+        );
+        let chord = HotkeyChord::new(false, false, false, "F1");
+        assert_eq!(
+            find_chord_conflict(&m, &chord, None).as_deref(),
+            Some("Select Camera 1")
+        );
+        assert_eq!(
+            find_chord_conflict(&m, &chord, Some("Select Camera 1")),
+            None
+        );
+    }
+
+    #[test]
+    fn defaults_seed_ptz_arrows() {
+        let d = default_hotkey_bindings();
+        assert_eq!(d.get("Tilt Up").map(|c| c.key.as_str()), Some("ArrowUp"));
+        assert_eq!(d.get("Zoom In").map(|c| c.key.as_str()), Some("PageUp"));
+        assert_eq!(d.len(), HOLD_ACTIONS.len());
+    }
+
+    #[test]
+    fn round_trip_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "argus_hotkey_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = HotkeyBindingsFile::default();
+        save_hotkey_bindings(&dir, &file).unwrap();
+        let loaded = load_hotkey_bindings(&dir).unwrap();
+        assert_eq!(loaded.bindings.len(), file.bindings.len());
+        assert_eq!(
+            loaded.bindings.get("Pan Left"),
+            file.bindings.get("Pan Left")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_labels() {
+        assert_eq!(code_to_label("KeyQ"), "Q");
+        assert_eq!(code_to_label("Digit5"), "5");
+        assert_eq!(code_to_label("F12"), "F12");
+    }
+}

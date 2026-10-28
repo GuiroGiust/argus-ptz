@@ -1,0 +1,9 @@
+{
+    "bugId": "B-007",
+    "title": "HID event listener active during controller-byte-mapper loading state",
+    "status": "open",
+    "priority": "low",
+    "component": "controller-byte-mapper.tsx",
+    "createdAt": "2026-06-17T12:00:00Z",
+    "updatedAt": "2026-06-17T12:00:00Z"
+}

@@ -1,0 +1,14 @@
+{
+    "taskId":  "003-1.3",
+    "title":  "UI Discovery Panel \u0026 State Sync",
+    "epicId":  "EPIC-003",
+    "status":  "completed",
+    "priority":  "high",
+    "effort":  "S",
+    "dependencies":  [
+                         "003-1.1",
+                         "003-1.2"
+                     ],
+    "createdAt":  "2026-06-13T13:00:00Z",
+    "updatedAt":  "2026-07-15T12:00:00Z"
+}

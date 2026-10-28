@@ -1,0 +1,12 @@
+{
+  "taskId": "004-4.8-HW",
+  "title": "Hardware budget and residual checklist operator run",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-4",
+  "status": "partial",
+  "priority": "high",
+  "effort": "S",
+  "dependencies": ["004-4.6", "004-4.7"],
+  "createdAt": "2026-07-16T12:00:00Z",
+  "updatedAt": "2026-07-16T12:00:00Z"
+}

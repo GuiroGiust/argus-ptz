@@ -1,0 +1,468 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use async_trait::async_trait;
+use tokio::net::UdpSocket;
+use tracing::{debug, info};
+
+use crate::models::{AppError, ControlConnectionSettings};
+use crate::transports::traits::{CameraTransport, TransportResult};
+use crate::transports::visca_commands::{
+    build_pan_tilt_absolute, build_pan_tilt_drive, build_pan_tilt_position_inq,
+    build_pan_tilt_stop, build_zoom_position_inq, build_zoom_stop, build_zoom_tele,
+    build_zoom_wide, parse_pan_tilt_position_reply, parse_zoom_position_reply,
+};
+
+/// VISCA-over-UDP transport.
+///
+/// Frames raw VISCA command bytes with a 4-byte UDP header:
+/// ```text
+/// 01 00  [payload_length]  [sequence_number]  [81 ... FF]
+/// ```
+///
+/// Port default: `52381`. Sequence number increments per-send (wraps at 255).
+#[derive(Debug)]
+pub struct ViscaUdpTransport {
+    socket: UdpSocket,
+    sequence_number: AtomicU8,
+    target_addr: SocketAddr,
+}
+
+impl ViscaUdpTransport {
+    /// Create a new transport bound to `bind_addr` and sending to `target_addr`.
+    pub async fn new(bind_addr: SocketAddr, target_addr: SocketAddr) -> TransportResult<Self> {
+        let socket = UdpSocket::bind(bind_addr)
+            .await
+            .map_err(|e| AppError::UdpError(format!("Failed to bind UDP socket: {e}")))?;
+
+        socket
+            .connect(target_addr)
+            .await
+            .map_err(|e| AppError::UdpError(format!("Failed to connect UDP socket: {e}")))?;
+
+        info!(
+            target = %target_addr,
+            local = %socket.local_addr().map_or_else(|_| "?".into(), |a| a.to_string()),
+            "ViscaUdpTransport created"
+        );
+
+        Ok(Self {
+            socket,
+            sequence_number: AtomicU8::new(1),
+            target_addr,
+        })
+    }
+
+    /// Convenience constructor from `ControlConnectionSettings`.
+    pub async fn from_settings(settings: &ControlConnectionSettings) -> TransportResult<Self> {
+        let bind_addr: SocketAddr = "0.0.0.0:0"
+            .parse()
+            .map_err(|e| AppError::UdpError(format!("Invalid bind address: {e}")))?;
+
+        let target_addr: SocketAddr = format!("{}:{}", settings.ip_address, settings.port)
+            .parse()
+            .map_err(|e| {
+                AppError::UdpError(format!(
+                    "Invalid target address {}:{}: {e}",
+                    settings.ip_address, settings.port
+                ))
+            })?;
+
+        Self::new(bind_addr, target_addr).await
+    }
+
+    /// Wrap raw VISCA bytes in the UDP framing and send.
+    async fn send_packet(&self, raw: &[u8]) -> TransportResult<()> {
+        let seq = self.sequence_number.fetch_add(1, Ordering::AcqRel);
+        let payload_len: u8 = 1 + raw.len() as u8; // seq byte + raw bytes
+
+        let mut packet = Vec::with_capacity(4 + raw.len());
+        packet.push(0x01);
+        packet.push(0x00);
+        packet.push(payload_len);
+        packet.push(seq);
+        packet.extend_from_slice(raw);
+
+        let sent = self
+            .socket
+            .send(&packet)
+            .await
+            .map_err(|e| AppError::UdpError(format!("Failed to send UDP packet: {e}")))?;
+
+        debug!(
+            target = %self.target_addr,
+            seq = seq,
+            len = sent,
+            raw = %raw.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "),
+            "VISCA packet sent"
+        );
+
+        Ok(())
+    }
+
+    /// Receive one VISCA payload (strips optional 4-byte UDP header). Timeout soft-fails.
+    async fn recv_visca_payload(&self, timeout_ms: u64) -> TransportResult<Option<Vec<u8>>> {
+        let mut buf = vec![0u8; 256];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(timeout_ms),
+            self.socket.recv(&mut buf),
+        )
+        .await;
+
+        match result {
+            Ok(Ok(n)) if n > 0 => {
+                let slice = &buf[..n];
+                // Framed: 01 00 len seq | payload
+                if n >= 5 && slice[0] == 0x01 && slice[1] == 0x00 {
+                    return Ok(Some(slice[4..n].to_vec()));
+                }
+                Ok(Some(slice.to_vec()))
+            }
+            Ok(Ok(_)) => Ok(None),
+            Ok(Err(e)) => Err(AppError::UdpError(format!("VISCA UDP recv failed: {e}"))),
+            Err(_) => Ok(None), // timeout
+        }
+    }
+
+    /// Drain stale datagrams so inquiry reply is current.
+    async fn drain_rx(&self) {
+        let mut buf = [0u8; 256];
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(5),
+                self.socket.recv(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl CameraTransport for ViscaUdpTransport {
+    async fn send_async(&self, command: Vec<u8>, delay_ms: u64) -> TransportResult<()> {
+        if delay_ms > 0 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+        }
+        self.send_packet(&command).await
+    }
+
+    async fn send_pan_tilt_relative(
+        &self,
+        pan: f64,
+        tilt: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        // Near-zero on both axes → send stop
+        if pan.abs() < 0.01 && tilt.abs() < 0.01 {
+            return self.send_packet(&build_pan_tilt_stop()).await;
+        }
+        let cmd = build_pan_tilt_drive(pan, tilt, speed, speed);
+        self.send_packet(&cmd).await
+    }
+
+    async fn send_zoom_relative(&self, zoom: f64, speed: f64) -> TransportResult<()> {
+        if zoom.abs() < 0.01 {
+            return self.send_packet(&build_zoom_stop()).await;
+        }
+        let cmd = if zoom > 0.0 {
+            build_zoom_tele(speed)
+        } else {
+            build_zoom_wide(speed)
+        };
+        self.send_packet(&cmd).await
+    }
+
+    async fn send_pan_tilt_absolute(
+        &self,
+        pan: f64,
+        tilt: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        // Clamp to VISCA absolute position range [0, 65535].
+        let pan_pos = (pan.clamp(-1.0, 1.0) * 32767.0 + 32767.0) as u32;
+        let tilt_pos = (tilt.clamp(-1.0, 1.0) * -32767.0 + 32767.0) as u32;
+        let cmd = build_pan_tilt_absolute(pan_pos, tilt_pos, speed);
+        self.send_packet(&cmd).await
+    }
+
+    async fn send_zoom_absolute(&self, zoom: f64, speed: f64) -> TransportResult<()> {
+        // Fallback: map absolute zoom to tele/wide/stop.
+        self.send_zoom_relative(zoom, speed).await
+    }
+
+    async fn recall_preset(
+        &self,
+        pan: f64,
+        tilt: f64,
+        zoom: f64,
+        _focus: f64,
+    ) -> TransportResult<()> {
+        // Send absolute position recall using the coordinate values.
+        let pan_pos = (pan.clamp(-1.0, 1.0) * 32767.0 + 32767.0) as u32;
+        let tilt_pos = (tilt.clamp(-1.0, 1.0) * -32767.0 + 32767.0) as u32;
+        let cmd = build_pan_tilt_absolute(pan_pos, tilt_pos, 0.5);
+        self.send_packet(&cmd).await?;
+
+        // Map zoom as a separate zoom tele/wide command if significant.
+        if zoom.abs() > 0.01 {
+            self.send_zoom_absolute(zoom, 0.5).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn send_command(&self, command: Vec<u8>) -> TransportResult<()> {
+        self.send_packet(&command).await
+    }
+
+    async fn query_pose(&self) -> TransportResult<Option<(f64, f64, f64)>> {
+        self.drain_rx().await;
+
+        self.send_packet(&build_pan_tilt_position_inq()).await?;
+        let mut pan = 0.0;
+        let mut tilt = 0.0;
+        let mut got_pt = false;
+        // Cameras may send ACK then completion; accept first parseable completion within window.
+        for _ in 0..6 {
+            match self.recv_visca_payload(120).await? {
+                Some(payload) => {
+                    if let Some((p, t)) = parse_pan_tilt_position_reply(&payload) {
+                        pan = p;
+                        tilt = t;
+                        got_pt = true;
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        if !got_pt {
+            tracing::debug!(target = %self.target_addr, "VISCA pan/tilt inquiry: no reply");
+            return Ok(None);
+        }
+
+        self.drain_rx().await;
+        self.send_packet(&build_zoom_position_inq()).await?;
+        let mut zoom = 0.0;
+        for _ in 0..6 {
+            match self.recv_visca_payload(120).await? {
+                Some(payload) => {
+                    if let Some(z) = parse_zoom_position_reply(&payload) {
+                        zoom = z;
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+
+        info!(
+            target = %self.target_addr,
+            pan,
+            tilt,
+            zoom,
+            "VISCA live pose inquiry ok"
+        );
+        Ok(Some((
+            pan.clamp(-1.0, 1.0),
+            tilt.clamp(-1.0, 1.0),
+            zoom.clamp(0.0, 1.0),
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UdpSocket as TokioUdpSocket;
+
+    /// Helper: bind a listen socket, create a transport sending to it, return (transport, listener).
+    async fn setup() -> (ViscaUdpTransport, TokioUdpSocket) {
+        let listener = TokioUdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let target_addr = listener.local_addr().expect("listener addr");
+
+        let transport = ViscaUdpTransport::new("127.0.0.1:0".parse().unwrap(), target_addr)
+            .await
+            .expect("create transport");
+
+        (transport, listener)
+    }
+
+    /// Receive one packet from the listener, return (seq, raw_visca).
+    async fn recv_packet(listener: &TokioUdpSocket) -> (u8, Vec<u8>) {
+        let mut buf = vec![0u8; 1024];
+        let n = listener.recv(&mut buf).await.expect("recv");
+        assert!(n >= 4, "packet too short: {n}");
+        // header: 01 00
+        assert_eq!(buf[0], 0x01);
+        assert_eq!(buf[1], 0x00);
+        let _payload_len = buf[2];
+        let seq = buf[3];
+        let raw = buf[4..n].to_vec();
+        (seq, raw)
+    }
+
+    #[tokio::test]
+    async fn test_packet_framing() {
+        let (transport, listener) = setup().await;
+        transport
+            .send_command(vec![0x81, 0x01, 0x04, 0x07, 0x00, 0xFF])
+            .await
+            .expect("send_command");
+        let (seq, raw) = recv_packet(&listener).await;
+        assert_eq!(seq, 1);
+        assert_eq!(raw, vec![0x81, 0x01, 0x04, 0x07, 0x00, 0xFF]);
+    }
+
+    #[tokio::test]
+    async fn test_sequence_increments() {
+        let (transport, listener) = setup().await;
+        for expected_seq in 1..=5 {
+            transport
+                .send_command(vec![0x81, 0xFF])
+                .await
+                .expect("send_command");
+            let (seq, _) = recv_packet(&listener).await;
+            assert_eq!(seq, expected_seq);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_send_pan_tilt_relative_right_up() {
+        let (transport, listener) = setup().await;
+        transport
+            .send_pan_tilt_relative(0.5, 0.5, 0.5)
+            .await
+            .expect("pan_tilt_relative");
+        let (_, raw) = recv_packet(&listener).await;
+        // raw should be a pan/tilt drive command
+        assert_eq!(raw[0], 0x81);
+        assert_eq!(raw[3], 0x01); // drive
+        assert_eq!(raw[6], 0x02); // pan right
+        assert_eq!(raw[7], 0x01); // tilt up
+    }
+
+    #[tokio::test]
+    async fn test_send_pan_tilt_relative_stop_on_zero() {
+        let (transport, listener) = setup().await;
+        transport
+            .send_pan_tilt_relative(0.0, 0.0, 0.5)
+            .await
+            .expect("pan_tilt_relative");
+        let (_, raw) = recv_packet(&listener).await;
+        assert_eq!(raw, build_pan_tilt_stop());
+    }
+
+    #[tokio::test]
+    async fn test_send_zoom_tele() {
+        let (transport, listener) = setup().await;
+        transport
+            .send_zoom_relative(1.0, 0.5)
+            .await
+            .expect("zoom_tele");
+        let (_, raw) = recv_packet(&listener).await;
+        assert_eq!(raw[0], 0x81);
+        assert_eq!(raw[4] & 0xF0, 0x20); // tele prefix
+    }
+
+    #[tokio::test]
+    async fn test_send_zoom_wide() {
+        let (transport, listener) = setup().await;
+        transport
+            .send_zoom_relative(-1.0, 0.5)
+            .await
+            .expect("zoom_wide");
+        let (_, raw) = recv_packet(&listener).await;
+        assert_eq!(raw[0], 0x81);
+        assert_eq!(raw[4] & 0xF0, 0x30); // wide prefix
+    }
+
+    #[tokio::test]
+    async fn test_send_zoom_stop_on_zero() {
+        let (transport, listener) = setup().await;
+        transport
+            .send_zoom_relative(0.0, 0.5)
+            .await
+            .expect("zoom_stop");
+        let (_, raw) = recv_packet(&listener).await;
+        assert_eq!(raw, build_zoom_stop());
+    }
+
+    #[tokio::test]
+    async fn test_send_pan_tilt_absolute() {
+        let (transport, listener) = setup().await;
+        transport
+            .send_pan_tilt_absolute(0.0, 0.0, 0.5)
+            .await
+            .expect("pan_tilt_absolute");
+        let (_, raw) = recv_packet(&listener).await;
+        assert_eq!(raw[0], 0x81);
+        assert_eq!(raw[3], 0x02); // absolute type
+    }
+
+    #[tokio::test]
+    async fn test_send_command_raw() {
+        let (transport, listener) = setup().await;
+        let raw_cmd = vec![0x81, 0x01, 0x04, 0x3F, 0x02, 0x01, 0xFF];
+        transport.send_command(raw_cmd.clone()).await.expect("send");
+        let (_, raw) = recv_packet(&listener).await;
+        assert_eq!(raw, raw_cmd);
+    }
+
+    #[tokio::test]
+    async fn test_recall_preset_issues_commands() {
+        let (transport, listener) = setup().await;
+        transport
+            .recall_preset(0.0, 0.0, 0.0, 0.0)
+            .await
+            .expect("recall_preset");
+        let (_, raw) = recv_packet(&listener).await;
+        // Should be an absolute position command
+        assert_eq!(raw[0], 0x81);
+        assert_eq!(raw[3], 0x02);
+    }
+
+    #[tokio::test]
+    async fn test_send_async_with_delay() {
+        let (transport, listener) = setup().await;
+        let start = std::time::Instant::now();
+        transport
+            .send_async(vec![0x81, 0xFF], 50)
+            .await
+            .expect("send_async");
+        let elapsed = start.elapsed();
+        assert!(elapsed >= std::time::Duration::from_millis(50));
+        let (_, raw) = recv_packet(&listener).await;
+        assert_eq!(raw, vec![0x81, 0xFF]);
+    }
+
+    #[tokio::test]
+    async fn test_from_settings() {
+        let listener = TokioUdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let settings = ControlConnectionSettings {
+            ip_address: "127.0.0.1".to_string(),
+            port,
+            ..Default::default()
+        };
+
+        let transport = ViscaUdpTransport::from_settings(&settings)
+            .await
+            .expect("from_settings");
+        transport
+            .send_command(vec![0x81, 0xFF])
+            .await
+            .expect("send");
+        let (_, raw) = recv_packet(&listener).await;
+        assert_eq!(raw, vec![0x81, 0xFF]);
+    }
+}

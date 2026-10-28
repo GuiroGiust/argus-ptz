@@ -1,0 +1,14 @@
+{
+    "taskId":  "003-6.2",
+    "epicId":  "EPIC-003",
+    "storyId":  "US-003-6",
+    "title":  "UvcControlTransport registry and probe",
+    "status":  "completed",
+    "priority":  "medium",
+    "effort":  "M",
+    "dependencies":  [
+                         "003-6.1"
+                     ],
+    "createdAt":  "2026-07-15T18:00:00Z",
+    "updatedAt":  "2026-07-16T13:00:00Z"
+}

@@ -1,0 +1,12 @@
+{
+  "taskId": "004-4.5",
+  "title": "Software scale fallback when Closest too large",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-4",
+  "status": "planned",
+  "priority": "high",
+  "effort": "M",
+  "dependencies": ["004-4.2"],
+  "createdAt": "2026-07-12T18:00:00Z",
+  "updatedAt": "2026-07-12T18:00:00Z"
+}

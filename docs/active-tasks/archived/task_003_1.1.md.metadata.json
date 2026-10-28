@@ -1,0 +1,13 @@
+{
+    "taskId":  "003-1.1",
+    "title":  "Network VISCA UDP Discovery Scanner",
+    "epicId":  "EPIC-003",
+    "status":  "completed",
+    "priority":  "high",
+    "effort":  "M",
+    "dependencies":  [
+                         "EPIC-001"
+                     ],
+    "createdAt":  "2026-06-13T11:00:00Z",
+    "updatedAt":  "2026-07-15T12:00:00Z"
+}

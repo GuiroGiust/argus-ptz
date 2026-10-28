@@ -1,0 +1,594 @@
+use std::collections::HashSet;
+
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::models::{AppError, CameraProtocol, ControllerProfile};
+use crate::state::AppState;
+use crate::transports::obsbot_osc::ObsbotOscTransport;
+use crate::transports::traits::CameraTransport;
+
+/// Normalize control names for matching (L1, LT, DPAD_UP, …).
+pub fn normalize_control_name(name: &str) -> String {
+    name.trim().replace(' ', "_").to_uppercase()
+}
+
+/// Dispatches controller button presses to application actions based on the
+/// active profile's button mappings.
+pub struct ButtonActionService {
+    app_handle: AppHandle,
+}
+
+impl ButtonActionService {
+    pub fn new(app_handle: AppHandle) -> Self {
+        Self { app_handle }
+    }
+
+    /// Resolve and fire the action for the **current** pressed set after a change.
+    ///
+    /// - 1 button → solo mapping (`primary` only)
+    /// - 2 buttons → combo (`primary`+`secondary`, either order)
+    /// - 0 or >2 buttons → ignore (no dispatch)
+    pub fn dispatch_pressed_set(
+        &self,
+        pressed: &HashSet<String>,
+        active_profile: &ControllerProfile,
+    ) {
+        let normalized: HashSet<String> = pressed
+            .iter()
+            .map(|b| normalize_control_name(b))
+            .filter(|b| !b.is_empty())
+            .collect();
+
+        if normalized.is_empty() || normalized.len() > 2 {
+            return;
+        }
+
+        // Skip "Combination Button N" rows — those only define modifiers, not fireable actions.
+        let is_fireable = |action: &str| !action.starts_with("Combination Button");
+
+        let action = if normalized.len() == 1 {
+            let b = normalized.iter().next().unwrap();
+            active_profile.mappings.iter().find_map(|m| {
+                if !is_fireable(&m.action) {
+                    return None;
+                }
+                let p = normalize_control_name(&m.primary_button);
+                let has_secondary = m
+                    .secondary_button
+                    .as_ref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if p == *b && !has_secondary {
+                    Some(m.action.clone())
+                } else {
+                    None
+                }
+            })
+        } else {
+            let mut it = normalized.iter();
+            let a = it.next().unwrap();
+            let b = it.next().unwrap();
+            active_profile.mappings.iter().find_map(|m| {
+                if !is_fireable(&m.action) {
+                    return None;
+                }
+                let Some(ref sec) = m.secondary_button else {
+                    return None;
+                };
+                if sec.trim().is_empty() {
+                    return None;
+                }
+                let p = normalize_control_name(&m.primary_button);
+                let s = normalize_control_name(sec);
+                if (p == *a && s == *b) || (p == *b && s == *a) {
+                    Some(m.action.clone())
+                } else {
+                    None
+                }
+            })
+        };
+
+        let Some(action) = action else {
+            return;
+        };
+
+        let app_handle = self.app_handle.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app_handle.state::<AppState>();
+            if let Err(e) = execute_action(&app_handle, &state, &action).await {
+                tracing::warn!("ButtonActionService: action '{action}' failed: {e}");
+            }
+        });
+    }
+
+    /// Legacy single-button dispatch — prefer `dispatch_pressed_set`.
+    pub fn dispatch(
+        &self,
+        button_name: &str,
+        secondary_pressed: &HashSet<String>,
+        active_profile: &ControllerProfile,
+    ) {
+        let mut set = secondary_pressed.clone();
+        set.insert(button_name.to_string());
+        self.dispatch_pressed_set(&set, active_profile);
+    }
+}
+
+/// Execute a Controller Remap action name (same strings as `DEFAULT_ACTIONS` in TS).
+/// Used by HID remap dispatch and the `dispatch_button_action` Tauri command (UI).
+pub async fn execute_action(
+    app_handle: &AppHandle,
+    state: &AppState,
+    action: &str,
+) -> Result<(), AppError> {
+    // Camera motion / discrete control only on Main Cameras (and not while Remap is open).
+    // FE sets `ptz_input_armed` from activeNav + remapDialogOpen.
+    if !state.is_ptz_input_armed() {
+        tracing::debug!(%action, "ButtonActionService: PTZ input disarmed — ignore");
+        return Ok(());
+    }
+
+    match action {
+        // ── Camera selection ──────────────────────────────────────────────
+        a if a.starts_with("Select Camera ") => {
+            let num: u32 = a.trim_start_matches("Select Camera ").parse().map_err(|_| {
+                AppError::Internal(format!("Invalid camera number in action: {a}"))
+            })?;
+            let cameras = {
+                let mgr = state
+                    .camera_manager
+                    .read()
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                mgr.get_cameras()
+            };
+            if let Some(camera) = cameras.get((num as usize).saturating_sub(1)) {
+                let id = camera.id.to_string();
+                let mut mgr = state
+                    .camera_manager
+                    .write()
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                mgr.set_active_camera(camera.id)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let _ = app_handle.emit(crate::events::CAMERA_SELECTED, &id);
+            }
+        }
+
+        "Camera Next" => {
+            let next_id = {
+                let mgr = state
+                    .camera_manager
+                    .read()
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let cameras = mgr.get_cameras();
+                if cameras.is_empty() {
+                    return Ok(());
+                }
+                let active = mgr.get_active_camera_id();
+                let idx = active
+                    .and_then(|id| cameras.iter().position(|c| c.id == id))
+                    .unwrap_or(0);
+                cameras[(idx + 1) % cameras.len()].id
+            };
+            let mut mgr = state
+                .camera_manager
+                .write()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            mgr.set_active_camera(next_id)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            let _ = app_handle.emit(crate::events::CAMERA_SELECTED, &next_id.to_string());
+        }
+
+        "Camera Previous" => {
+            let prev_id = {
+                let mgr = state
+                    .camera_manager
+                    .read()
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let cameras = mgr.get_cameras();
+                if cameras.is_empty() {
+                    return Ok(());
+                }
+                let active = mgr.get_active_camera_id();
+                let idx = active
+                    .and_then(|id| cameras.iter().position(|c| c.id == id))
+                    .unwrap_or(0);
+                cameras[(idx + cameras.len() - 1) % cameras.len()].id
+            };
+            let mut mgr = state
+                .camera_manager
+                .write()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            mgr.set_active_camera(prev_id)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            let _ = app_handle.emit(crate::events::CAMERA_SELECTED, &prev_id.to_string());
+        }
+
+        // ── Presets ───────────────────────────────────────────────────────
+        a if a.starts_with("Preset Load ") => {
+            let num: u32 = a.trim_start_matches("Preset Load ").parse().map_err(|_| {
+                AppError::Internal(format!("Invalid preset number in action: {a}"))
+            })?;
+            load_preset_for_active(state, num).await?;
+        }
+
+        a if a.starts_with("Preset Save ") => {
+            let num: u32 = a.trim_start_matches("Preset Save ").parse().map_err(|_| {
+                AppError::Internal(format!("Invalid preset number in action: {a}"))
+            })?;
+            let mut mgr = state
+                .camera_manager
+                .write()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            let Some(cam) = mgr.get_active_camera().cloned() else {
+                return Ok(());
+            };
+            let mut camera = cam;
+            // Prefer last software pose when available (OBSBOT tracking).
+            let (pan, tilt, zoom) = state
+                .get_last_pose(&camera.id)
+                .map(|p| (p.pan, p.tilt, p.zoom))
+                .unwrap_or((0.0, 0.0, 0.0));
+            let preset = crate::models::CameraPreset {
+                id: uuid::Uuid::new_v4(),
+                number: num,
+                name: format!("Preset {num}"),
+                pan,
+                tilt,
+                zoom,
+                focus: num as f64, // hint for OBSBOT TriggerPreset path
+            };
+            if let Some(existing) = camera.presets.iter_mut().find(|p| p.number == num) {
+                existing.pan = pan;
+                existing.tilt = tilt;
+                existing.zoom = zoom;
+                existing.focus = num as f64;
+                existing.name = preset.name.clone();
+            } else {
+                camera.presets.push(preset);
+                camera.presets.sort_by_key(|p| p.number);
+            }
+            mgr.update_camera(camera)?;
+        }
+
+        // ── Camera control (OBSBOT OSC + shared names) ────────────────────
+        "Focus Near"
+        | "Focus Far"
+        | "Auto Focus"
+        | "Exposure Up"
+        | "Exposure Down"
+        | "Auto Exposure"
+        | "White Balance One Shot"
+        | "Reset Camera Position"
+        | "AI Mode Off"
+        | "AI Mode Normal Tracking"
+        | "AI Mode Human Tracking"
+        | "AI Mode Upper Body"
+        | "AI Mode Group"
+        | "Tracking Mode Headroom"
+        | "Tracking Mode Standard"
+        | "Tracking Mode Motion"
+        | "AI Lock On"
+        | "AI Lock Off" => {
+            dispatch_camera_control_action(state, action).await?;
+        }
+        // Manual Kelvin WB: "White Balance 3200K" etc. (not "One Shot").
+        other if other.starts_with("White Balance ") && other != "White Balance One Shot" => {
+            dispatch_camera_control_action(state, other).await?;
+        }
+
+        // Camera-level base speeds (Settings / CameraSource.control) — not the UI Speed bar.
+        "Default Speed Up" => {
+            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::PanTilt, 1.15)?;
+        }
+        "Default Speed Down" => {
+            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::PanTilt, 1.0 / 1.15)?;
+        }
+        "Zoom Speed Up" => {
+            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::Zoom, 1.15)?;
+        }
+        "Zoom Speed Down" => {
+            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::Zoom, 1.0 / 1.15)?;
+        }
+
+        other => {
+            tracing::debug!("ButtonActionService: unhandled action '{other}'");
+        }
+    }
+    Ok(())
+}
+
+enum AxisSpeedBump {
+    PanTilt,
+    Zoom,
+}
+
+/// Scale active camera `default_pan_tilt_speed` and/or `default_zoom_speed` (persisted).
+fn bump_camera_axis_speeds(
+    app_handle: &AppHandle,
+    state: &AppState,
+    which: AxisSpeedBump,
+    factor: f32,
+) -> Result<(), AppError> {
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let Some(mut cam) = mgr.get_active_camera().cloned() else {
+        return Ok(());
+    };
+    match which {
+        AxisSpeedBump::PanTilt => {
+            cam.control.default_pan_tilt_speed =
+                (cam.control.default_pan_tilt_speed * factor).clamp(0.05, 1.0);
+        }
+        AxisSpeedBump::Zoom => {
+            cam.control.default_zoom_speed =
+                (cam.control.default_zoom_speed * factor).clamp(0.05, 1.0);
+        }
+    }
+    mgr.update_camera(cam.clone())?;
+    drop(mgr);
+    let _ = app_handle.emit(crate::events::CAMERA_UPDATED, &cam);
+    Ok(())
+}
+
+async fn create_active_transport(
+    state: &AppState,
+) -> Result<(Box<dyn crate::transports::CameraTransport>, CameraProtocol, String, uuid::Uuid), AppError>
+{
+    let (control, name, id, protocol) = {
+        let mgr = state
+            .camera_manager
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let camera = mgr
+            .get_active_camera()
+            .cloned()
+            .ok_or(AppError::NoActiveCamera)?;
+        let control = camera.control.clone().with_uvc_identity(&camera.uvc);
+        (
+            control,
+            camera.source_name,
+            camera.id,
+            camera.control.protocol.clone(),
+        )
+    };
+
+    if matches!(protocol, CameraProtocol::None) {
+        return Err(AppError::Internal(
+            "No control configured for active camera".into(),
+        ));
+    }
+
+    let mut control = control;
+    if control.port == 0 {
+        control.port = match control.protocol {
+            CameraProtocol::ViscaUdp => 52381,
+            CameraProtocol::ObsbotOsc => 16284,
+            _ => control.port,
+        };
+    }
+
+    let factory = {
+        let registry = state
+            .transport_registry
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        registry
+            .get_factory(&control.protocol)
+            .ok_or_else(|| AppError::ProtocolNotSupported(control.protocol.clone()))?
+    };
+
+    let transport = factory(control)
+        .await
+        .map_err(|e| AppError::TransportError {
+            camera: name.clone(),
+            message: e.to_string(),
+        })?;
+
+    state.seed_transport_pose(&id, transport.as_ref());
+    Ok((transport, protocol, name, id))
+}
+
+async fn dispatch_camera_control_action(state: &AppState, action: &str) -> Result<(), AppError> {
+    let (transport, protocol, name, camera_id) = create_active_transport(state).await?;
+
+    match protocol {
+        CameraProtocol::ObsbotOsc => {
+            // Rebuild typed transport for named OSC actions (factory returns trait object).
+            let settings = {
+                let mgr = state
+                    .camera_manager
+                    .read()
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let cam = mgr
+                    .get_active_camera()
+                    .cloned()
+                    .ok_or(AppError::NoActiveCamera)?;
+                cam.control.with_uvc_identity(&cam.uvc)
+            };
+            let mut settings = settings;
+            if settings.port == 0 {
+                settings.port = 16284;
+            }
+            let seed = state.get_last_pose(&camera_id);
+            drop(transport);
+            let obs = ObsbotOscTransport::from_settings(&settings)
+                .await
+                .map_err(|e| AppError::TransportError {
+                    camera: name.clone(),
+                    message: e.to_string(),
+                })?;
+            if let Some(pose) = seed {
+                CameraTransport::seed_pose(&obs, pose.pan, pose.tilt, pose.zoom);
+            }
+            obs.apply_controller_action(action)
+                .await
+                .map_err(|e| AppError::TransportError {
+                    camera: name,
+                    message: e.to_string(),
+                })?;
+            state.record_transport_pose(camera_id, &obs);
+        }
+        CameraProtocol::ViscaUdp | CameraProtocol::ViscaSerial | CameraProtocol::Uvc => {
+            // Shared names: only Reset has a portable meaning without protocol-specific codes.
+            if action == "Reset Camera Position" {
+                transport
+                    .send_pan_tilt_absolute(0.0, 0.0, 0.5)
+                    .await
+                    .map_err(|e| AppError::TransportError {
+                        camera: name.clone(),
+                        message: e.to_string(),
+                    })?;
+                let _ = transport.send_zoom_absolute(0.0, 0.5).await;
+                state.record_transport_pose(camera_id, transport.as_ref());
+            } else {
+                tracing::debug!(
+                    %action,
+                    ?protocol,
+                    "Camera control action not implemented for this protocol"
+                );
+            }
+        }
+        other => {
+            tracing::debug!(?other, %action, "No camera control dispatch");
+        }
+    }
+    Ok(())
+}
+
+async fn load_preset_for_active(state: &AppState, preset_number: u32) -> Result<(), AppError> {
+    use crate::services::preset_math::apply_preset_offset;
+
+    // Snapshot under lock, then await without holding the guard (Send).
+    let snapshot = {
+        let mgr = state
+            .camera_manager
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let camera = mgr
+            .get_active_camera()
+            .cloned()
+            .ok_or(AppError::NoActiveCamera)?;
+        let protocol = camera.control.protocol.clone();
+        let control = camera.control.clone().with_uvc_identity(&camera.uvc);
+        let preset = camera
+            .presets
+            .iter()
+            .find(|p| p.number == preset_number)
+            .cloned();
+        (
+            protocol,
+            control,
+            camera.source_name,
+            camera.id,
+            camera.preset_offset,
+            preset,
+        )
+    };
+
+    let (protocol, control, name, camera_id, offset, preset_opt) = snapshot;
+
+    // OBSBOT without an app-saved row: fall back to hardware Tiny TriggerPreset (slot N-1).
+    // When a software preset exists, use absolute pan/tilt/zoom like the UI "Go" path so
+    // controller "Preset Load N" matches PresetGrid recall (not a different hardware bank).
+    if matches!(protocol, CameraProtocol::ObsbotOsc) && preset_opt.is_none() {
+        return load_obsbot_hardware_preset(state, control, name, camera_id, preset_number).await;
+    }
+
+    let preset = preset_opt.ok_or_else(|| {
+        AppError::Internal(format!("Preset {preset_number} not found"))
+    })?;
+
+    let (pan, tilt, zoom) =
+        apply_preset_offset(preset.pan, preset.tilt, preset.zoom, offset);
+
+    let mut control = control;
+    if control.port == 0 {
+        control.port = match protocol {
+            CameraProtocol::ViscaUdp => 52381,
+            CameraProtocol::ObsbotOsc => 16284,
+            _ => control.port,
+        };
+    }
+
+    let factory = {
+        let registry = state
+            .transport_registry
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        registry
+            .get_factory(&control.protocol)
+            .ok_or_else(|| AppError::ProtocolNotSupported(control.protocol.clone()))?
+    };
+
+    let transport = factory(control)
+        .await
+        .map_err(|e| AppError::TransportError {
+            camera: name.clone(),
+            message: e.to_string(),
+        })?;
+
+    state.seed_transport_pose(&camera_id, transport.as_ref());
+
+    // OBSBOT: `recall_preset` treats focus∈[1,8] as Tiny TriggerPreset slot — that would
+    // ignore app pan/tilt/zoom. Force focus=0 so we always use absolute software coords.
+    // VISCA/UVC: pass stored focus through.
+    let focus = if matches!(protocol, CameraProtocol::ObsbotOsc) {
+        0.0
+    } else {
+        preset.focus
+    };
+
+    transport
+        .recall_preset(pan, tilt, zoom, focus)
+        .await
+        .map_err(|e| AppError::TransportError {
+            camera: name,
+            message: e.to_string(),
+        })?;
+    state.record_transport_pose(camera_id, transport.as_ref());
+    Ok(())
+}
+
+async fn load_obsbot_hardware_preset(
+    state: &AppState,
+    mut control: crate::models::ControlConnectionSettings,
+    name: String,
+    camera_id: uuid::Uuid,
+    preset_number: u32,
+) -> Result<(), AppError> {
+    if control.port == 0 {
+        control.port = 16284;
+    }
+    let obs = ObsbotOscTransport::from_settings(&control)
+        .await
+        .map_err(|e| AppError::TransportError {
+            camera: name.clone(),
+            message: e.to_string(),
+        })?;
+    state.seed_transport_pose(&camera_id, &obs);
+    // Remap "Preset Load N" → Tiny slot N-1
+    let slot = preset_number.saturating_sub(1) as i32;
+    obs.trigger_preset_slot(slot)
+        .await
+        .map_err(|e| AppError::TransportError {
+            camera: name,
+            message: e.to_string(),
+        })?;
+    state.record_transport_pose(camera_id, &obs);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_control_name;
+
+    #[test]
+    fn normalize_uppercases() {
+        assert_eq!(normalize_control_name("l1"), "L1");
+        assert_eq!(normalize_control_name("lt"), "LT");
+        assert_eq!(normalize_control_name("dpad_up"), "DPAD_UP");
+        assert_eq!(normalize_control_name("  x  "), "X");
+    }
+}

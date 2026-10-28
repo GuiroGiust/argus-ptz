@@ -1,0 +1,728 @@
+use tauri::{AppHandle, Emitter, State};
+use uuid::Uuid;
+
+use crate::models::{
+    AppError, AppErrorDto, CameraConnectionStatus, CameraPreset, CameraProtocol, CameraSource,
+    ControlConnectionSettings, UvcSettings,
+};
+use crate::state::AppState;
+
+fn to_dto(e: AppError) -> AppErrorDto {
+    e.to_dto()
+}
+
+type CmdResult<T> = Result<T, AppErrorDto>;
+
+/// Normalize video protocol strings to canonical PascalCase (US-004-4.1 SSOT).
+pub fn normalize_video_protocol(p: &str) -> String {
+    let t = p.trim();
+    if t.is_empty() {
+        return "Uvc".to_string();
+    }
+    match t.to_lowercase().as_str() {
+        "uvc" | "usb" | "webcam" => "Uvc".to_string(),
+        "ndi" => "Ndi".to_string(),
+        "rtmp" => "Rtmp".to_string(),
+        "none" => "None".to_string(),
+        _ => t.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::normalize_video_protocol;
+
+    #[test]
+    fn normalizes_uvc_aliases() {
+        assert_eq!(normalize_video_protocol("UVC"), "Uvc");
+        assert_eq!(normalize_video_protocol("uvc"), "Uvc");
+        assert_eq!(normalize_video_protocol(""), "Uvc");
+        assert_eq!(normalize_video_protocol("Ndi"), "Ndi");
+        assert_eq!(normalize_video_protocol("NDI"), "Ndi");
+    }
+}
+
+#[tauri::command]
+pub async fn get_cameras(state: State<'_, AppState>) -> CmdResult<Vec<CameraSource>> {
+    let mgr = state
+        .camera_manager
+        .read()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+    // Legacy configs may still say "UVC"; surface canonical form to the UI.
+    Ok(mgr
+        .get_cameras()
+        .into_iter()
+        .map(|mut c| {
+            c.video.protocol = normalize_video_protocol(&c.video.protocol);
+            c
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn get_camera(state: State<'_, AppState>, id: String) -> CmdResult<CameraSource> {
+    let uuid =
+        Uuid::parse_str(&id).map_err(|_| AppError::Internal(format!("Invalid UUID: {id}")).to_dto())?;
+    let mgr = state
+        .camera_manager
+        .read()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+    mgr.get_camera(&uuid)
+        .cloned()
+        .ok_or_else(|| AppError::CameraNotFound(id).to_dto())
+}
+
+#[tauri::command]
+pub async fn add_camera(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut source: CameraSource,
+) -> CmdResult<CameraSource> {
+    // Always assign a fresh id for adds (ignore client-side nil/garbage ids).
+    source.id = Uuid::new_v4();
+    source.video.protocol = normalize_video_protocol(&source.video.protocol);
+    source.video.source_name = source.video.source_name.trim().to_string();
+    if source.video.source_name.is_empty() {
+        source.video.source_name = source.source_name.trim().to_string();
+    }
+    source.source_name = source.source_name.trim().to_string();
+    if source.source_name.is_empty() {
+        source.source_name = if source.video.source_name.is_empty() {
+            "Camera".to_string()
+        } else {
+            source.video.source_name.clone()
+        };
+    }
+    source.status = CameraConnectionStatus::Disconnected;
+    source.is_active = false;
+    // New cameras never carry presets from a stale form draft.
+    source.presets.clear();
+    source.preset_offset = (0.0, 0.0, 0.0);
+
+    // Clamp UVC fields (NaN/negative from JS would otherwise serialize oddly).
+    source.uvc.device_index = source.uvc.device_index.min(256);
+    source.uvc.width = source.uvc.width.clamp(160, 7680);
+    source.uvc.height = source.uvc.height.clamp(120, 4320);
+    source.uvc.frame_rate = source.uvc.frame_rate.clamp(1, 120);
+
+    tracing::info!(
+        name = %source.source_name,
+        video = %source.video.protocol,
+        control = ?source.control.protocol,
+        device_index = source.uvc.device_index,
+        "add_camera: inserting"
+    );
+
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+
+    mgr.add_camera(source.clone()).map_err(to_dto)?;
+    drop(mgr);
+
+    let _ = app.emit(crate::events::CAMERA_ADDED, &source);
+    tracing::info!(id = %source.id, "add_camera: ok");
+    Ok(source)
+}
+
+#[tauri::command]
+pub async fn update_camera(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source: CameraSource,
+) -> CmdResult<()> {
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+
+    let mut source = source;
+    source.video.protocol = normalize_video_protocol(&source.video.protocol);
+    mgr.update_camera(source.clone()).map_err(to_dto)?;
+
+    let _ = app.emit(crate::events::CAMERA_UPDATED, &source);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remove_camera(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<()> {
+    let uuid =
+        Uuid::parse_str(&id).map_err(|_| AppError::Internal(format!("Invalid UUID: {id}")).to_dto())?;
+
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+
+    mgr.remove_camera(&uuid).map_err(to_dto)?;
+
+    let _ = app.emit(crate::events::CAMERA_REMOVED, &id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn select_active_camera(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<()> {
+    let uuid =
+        Uuid::parse_str(&id).map_err(|_| AppError::Internal(format!("Invalid UUID: {id}")).to_dto())?;
+
+    let camera_name = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        mgr.set_active_camera(uuid).map_err(to_dto)?;
+        mgr.get_camera(&uuid)
+            .map(|c| c.source_name.clone())
+            .unwrap_or_default()
+    };
+
+    let _ = app.emit(crate::events::CAMERA_SELECTED, &id);
+
+    // Fire-and-forget OBS scene switch when enabled + mapped.
+    let obs = state.obs_service.clone();
+    let cam_id = id.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = obs.on_camera_selected(&cam_id, &camera_name).await {
+            tracing::debug!(error = %e, "OBS scene switch skipped/failed");
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_active_camera(state: State<'_, AppState>) -> CmdResult<Option<CameraSource>> {
+    let mgr = state
+        .camera_manager
+        .read()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+    Ok(mgr.get_active_camera().cloned())
+}
+
+fn emit_camera_status(app: &AppHandle, id: &str, status: &str) {
+    let _ = app.emit(
+        crate::events::CAMERA_STATUS_CHANGED,
+        serde_json::json!({
+            "id": id,
+            "status": status,
+        }),
+    );
+}
+
+const DEFAULT_VISCA_UDP_PORT: u16 = 52381;
+const DEFAULT_OBSBOT_OSC_PORT: u16 = 16284;
+
+/// Resolve default control ports when the form left port at 0.
+fn resolve_control_settings(settings: &ControlConnectionSettings) -> ControlConnectionSettings {
+    let mut s = settings.clone();
+    if s.port == 0 {
+        s.port = match s.protocol {
+            CameraProtocol::ViscaUdp => DEFAULT_VISCA_UDP_PORT,
+            CameraProtocol::ObsbotOsc => DEFAULT_OBSBOT_OSC_PORT,
+            _ => s.port,
+        };
+    }
+    s
+}
+
+/// Probe a control transport with a safe no-op. Drops the transport after success/fail.
+/// Shared by `test_control_connection` and `connect_camera`.
+///
+/// For `CameraProtocol::Uvc`, pass sibling `UvcSettings` (or pre-fill
+/// `settings.uvc_device_name` / `uvc_device_index`).
+pub async fn probe_control_connection(
+    settings: &ControlConnectionSettings,
+) -> Result<String, AppError> {
+    probe_control_connection_with_uvc(settings, None).await
+}
+
+pub async fn probe_control_connection_with_uvc(
+    settings: &ControlConnectionSettings,
+    uvc: Option<&UvcSettings>,
+) -> Result<String, AppError> {
+    let mut settings = resolve_control_settings(settings);
+    if matches!(settings.protocol, CameraProtocol::Uvc) {
+        if let Some(u) = uvc {
+            settings = settings.with_uvc_identity(u);
+        }
+    }
+
+    match settings.protocol {
+        CameraProtocol::None => Ok("No control configured".to_string()),
+        CameraProtocol::ViscaUdp => {
+            use crate::transports::traits::CameraTransport;
+            use crate::transports::visca_commands::build_pan_tilt_stop;
+            use crate::transports::visca_udp::ViscaUdpTransport;
+
+            if settings.ip_address.trim().is_empty() {
+                return Err(AppError::Internal(
+                    "VISCA UDP requires an IP address".to_string(),
+                ));
+            }
+
+            let addr: std::net::SocketAddr =
+                format!("{}:{}", settings.ip_address.trim(), settings.port)
+                    .parse()
+                    .map_err(|_| {
+                        AppError::Internal(format!(
+                            "Invalid address: {}:{}",
+                            settings.ip_address, settings.port
+                        ))
+                    })?;
+
+            let bind: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
+            let transport = ViscaUdpTransport::new(bind, addr).await?;
+            transport
+                .send_async(build_pan_tilt_stop(), 0)
+                .await
+                .map_err(|e| AppError::Internal(format!("Probe failed: {e}")))?;
+
+            Ok(format!(
+                "OK — VISCA UDP reachable at {}:{}",
+                settings.ip_address.trim(),
+                settings.port
+            ))
+        }
+        CameraProtocol::ViscaSerial => {
+            use crate::transports::traits::CameraTransport;
+            use crate::transports::visca_commands::build_pan_tilt_stop;
+            use crate::transports::visca_serial::ViscaSerialTransport;
+
+            if settings.serial_port.trim().is_empty() {
+                return Err(AppError::Internal(
+                    "VISCA Serial requires a COM port".to_string(),
+                ));
+            }
+
+            let transport = ViscaSerialTransport::new(settings.serial_port.trim()).await?;
+            transport
+                .send_async(build_pan_tilt_stop(), 0)
+                .await
+                .map_err(|e| AppError::Internal(format!("Probe failed: {e}")))?;
+
+            Ok(format!(
+                "OK — VISCA Serial open on {}",
+                settings.serial_port.trim()
+            ))
+        }
+        CameraProtocol::ObsbotOsc => {
+            use crate::transports::obsbot_osc::{
+                build_connect, build_wake_sleep, ObsbotOscTransport,
+            };
+            use crate::transports::traits::CameraTransport;
+
+            if settings.ip_address.trim().is_empty() {
+                return Err(AppError::Internal(
+                    "OBSBOT OSC requires an IP address".to_string(),
+                ));
+            }
+
+            let transport = ObsbotOscTransport::from_settings(&settings)
+                .await
+                .map_err(|e| AppError::Internal(format!("OBSBOT open failed: {e}")))?;
+
+            // Real session open: Connected + Wake (same as C# EnsureConnectedAsync).
+            // Do **not** send absolute (0,0) — that recenters the head on every connect/probe
+            // (e.g. remounting Cameras after Controller nav → fetchCameras → connect).
+            transport
+                .send_async(build_connect(0), 10)
+                .await
+                .map_err(|e| AppError::Internal(format!("OBSBOT Connected probe failed: {e}")))?;
+            transport
+                .send_async(build_wake_sleep(0, true), 20)
+                .await
+                .map_err(|e| AppError::Internal(format!("OBSBOT Wake probe failed: {e}")))?;
+
+            Ok(format!(
+                "OK — OBSBOT OSC at {}:{} (WebCam General protocol)",
+                settings.ip_address.trim(),
+                settings.port
+            ))
+        }
+        CameraProtocol::Uvc => {
+            use crate::transports::uvc_control::UvcControlTransport;
+            let transport = UvcControlTransport::from_settings(&settings).await?;
+            transport.probe().await
+        }
+        CameraProtocol::Ndi => {
+            #[cfg(windows)]
+            {
+                use crate::transports::ndi_control::NdiControlTransport;
+                use crate::transports::traits::CameraTransport;
+                let name = if !settings.ip_address.trim().is_empty() {
+                    settings.ip_address.trim().to_string()
+                } else {
+                    settings.serial_port.trim().to_string()
+                };
+                if name.is_empty() {
+                    return Err(AppError::Internal(
+                        "NDI control requires source name (IP field)".into(),
+                    ));
+                }
+                // Prefer active video receiver; else ephemeral connect.
+                if let Some(h) = crate::video::ndi_registry::lookup_by_source(&name) {
+                    let guard = h
+                        .lock()
+                        .map_err(|_| AppError::Internal("NDI lock poisoned".into()))?;
+                    let supported = guard.receiver.ptz_is_supported();
+                    return Ok(if supported {
+                        format!("OK — NDI PTZ supported on live source '{name}'")
+                    } else {
+                        format!(
+                            "OK — NDI source '{name}' connected (video live) but PTZ not advertised"
+                        )
+                    });
+                }
+                let t = NdiControlTransport::from_settings(&settings).await?;
+                // Light relative zero as connectivity probe.
+                t.send_pan_tilt_relative(0.0, 0.0, 0.1)
+                    .await
+                    .map_err(|e| AppError::Internal(format!("NDI PTZ probe: {e}")))?;
+                Ok(format!("OK — NDI control path open for '{name}'"))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(AppError::Internal(
+                    "NDI control is only supported on Windows".into(),
+                ))
+            }
+        }
+        other => Err(AppError::ProtocolNotSupported(other)),
+    }
+}
+
+#[tauri::command]
+pub async fn connect_camera(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<()> {
+    let uuid =
+        Uuid::parse_str(&id).map_err(|_| AppError::Internal(format!("Invalid UUID: {id}")).to_dto())?;
+
+    // Snapshot control settings (+ UVC identity) and whether video is already streaming.
+    let (control, was_streaming, already_ready) = {
+        let mgr = state
+            .camera_manager
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        let camera = mgr
+            .get_camera(&uuid)
+            .ok_or_else(|| AppError::CameraNotFound(id.clone()).to_dto())?;
+        let streaming = matches!(camera.status, CameraConnectionStatus::Streaming);
+        let ready = matches!(
+            camera.status,
+            CameraConnectionStatus::Connected | CameraConnectionStatus::Streaming
+        );
+        let control = camera
+            .control
+            .clone()
+            .with_uvc_identity(&camera.uvc);
+        (control, streaming, ready)
+    };
+
+    // Skip invasive probe when already connected (avoids OBSBOT recentering / dual-open churn
+    // when CameraGrid remounts and re-fetches cameras).
+    // Still re-emit status so FE optimistic "Connecting" cannot get stuck.
+    if already_ready {
+        let status_str = if was_streaming { "Streaming" } else { "Connected" };
+        emit_camera_status(&app, &id, status_str);
+        tracing::debug!(id = %id, %status_str, "connect_camera: already ready — re-emit, skip probe");
+        return Ok(());
+    }
+
+    {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        mgr.update_camera_status(&uuid, CameraConnectionStatus::Connecting);
+    }
+    emit_camera_status(&app, &id, "Connecting");
+
+    // Protocol None: control-ready without a transport (video-only).
+    if matches!(control.protocol, CameraProtocol::None) {
+        let status = if was_streaming {
+            CameraConnectionStatus::Streaming
+        } else {
+            CameraConnectionStatus::Connected
+        };
+        let status_str = if was_streaming { "Streaming" } else { "Connected" };
+        {
+            let mut mgr = state
+                .camera_manager
+                .write()
+                .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            mgr.update_camera_status(&uuid, status);
+        }
+        emit_camera_status(&app, &id, status_str);
+        tracing::info!(id = %id, "connect_camera: protocol None — Connected (no transport)");
+        return Ok(());
+    }
+
+    match probe_control_connection(&control).await {
+        Ok(msg) => {
+            let status = if was_streaming {
+                CameraConnectionStatus::Streaming
+            } else {
+                CameraConnectionStatus::Connected
+            };
+            let status_str = if was_streaming { "Streaming" } else { "Connected" };
+            {
+                let mut mgr = state
+                    .camera_manager
+                    .write()
+                    .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+                mgr.update_camera_status(&uuid, status);
+            }
+            emit_camera_status(&app, &id, status_str);
+            tracing::info!(id = %id, %msg, "connect_camera: ok");
+            Ok(())
+        }
+        Err(e) => {
+            {
+                let mut mgr = state
+                    .camera_manager
+                    .write()
+                    .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+                mgr.update_camera_status(&uuid, CameraConnectionStatus::Error);
+            }
+            emit_camera_status(&app, &id, "Error");
+            tracing::warn!(id = %id, error = %e, "connect_camera: probe failed");
+            Err(e.to_dto())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn disconnect_camera(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<()> {
+    let uuid =
+        Uuid::parse_str(&id).map_err(|_| AppError::Internal(format!("Invalid UUID: {id}")).to_dto())?;
+
+    // Stop any live video session so the grid cannot keep streaming after disconnect.
+    {
+        let mut vm = state
+            .video_manager
+            .write()
+            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        if let Some(mut session) = vm.remove(&id) {
+            session.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = session.source.stop();
+        }
+    }
+
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+
+    if mgr.get_camera(&uuid).is_none() {
+        return Err(AppError::CameraNotFound(id).to_dto());
+    }
+
+    mgr.update_camera_status(&uuid, CameraConnectionStatus::Disconnected);
+    drop(mgr);
+    emit_camera_status(&app, &id, "Disconnected");
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_preset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    camera_id: String,
+    mut preset: CameraPreset,
+) -> CmdResult<()> {
+    let uuid = Uuid::parse_str(&camera_id)
+        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
+
+    // Frontend may send nil UUID for new presets — assign a real id before persist.
+    if preset.id.is_nil() {
+        preset.id = Uuid::new_v4();
+    }
+    if preset.name.trim().is_empty() {
+        preset.name = format!("Preset {}", preset.number);
+    }
+
+    // Prefer live VISCA inquiry when control is ViscaUdp/Serial; else software pose.
+    // "Save" should mean current camera position for day-to-day VISCA + UVC workflows.
+    let mut captured_live = false;
+    {
+        let control = {
+            let mgr = state
+                .camera_manager
+                .read()
+                .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            mgr.get_camera(&uuid).map(|c| c.control.clone())
+        };
+        if let Some(mut control) = control {
+            if matches!(
+                control.protocol,
+                CameraProtocol::ViscaUdp | CameraProtocol::ViscaSerial
+            ) {
+                if control.port == 0 && matches!(control.protocol, CameraProtocol::ViscaUdp) {
+                    control.port = 52381;
+                }
+                let factory = {
+                    let registry = state
+                        .transport_registry
+                        .read()
+                        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+                    registry.get_factory(&control.protocol)
+                };
+                if let Some(factory) = factory {
+                    match factory(control).await {
+                        Ok(transport) => match transport.query_pose().await {
+                            Ok(Some((pan, tilt, zoom))) => {
+                                let pose = crate::models::PtzPose { pan, tilt, zoom };
+                                state.set_last_pose(uuid, pose);
+                                preset.pan = pan;
+                                preset.tilt = tilt;
+                                preset.zoom = zoom;
+                                captured_live = true;
+                                tracing::info!(
+                                    camera = %camera_id,
+                                    pan,
+                                    tilt,
+                                    zoom,
+                                    "save_preset: VISCA live pose inquiry"
+                                );
+                            }
+                            Ok(None) => {
+                                tracing::debug!(
+                                    camera = %camera_id,
+                                    "save_preset: VISCA inquiry returned no pose"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    camera = %camera_id,
+                                    error = %e,
+                                    "save_preset: VISCA inquiry failed — fall back to software pose"
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            tracing::warn!(
+                                camera = %camera_id,
+                                error = %e,
+                                "save_preset: could not open VISCA transport for inquiry"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !captured_live {
+        if let Some(pose) = state.get_last_pose(&uuid) {
+            preset.pan = pose.pan;
+            preset.tilt = pose.tilt;
+            preset.zoom = pose.zoom;
+            tracing::info!(
+                camera = %camera_id,
+                pan = pose.pan,
+                tilt = pose.tilt,
+                zoom = pose.zoom,
+                "save_preset: captured last software PTZ pose"
+            );
+        } else if preset.pan.abs() < 1e-9 && preset.tilt.abs() < 1e-9 && preset.zoom.abs() < 1e-9 {
+            tracing::warn!(
+                camera = %camera_id,
+                "save_preset: no tracked pose yet — move the camera first, then save"
+            );
+        }
+    }
+
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+
+    let mut camera = mgr
+        .get_camera(&uuid)
+        .cloned()
+        .ok_or_else(|| AppError::CameraNotFound(camera_id.clone()).to_dto())?;
+
+    if let Some(existing) = camera.presets.iter_mut().find(|p| p.number == preset.number) {
+        // Keep existing id on overwrite unless client sent a non-nil id.
+        if preset.id.is_nil() {
+            preset.id = existing.id;
+        }
+        *existing = preset.clone();
+    } else {
+        camera.presets.push(preset.clone());
+        camera.presets.sort_by_key(|p| p.number);
+    }
+
+    mgr.update_camera(camera.clone()).map_err(to_dto)?;
+    drop(mgr);
+
+    let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
+    let _ = app.emit(
+        "preset-saved",
+        &serde_json::json!({
+            "camera_id": camera_id,
+            "preset_number": preset.number,
+        }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_preset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    camera_id: String,
+    preset_number: u32,
+) -> CmdResult<()> {
+    let uuid = Uuid::parse_str(&camera_id)
+        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
+
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+
+    let mut camera = mgr
+        .get_camera(&uuid)
+        .cloned()
+        .ok_or_else(|| AppError::CameraNotFound(camera_id.clone()).to_dto())?;
+
+    camera.presets.retain(|p| p.number != preset_number);
+    mgr.update_camera(camera).map_err(to_dto)?;
+
+    let _ = app.emit("preset-deleted", &serde_json::json!({
+        "camera_id": camera_id,
+        "preset_number": preset_number,
+    }));
+    Ok(())
+}
+
+/// Probe a control transport with a safe no-op command.
+/// Returns Ok(status_message) on success, Err on connection failure.
+///
+/// Optional `uvc` supplies device identity when `settings.protocol` is `Uvc`.
+#[tauri::command]
+pub async fn test_control_connection(
+    settings: ControlConnectionSettings,
+    uvc: Option<UvcSettings>,
+) -> CmdResult<String> {
+    probe_control_connection_with_uvc(&settings, uvc.as_ref())
+        .await
+        .map_err(|e| e.to_dto())
+}
