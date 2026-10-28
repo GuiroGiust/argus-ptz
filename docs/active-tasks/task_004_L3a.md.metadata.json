@@ -1,0 +1,12 @@
+{
+  "taskId": "004-L3a",
+  "title": "WV2 SharedBuffer AFPk with Channel fallback",
+  "epicId": "EPIC-004",
+  "storyId": "US-004-4",
+  "status": "implemented",
+  "priority": "high",
+  "effort": "M",
+  "dependencies": ["004-4.6", "L0a"],
+  "createdAt": "2026-10-28T00:00:00Z",
+  "updatedAt": "2026-10-28T00:00:00Z"
+}

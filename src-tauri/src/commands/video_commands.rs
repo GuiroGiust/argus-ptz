@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 use crate::events;
 use crate::models::{AppError, AppErrorDto};
 use crate::state::AppState;
+use crate::video::shared_buffer::{self, post_or_return};
 use crate::video::{
     list_ndi_sources, CaptureMode, FramePacket, NdiVideoSource, RingBuffer1, UvcVideoSource,
     VideoSession,
@@ -51,14 +52,41 @@ fn emit_video_error(app: &AppHandle, camera_id: &str, message: String) {
     );
 }
 
-/// Poll ring → IPC Channel (packed binary frames). Exits when `cancel` or channel closes.
+/// Deliver one AFPk frame. SharedBuffer on Windows when the runtime allows it;
+/// otherwise the same bytes on `on_frame`. `false` means the Channel closed.
+async fn send_frame(
+    app: &AppHandle,
+    on_frame: &Channel<Vec<u8>>,
+    packet: FramePacket,
+    seq: u64,
+) -> bool {
+    let wire = packet.to_binary_wire();
+    if !shared_buffer::should_attempt_now() {
+        return on_frame.send(wire).is_ok();
+    }
+    let app = app.clone();
+    let camera_id = packet.camera_id;
+    match tokio::task::spawn_blocking(move || post_or_return(&app, wire, camera_id, seq)).await {
+        Ok(None) => true,
+        Ok(Some(wire)) => on_frame.send(wire).is_ok(),
+        Err(e) => {
+            tracing::warn!("shared buffer task failed: {e}");
+            true
+        }
+    }
+}
+
+/// Poll ring → SharedBuffer or IPC Channel (packed binary frames).
+/// Exits when `cancel` or the Channel closes.
 fn spawn_frame_forwarder(
+    app: AppHandle,
     ring: Arc<RingBuffer1<FramePacket>>,
     cancel: Arc<AtomicBool>,
     on_frame: Channel<Vec<u8>>,
     camera_id: String,
 ) {
     tokio::spawn(async move {
+        let mut seq = 0u64;
         loop {
             // ~120 Hz poll — low enough for CPU, fast enough for <200 ms switch paint
             tokio::time::sleep(Duration::from_millis(4)).await;
@@ -74,7 +102,8 @@ fn spawn_frame_forwarder(
                     );
                     continue;
                 }
-                if on_frame.send(packet.to_binary_wire()).is_err() {
+                seq = seq.wrapping_add(1);
+                if !send_frame(&app, &on_frame, packet, seq).await {
                     break;
                 }
             }
@@ -148,7 +177,7 @@ pub async fn start_video(
         let cancel = Arc::new(AtomicBool::new(false));
         session.cancel = cancel.clone();
         let ring = session.latest.clone();
-        spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
+        spawn_frame_forwarder(app.clone(), ring, cancel, on_frame, camera_id.clone());
         drop(vm);
 
         if let Ok(mut cm) = state.camera_manager.write() {
@@ -186,7 +215,7 @@ pub async fn start_video(
             emit_video_error(&app, &camera_id, msg.clone());
             return Err(to_dto(e));
         }
-        spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
+        spawn_frame_forwarder(app.clone(), ring, cancel, on_frame, camera_id.clone());
         vm.insert(camera_id.clone(), session);
         drop(vm);
         if let Ok(mut cm) = state.camera_manager.write() {
@@ -198,16 +227,14 @@ pub async fn start_video(
 
     // ── UVC path ──
     // Resolve UVC identity before open: name first, then index.
-    let (resolved_index, resolved_name) = crate::video::resolve_uvc_device(
-        &camera.uvc.device_name,
-        camera.uvc.device_index,
-    )
-    .map_err(|e| {
-        let msg = e.to_string();
-        emit_status(&app, &camera_id, "Error");
-        emit_video_error(&app, &camera_id, msg.clone());
-        to_dto(e)
-    })?;
+    let (resolved_index, resolved_name) =
+        crate::video::resolve_uvc_device(&camera.uvc.device_name, camera.uvc.device_index)
+            .map_err(|e| {
+                let msg = e.to_string();
+                emit_status(&app, &camera_id, "Error");
+                emit_video_error(&app, &camera_id, msg.clone());
+                to_dto(e)
+            })?;
 
     // Persist resolved name/index so next boot still finds the right device.
     let mut camera = camera;
@@ -276,7 +303,7 @@ pub async fn start_video(
         return Err(to_dto(e));
     }
 
-    spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
+    spawn_frame_forwarder(app.clone(), ring, cancel, on_frame, camera_id.clone());
 
     vm.insert(camera_id.clone(), session);
     drop(vm);
@@ -368,10 +395,26 @@ pub async fn list_webcam_devices() -> CmdResult<Vec<WebcamDeviceInfo>> {
 pub async fn get_webcam_resolutions(index: u32) -> CmdResult<Vec<ResolutionInfo>> {
     let fallback = || {
         Ok(vec![
-            ResolutionInfo { width: 1920, height: 1080, fps: 30 },
-            ResolutionInfo { width: 1280, height: 720, fps: 30 },
-            ResolutionInfo { width: 640, height: 480, fps: 30 },
-            ResolutionInfo { width: 320, height: 240, fps: 30 },
+            ResolutionInfo {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+            },
+            ResolutionInfo {
+                width: 1280,
+                height: 720,
+                fps: 30,
+            },
+            ResolutionInfo {
+                width: 640,
+                height: 480,
+                fps: 30,
+            },
+            ResolutionInfo {
+                width: 320,
+                height: 240,
+                fps: 30,
+            },
         ])
     };
 
@@ -383,7 +426,9 @@ pub async fn get_webcam_resolutions(index: u32) -> CmdResult<Vec<ResolutionInfo>
         let mut cam = match nokhwa::Camera::new(nokhwa::utils::CameraIndex::Index(index), any_fmt) {
             Ok(cam) => cam,
             Err(e) => {
-                tracing::warn!("get_webcam_resolutions({index}): cannot open camera: {e}, using fallback");
+                tracing::warn!(
+                    "get_webcam_resolutions({index}): cannot open camera: {e}, using fallback"
+                );
                 return fallback();
             }
         };
@@ -524,19 +569,22 @@ pub async fn start_video_preview(
     let _ = session.source.set_desired_resolution(w, h);
 
     // Forwarder: exit on cancel, channel close, or 15s timeout.
+    let fwd_app = app.clone();
     let fwd_ring = ring.clone();
     let fwd_cancel = cancel.clone();
     let fwd_channel = on_frame;
     let fwd_id = preview_id.clone();
     tokio::spawn(async move {
         let start = std::time::Instant::now();
+        let mut seq = 0u64;
         loop {
             tokio::time::sleep(Duration::from_millis(8)).await;
             if fwd_cancel.load(Ordering::Relaxed) || start.elapsed() > PREVIEW_TIMEOUT {
                 break;
             }
             if let Some(packet) = fwd_ring.take() {
-                if fwd_channel.send(packet.to_binary_wire()).is_err() {
+                seq = seq.wrapping_add(1);
+                if !send_frame(&fwd_app, &fwd_channel, packet, seq).await {
                     break;
                 }
             }

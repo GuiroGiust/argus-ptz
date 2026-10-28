@@ -147,6 +147,14 @@ impl InputService {
             let mut known_names: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
 
+            let standard_axes = vec![
+                "left_x".into(),
+                "left_y".into(),
+                "right_x".into(),
+                "right_y".into(),
+                "z_axis".into(),
+            ];
+
             // Snapshot initially-connected controllers before entering the event loop,
             // so the frontend receives the list immediately — even if gilrs fires
             // spurious Disconnected events during the first event drain.
@@ -160,18 +168,16 @@ impl InputService {
                 );
                 known_controllers.push(id);
                 known_names.insert(id_str.clone(), name.clone());
-                        let standard_axes = vec![
-                            "left_x".into(), "left_y".into(),
-                            "right_x".into(), "right_y".into(), "z_axis".into(),
-                        ];
-                        initial_list.push(ControllerInfo {
-                            display_name: name,
-                            id: id_str,
-                            controller_type: "Gamepad".to_string(),
-                            available_axes: standard_axes.clone(),
-                            button_count: 0,
-                            axes: vec![],
-                        });
+                initial_list.push(ControllerInfo {
+                    display_name: name,
+                    id: id_str,
+                    controller_type: "Gamepad".to_string(),
+                    available_axes: standard_axes.clone(),
+                    button_count: 0,
+                    axes: vec![],
+                    has_vendor_profile: false,
+                    button_byte_offsets: vec![],
+                });
             }
             tracing::info!(
                 "gilrs poll thread: initial snapshot — {} controller(s) in list",
@@ -293,6 +299,8 @@ impl InputService {
                             available_axes: standard_axes.clone(),
                             button_count: 0,
                             axes: vec![],
+                            has_vendor_profile: false,
+                            button_byte_offsets: vec![],
                         });
                     }
 
@@ -301,7 +309,7 @@ impl InputService {
                     let _ =
                         app_handle.emit(events::CONTROLLER_LIST_CHANGED, info_list);
 
-                    let configured = configured_names.read().ok();
+                    let configured = _configured_names.read().ok();
 
                     for (id_str, name) in &known_names {
                         if !current_names.contains_key(id_str) {
@@ -320,6 +328,8 @@ impl InputService {
                                     available_axes: vec![],
                                     button_count: 0,
                                     axes: vec![],
+                                    has_vendor_profile: false,
+                                    button_byte_offsets: vec![],
                                 },
                             );
                         }

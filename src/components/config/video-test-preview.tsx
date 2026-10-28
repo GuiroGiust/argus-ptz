@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useTauri } from "../../hooks/use-tauri";
 import { EVENTS } from "../../lib/constants";
 import { PixelFormat, parseBinaryFrame } from "../../lib/frame-packet";
+import { registerSharedBufferCamera } from "../../lib/shared-buffer-frames";
 
 /** Config Test Video always uses thumbnail-class budget (US-004-5). */
 const PREVIEW_W = 320;
@@ -87,6 +88,8 @@ export function VideoTestPreview({
     let cancelled = false;
     firstFrameRef.current = false;
     let decodeGen = 0;
+    // Same one-in-flight cap as CameraFeed so a shared buffer is not held per queued decode.
+    let jpegDecodeBusy = false;
     let unlisten: (() => void) | undefined;
     const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
     onStatusRef.current?.("Opening device…", "info");
@@ -100,8 +103,8 @@ export function VideoTestPreview({
       else unlisten = u;
     });
 
-    channel.onmessage = (raw) => {
-      if (cancelled) return;
+    const acceptFrame = (raw: unknown): Promise<void> | void => {
+      if (cancelled || jpegDecodeBusy) return;
       try {
         const packet = parseBinaryFrame(raw);
         if (!packet || packet.data.length === 0) return;
@@ -115,37 +118,56 @@ export function VideoTestPreview({
         }
 
         if (packet.format === PixelFormat.Jpeg) {
+          jpegDecodeBusy = true;
           const gen = ++decodeGen;
-          const copy = new Uint8Array(packet.data.byteLength);
-          copy.set(packet.data);
-          const blob = new Blob([copy], { type: "image/jpeg" });
-          createImageBitmap(blob).then((bm) => {
-            if (cancelled || gen !== decodeGen) {
-              bm.close();
-              return;
-            }
-            if (prevBitmapRef.current) prevBitmapRef.current.close();
-            prevBitmapRef.current = bm;
-            decodedBitmapRef.current = bm;
-            rgbaRef.current = null;
-          }).catch(() => {});
-        } else {
-          // Rgba8 from software scale path
-          const c = canvasRef.current;
-          if (!c) return;
-          if (c.width !== packet.width || c.height !== packet.height) {
-            c.width = packet.width;
-            c.height = packet.height;
+          try {
+            const copy = new Uint8Array(packet.data.byteLength);
+            copy.set(packet.data);
+            const blob = new Blob([copy], { type: "image/jpeg" });
+            return createImageBitmap(blob)
+              .then((bm) => {
+                if (cancelled || gen !== decodeGen) {
+                  bm.close();
+                  return;
+                }
+                if (prevBitmapRef.current) prevBitmapRef.current.close();
+                prevBitmapRef.current = bm;
+                decodedBitmapRef.current = bm;
+                rgbaRef.current = null;
+              })
+              .catch(() => {})
+              .finally(() => {
+                jpegDecodeBusy = false;
+              });
+          } catch (e) {
+            jpegDecodeBusy = false;
+            console.error("[VideoTestPreview] frame parse failed", e);
+            return;
           }
-          const img = new ImageData(packet.width, packet.height);
-          img.data.set(packet.data);
-          rgbaRef.current = img;
-          decodedBitmapRef.current = null;
         }
+
+        // Rgba8 from software scale path. Copy before a shared buffer is released.
+        const c = canvasRef.current;
+        if (!c) return;
+        if (c.width !== packet.width || c.height !== packet.height) {
+          c.width = packet.width;
+          c.height = packet.height;
+        }
+        const img = new ImageData(packet.width, packet.height);
+        img.data.set(packet.data);
+        rgbaRef.current = img;
+        decodedBitmapRef.current = null;
       } catch (e) {
         console.error("[VideoTestPreview] frame parse failed", e);
       }
     };
+
+    channel.onmessage = (raw) => {
+      void acceptFrame(raw);
+    };
+    const unregisterShared = registerSharedBufferCamera("preview", (raw) =>
+      acceptFrame(raw),
+    );
 
     api
       .startVideoPreview(
@@ -178,6 +200,7 @@ export function VideoTestPreview({
 
     return () => {
       cancelled = true;
+      unregisterShared();
       unlisten?.();
       decodedBitmapRef.current = null;
       rgbaRef.current = null;
