@@ -10,6 +10,7 @@ mod hid_report_parser;
 #[cfg(target_os = "windows")]
 mod input_service_windows;
 pub mod latency_monitor;
+pub mod latency_window;
 pub mod obs_service;
 pub mod patrol_service;
 pub mod preset_math;

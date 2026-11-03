@@ -11,12 +11,35 @@ use uuid::Uuid;
 use crate::models::{
     BezierParams, CameraProtocol, ControllerProfile, CurveType, JoystickValues, VendorProfile,
 };
+use crate::services::latency_window::LatencyWindow;
 use crate::state::AppState;
 use crate::transports::CameraTransport;
 
 type JoinHandle = tauri::async_runtime::JoinHandle<()>;
 
 const PTZ_LOOP_INTERVAL: Duration = Duration::from_millis(50);
+/// Log rolling dispatch p50/p95 every N sends (~5 s of continuous driving).
+const DISPATCH_LOG_EVERY: u64 = 100;
+
+/// Tick start (input snapshot) → transport send returned. Pure in-loop bookkeeping, no locks.
+fn record_dispatch(window: &mut LatencyWindow, tick_start: Instant) {
+    window.record(tick_start.elapsed());
+    if window.total() % DISPATCH_LOG_EVERY != 0 {
+        return;
+    }
+    if let Some(s) = window.summary() {
+        tracing::info!(
+            target: "argus_ptz_lat",
+            stage = "dispatch",
+            n = s.n,
+            p50_ms = s.p50_ms,
+            p95_ms = s.p95_ms,
+            max_ms = s.max_ms,
+            total = window.total(),
+            "PTZ input->send latency"
+        );
+    }
+}
 
 fn process_axis(
     raw: f64,
@@ -248,11 +271,13 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
     let mut rest_reload_ticks: u32 = 0;
     let mut last_create_fail_log: Option<(Uuid, Instant)> = None;
     let mut was_armed = true;
+    let mut dispatch_lat = LatencyWindow::new(200);
 
     tracing::info!("PTZ control loop started");
 
     while running.load(Ordering::SeqCst) {
         interval.tick().await;
+        let tick_start = Instant::now();
 
         let (joystick, profile, active_camera, manual, ui_speed_scale, armed) = {
             let state = app_handle.state::<AppState>();
@@ -486,6 +511,7 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
                 }
                 last_stop_request = Instant::now();
                 stop_cycle_count += 1;
+                record_dispatch(&mut dispatch_lat, tick_start);
             }
             // Do NOT record pose while idle — would overwrite progress from mouse one-shots
             // with a stale loop-transport pose (often stuck at 0° for OBSBOT).
@@ -495,6 +521,7 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
                 .await
                 .ok();
             transport.send_zoom_relative(zoom, zoom_speed).await.ok();
+            record_dispatch(&mut dispatch_lat, tick_start);
             stop_cycle_count = 0;
             let state = app_handle.state::<AppState>();
             state.record_transport_pose(camera.id, transport.as_ref());

@@ -1,17 +1,41 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::net::UdpSocket;
 use tracing::{debug, info};
 
 use crate::models::{AppError, ControlConnectionSettings};
+use crate::services::latency_window::LatencyWindow;
 use crate::transports::traits::{CameraTransport, TransportResult};
 use crate::transports::visca_commands::{
     build_pan_tilt_absolute, build_pan_tilt_drive, build_pan_tilt_position_inq,
     build_pan_tilt_stop, build_zoom_position_inq, build_zoom_stop, build_zoom_tele,
     build_zoom_wide, parse_pan_tilt_position_reply, parse_zoom_position_reply,
 };
+
+/// Opt-in send→ACK timing (`ARGUS_PTZ_LAT_ACK=1`), see docs/verification/ptz-latency.md.
+const ACK_PROBE_ENV: &str = "ARGUS_PTZ_LAT_ACK";
+/// Time every Nth pan/tilt drive command (loop runs at 50 ms → one sample per ~0.5 s).
+const ACK_SAMPLE_EVERY: u32 = 10;
+const ACK_TIMEOUT: Duration = Duration::from_millis(150);
+const ACK_LOG_EVERY: u64 = 20;
+
+#[derive(Debug)]
+struct AckProbe {
+    window: LatencyWindow,
+    timeouts: u64,
+    drive_count: u32,
+}
+
+/// True if `payload` holds a VISCA ACK (`z0 4y FF`), completion (`z0 5y FF`) or error (`z0 6y ..`).
+fn is_visca_reply(payload: &[u8]) -> bool {
+    payload
+        .windows(2)
+        .any(|w| w[0] & 0x8F == 0x80 && matches!(w[1] >> 4, 4..=6))
+}
 
 /// VISCA-over-UDP transport.
 ///
@@ -26,6 +50,8 @@ pub struct ViscaUdpTransport {
     socket: UdpSocket,
     sequence_number: AtomicU8,
     target_addr: SocketAddr,
+    /// Present only when `ARGUS_PTZ_LAT_ACK=1`; lock held only for counter/sample updates.
+    ack_probe: Option<Mutex<AckProbe>>,
 }
 
 impl ViscaUdpTransport {
@@ -50,6 +76,15 @@ impl ViscaUdpTransport {
             socket,
             sequence_number: AtomicU8::new(1),
             target_addr,
+            ack_probe: std::env::var_os(ACK_PROBE_ENV)
+                .filter(|v| v == "1")
+                .map(|_| {
+                    Mutex::new(AckProbe {
+                        window: LatencyWindow::new(200),
+                        timeouts: 0,
+                        drive_count: 0,
+                    })
+                }),
         })
     }
 
@@ -124,6 +159,77 @@ impl ViscaUdpTransport {
         }
     }
 
+    /// Counts a drive command; true when this one should be ACK-timed.
+    fn should_sample_ack(&self) -> bool {
+        let Some(probe) = &self.ack_probe else {
+            return false;
+        };
+        let mut p = probe.lock().unwrap_or_else(|e| e.into_inner());
+        p.drive_count = p.drive_count.wrapping_add(1);
+        p.drive_count % ACK_SAMPLE_EVERY == 0
+    }
+
+    /// Send `raw` and wait (≤ ACK_TIMEOUT) for the first VISCA reply; records send→ACK RTT.
+    /// Fire-and-forget moves never read replies, so stale ACKs are discarded first (non-blocking).
+    async fn send_timed_ack(&self, raw: &[u8]) -> TransportResult<()> {
+        let mut buf = [0u8; 256];
+        for _ in 0..64 {
+            if self.socket.try_recv(&mut buf).is_err() {
+                break;
+            }
+        }
+
+        let start = Instant::now();
+        self.send_packet(raw).await?;
+        let rtt = loop {
+            let left = ACK_TIMEOUT.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break None;
+            }
+            // Recv errors (e.g. Windows ICMP reset) count as no ACK; the send itself succeeded.
+            match self
+                .recv_visca_payload(left.as_millis().max(1) as u64)
+                .await
+            {
+                Ok(Some(p)) if is_visca_reply(&p) => break Some(start.elapsed()),
+                Ok(Some(_)) => continue,
+                _ => break None,
+            }
+        };
+        self.record_ack(rtt);
+        Ok(())
+    }
+
+    fn record_ack(&self, rtt: Option<Duration>) {
+        let Some(probe) = &self.ack_probe else {
+            return;
+        };
+        let (summary, timeouts) = {
+            let mut p = probe.lock().unwrap_or_else(|e| e.into_inner());
+            match rtt {
+                Some(d) => p.window.record(d),
+                None => p.timeouts += 1,
+            }
+            if (p.window.total() + p.timeouts) % ACK_LOG_EVERY != 0 {
+                return;
+            }
+            (p.window.summary(), p.timeouts)
+        };
+        let (n, p50_ms, p95_ms, max_ms) =
+            summary.map_or((0, 0.0, 0.0, 0.0), |s| (s.n, s.p50_ms, s.p95_ms, s.max_ms));
+        info!(
+            target: "argus_ptz_lat",
+            stage = "visca_ack",
+            camera = %self.target_addr,
+            n,
+            p50_ms,
+            p95_ms,
+            max_ms,
+            timeouts,
+            "PTZ send->ack latency"
+        );
+    }
+
     /// Drain stale datagrams so inquiry reply is current.
     async fn drain_rx(&self) {
         let mut buf = [0u8; 256];
@@ -161,6 +267,9 @@ impl CameraTransport for ViscaUdpTransport {
             return self.send_packet(&build_pan_tilt_stop()).await;
         }
         let cmd = build_pan_tilt_drive(pan, tilt, speed, speed);
+        if self.should_sample_ack() {
+            return self.send_timed_ack(&cmd).await;
+        }
         self.send_packet(&cmd).await
     }
 
@@ -306,6 +415,15 @@ mod tests {
         let seq = buf[3];
         let raw = buf[4..n].to_vec();
         (seq, raw)
+    }
+
+    #[test]
+    fn test_is_visca_reply() {
+        assert!(is_visca_reply(&[0x90, 0x41, 0xFF]));
+        assert!(is_visca_reply(&[0x90, 0x51, 0xFF]));
+        assert!(is_visca_reply(&[0x90, 0x60, 0x02, 0xFF]));
+        assert!(!is_visca_reply(&[0x81, 0x01, 0x06, 0x01, 0xFF]));
+        assert!(!is_visca_reply(&[]));
     }
 
     #[tokio::test]
