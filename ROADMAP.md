@@ -38,7 +38,7 @@ A cross-platform desktop application for independent control of multiple PTZ cam
   - [x] Operator can select a camera and drive it via keyboard arrows / zoom keys.
   - [x] Mouse dragging the SVG joystick sends proportional commands via VISCA UDP.
   - [x] Rust application logs diagnostic spans via the `tracing` framework to a local file.
-  - [ ] 50ms PTZ command latency target met.
+  - [ ] 50ms PTZ command latency target met. _(instrumented, awaiting hw measure — [ptz-latency.md](./docs/verification/ptz-latency.md))_
   - [x] **Residual US-001-7:** live PTZ dispatch to active camera (control connect + auto-start PTZ loop) — see [ptz-active-camera-path.md](./docs/architecture/ptz-active-camera-path.md).
 
 ---
@@ -109,7 +109,7 @@ To ensure all non-functional budgets (§8 in specification) are met, each phase 
 | Phase | Metric | Target | Verified Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Idle Memory (No Feeds) | < 100 MB | [ ] Pending (full UI not measured 2026-07-16) |
-| **Phase 1** | PTZ Command Latency | < 100 ms | [ ] Pending |
+| **Phase 1** | PTZ Command Latency | < 100 ms | [ ] Pending (instrumented, awaiting hw measure) |
 | **Phase 2** | Controller Input to IPC Event | < 16 ms | [ ] Pending |
 | **Phase 4** | First frame open→buffer | < 1 s | [~] Partial: Acer ~410 ms PASS; OBSBOT warm ~100 ms / cold ~1.6 s FAIL (`hw_smoke`) |
 | **Phase 4** | Memory with 1 Camera Feed | < 130 MB | [ ] Pending (needs full Argus UI process) |

@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::net::UdpSocket;
 
 use crate::models::{CameraProtocol, ControlConnectionSettings};
+use crate::services::latency_window::LatencyWindow;
 use crate::state::AppState;
 
 type JoinHandle = tauri::async_runtime::JoinHandle<()>;
@@ -26,6 +27,9 @@ pub struct LatencySamplePayload {
     pub min_ms: f64,
     pub max_ms: f64,
     pub avg_ms: f64,
+    /// Rolling p50/p95 over the last 100 successful samples (0 until the first one).
+    pub p50_ms: f64,
+    pub p95_ms: f64,
     pub ok: bool,
     pub message: String,
 }
@@ -74,6 +78,7 @@ async fn run_monitor(app: AppHandle, running: Arc<AtomicBool>) {
     let mut max_ms = 0.0_f64;
     let mut sum_ms = 0.0_f64;
     let mut count = 0_u64;
+    let mut window = LatencyWindow::new(100);
 
     while running.load(Ordering::SeqCst) {
         let snapshot = {
@@ -97,6 +102,7 @@ async fn run_monitor(app: AppHandle, running: Arc<AtomicBool>) {
                 max_ms = max_ms.max(ms);
                 sum_ms += ms;
                 count += 1;
+                window.record_ms(ms);
                 (Some(ms), true, format!("{ms:.1} ms"))
             }
             Err(msg) => (None, false, msg),
@@ -116,6 +122,8 @@ async fn run_monitor(app: AppHandle, running: Arc<AtomicBool>) {
                 min_ms: if min_ms == f64::MAX { 0.0 } else { min_ms },
                 max_ms,
                 avg_ms,
+                p50_ms: window.percentile(50.0).unwrap_or(0.0),
+                p95_ms: window.percentile(95.0).unwrap_or(0.0),
                 ok,
                 message,
             },
