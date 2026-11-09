@@ -25,5 +25,12 @@ export const cfg = {
   uvcMatch: process.env.E2E_UVC_MATCH ?? (isWin ? "OBSBOT" : ""),
   uvcSize: isWin ? { width: 1280, height: 720, frame_rate: 30 } : { width: 640, height: 360, frame_rate: 15 },
   viscaLog: process.env.E2E_VISCA_LOG || os.tmpdir() + "/argus-e2e-visca.jsonl",
+  // Default: tauri-driver launches the app. E2E_ATTACH=host:port: attach msedgedriver to an app the runner
+  // started itself (WebView2 --remote-debugging-port) so the app's stdout log can be captured (E2E_APP_LOG).
+  get sessionCaps() {
+    const a = process.env.E2E_ATTACH;
+    return a ? { alwaysMatch: { browserName: "webview2", "ms:edgeOptions": { debuggerAddress: a } } }
+      : { alwaysMatch: { "tauri:options": { application: this.appBinary } } };
+  },
   timeouts: { launchMs: 60000, uiMs: 15000, videoMs: 15000, ptzMs: 5000 },
 };

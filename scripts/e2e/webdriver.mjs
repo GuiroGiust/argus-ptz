@@ -49,6 +49,37 @@ export class WebDriver {
     return json.value;
   }
 
+  // ── element + input helpers (W3C) ──
+  async find(using, value) {
+    const json = await this.request("POST", `/session/${this.sessionId}/element`, { using, value });
+    return Object.values(json.value)[0];
+  }
+
+  async findAll(using, value) {
+    const json = await this.request("POST", `/session/${this.sessionId}/elements`, { using, value });
+    return json.value.map((e) => Object.values(e)[0]);
+  }
+
+  async click(el) {
+    await this.request("POST", `/session/${this.sessionId}/element/${el}/click`, {});
+  }
+
+  async clear(el) {
+    await this.request("POST", `/session/${this.sessionId}/element/${el}/clear`, {});
+  }
+
+  async type(el, text) {
+    await this.request("POST", `/session/${this.sessionId}/element/${el}/value`, { text: String(text) });
+  }
+
+  async actions(actions) {
+    await this.request("POST", `/session/${this.sessionId}/actions`, { actions });
+  }
+
+  async releaseActions() {
+    await this.request("DELETE", `/session/${this.sessionId}/actions`);
+  }
+
   async deleteSession() {
     if (!this.sessionId) return;
     try {
