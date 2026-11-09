@@ -115,6 +115,7 @@ impl InputService {
 
         #[cfg(not(target_os = "windows"))]
         {
+        let configured_names = _configured_names;
         let running = self.running.clone();
         let controllers = self.controllers.clone();
         running.store(true, Ordering::SeqCst);
@@ -148,6 +149,10 @@ impl InputService {
             // Snapshot initially-connected controllers before entering the event loop,
             // so the frontend receives the list immediately — even if gilrs fires
             // spurious Disconnected events during the first event drain.
+            let standard_axes: Vec<String> = vec![
+                "left_x".into(), "left_y".into(),
+                "right_x".into(), "right_y".into(), "z_axis".into(),
+            ];
             let mut initial_list: Vec<ControllerInfo> = Vec::new();
             for (id, gamepad) in gilrs.gamepads() {
                 let id_str = format!("{:?}", id);
@@ -158,10 +163,6 @@ impl InputService {
                 );
                 known_controllers.push(id);
                 known_names.insert(id_str.clone(), name.clone());
-                        let standard_axes = vec![
-                            "left_x".into(), "left_y".into(),
-                            "right_x".into(), "right_y".into(), "z_axis".into(),
-                        ];
                         initial_list.push(ControllerInfo {
                             display_name: name,
                             id: id_str,
@@ -169,6 +170,7 @@ impl InputService {
                             available_axes: standard_axes.clone(),
                             button_count: 0,
                             axes: vec![],
+                            ..Default::default()
                         });
             }
             tracing::info!(
@@ -291,6 +293,7 @@ impl InputService {
                             available_axes: standard_axes.clone(),
                             button_count: 0,
                             axes: vec![],
+                            ..Default::default()
                         });
                     }
 
@@ -318,6 +321,7 @@ impl InputService {
                                     available_axes: vec![],
                                     button_count: 0,
                                     axes: vec![],
+                                    ..Default::default()
                                 },
                             );
                         }
