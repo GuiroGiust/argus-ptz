@@ -1,9 +1,9 @@
 {
   "bugId": "B-034",
   "title": "Fullscreen/maximized mode causes FPS drops and controller command slowdown",
-  "status": "open",
+  "status": "fixed",
   "priority": "medium",
   "component": "uvc_source / use-camera-cell-size / ptz_controller / input_service_windows",
   "createdAt": "2026-07-19",
-  "updatedAt": "2026-07-19"
+  "updatedAt": "2026-10-28"
 }

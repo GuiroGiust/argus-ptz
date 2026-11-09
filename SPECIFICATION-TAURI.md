@@ -348,6 +348,7 @@ impl TransportRegistry {
 - Frontend `requestAnimationFrame` loop reads latest frame data, draws to `<canvas>` via `CanvasRenderingContext2D.putImageData()`. No per-frame React re-renders.
 - **Active camera:** full configured resolution (max 1920×1080).
 - **Grid cameras:** resolution proportional to cell size, clamped to [320×180, 960×540]. Rust downscales before IPC send.
+- **Decode-scale budget (B-034):** The capture thread JPEG-decodes and scales only when the frame is a true small-cell downscale: capture exceeds 125% of the request **and** the request is at most 640×480 (grid, thumbnail, default-window hero). Larger live targets — maximized hero steps 960×540 and 1280×720 included — stay MJPEG passthrough even when capture is still above 125% of the request. The browser scales that JPEG. Growing the hero cell must not turn a full-size capture into a larger RGBA buffer on the shared capture/tokio budget.
 - **Thumbnails:** fixed 320×180, 2 FPS max.
 - **Idle timeout:** 30s inactivity → thumbnail-only JPEG snapshot until reselected.
 - **Per-cell resolution negotiation:** `ResizeObserver` → `set_camera_desired_resolution` Tauri command.

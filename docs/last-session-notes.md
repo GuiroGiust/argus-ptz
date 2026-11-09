@@ -6,6 +6,10 @@
 
 On the GD-NITRO5, OBSBOT at **1080p60** plus a second camera fails with `MF_E_HW_MFT_FAILED_START_STREAMING` (`0xC00D3704`). The same pair at **1080p30** works. `uvc_source` now caps additional captures at 30 fps, asks the high-rate camera to reopen at 30, retries once, and emits a single `video-error` if that still fails. A lone camera can still open at 60. See `docs/bugs/bug_B-035.md`.
 
+## B-034 (maximize FPS / PTZ lag)
+
+Fixed in the capture gate, not the UI. `needs_software_scale` stays the 125% downscale test. `should_decode_scale` applies it only when the request is ≤640×480. Maximized hero steps (960×540, 1280×720) stay MJPEG passthrough so a larger cell does not JPEG-decode into a bigger RGBA buffer on the capture thread / tokio forwarder. Small-cell downscale is unchanged. `ptz_controller` was not modified.
+
 ## Status (2026-07-18)
 
 ## Status

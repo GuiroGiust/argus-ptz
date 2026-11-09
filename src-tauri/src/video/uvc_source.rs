@@ -14,7 +14,7 @@ use crate::events;
 use crate::models::{AppError, UvcSettings, VideoSourceConfig};
 
 use super::frame::{FramePacket, PixelFormat, RingBuffer1};
-use super::scale::{fit_inside, needs_software_scale, scale_rgba};
+use super::scale::{fit_inside, scale_rgba, should_decode_scale};
 use super::traits::{CaptureMode, VideoSource};
 
 /// Device capture modes MediaFoundation / UVC typically support.
@@ -522,9 +522,12 @@ impl VideoSource for UvcVideoSource {
                                 .unwrap_or_default()
                                 .as_millis() as u64;
 
-                            // Prefer software scale to cell size over device re-open.
-                            let packet = if dw > 0 && dh > 0 && needs_software_scale(fw, fh, dw, dh)
-                            {
+                            // Small cells (≤640×480) still decode-scale when capture is
+                            // more than 125% of the request. Hero steps above that
+                            // — including maximize 960×540 / 1280×720 — stay MJPEG
+                            // so a larger cell does not grow an RGBA frame on this
+                            // thread and the tokio forwarder (B-034).
+                            let packet = if should_decode_scale(fw, fh, dw, dh) {
                                 match image::load_from_memory_with_format(
                                     &jpeg,
                                     image::ImageFormat::Jpeg,
