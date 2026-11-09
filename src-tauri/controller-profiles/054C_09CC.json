@@ -1,0 +1,12 @@
+{
+  "name": "PS4 DualShock 4 v2",
+  "report_id": 17,
+  "axes": {
+    "left_x": { "offset": 3, "logical_min": 0, "logical_max": 255 },
+    "left_y": { "offset": 4, "logical_min": 0, "logical_max": 255 },
+    "right_x": { "offset": 5, "logical_min": 0, "logical_max": 255 },
+    "right_y": { "offset": 6, "logical_min": 0, "logical_max": 255 },
+    "lt": { "offset": 8, "logical_min": 0, "logical_max": 255 },
+    "rt": { "offset": 9, "logical_min": 0, "logical_max": 255 }
+  }
+}

@@ -49,14 +49,15 @@ const HAT_8_WAY: &[(u32, &str)] = &[
 ];
 
 /// Bundled controller profile JSON embedded at compile time.
+/// Files on disk use underscore (`VID_PID.json`); map keys stay `VID:PID`.
 pub const BUNDLED_PROFILES: &[(&str, &str)] = &[
-    ("054C:05C4", include_str!("../../controller-profiles/054C:05C4.json")),
-    ("054C:09CC", include_str!("../../controller-profiles/054C:09CC.json")),
+    ("054C:05C4", include_str!("../../controller-profiles/054C_05C4.json")),
+    ("054C:09CC", include_str!("../../controller-profiles/054C_09CC.json")),
 ];
 
-/// Load all vendor profiles from a directory of JSON files (named `VID:PID.json`),
+/// Load all vendor profiles from a directory of JSON files (named `VID_PID.json`),
 /// falling back to embedded profiles if the directory is missing or empty.
-/// Returns map keyed by `{VID:X}:{PID:X}`.
+/// Returns map keyed by `{VID}:{PID}` (underscores in the filename become colons).
 pub fn load_vendor_profiles(dir: &Path) -> HashMap<String, VendorProfile> {
     // Try loading from directory first (user-editable)
     if let Ok(read_dir) = fs::read_dir(dir) {

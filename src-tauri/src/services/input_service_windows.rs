@@ -77,12 +77,48 @@ fn seed_vendor_profiles(app_handle: &AppHandle) -> HashMap<String, VendorProfile
     for (name, json) in hid_report_parser::BUNDLED_PROFILES {
         let safe_name = name.replace(':', "_");
         let target = dir.join(format!("{safe_name}.json"));
-        if !target.exists() {
-            if let Err(e) = std::fs::write(&target, json) {
-                tracing::warn!("seed_vendor_profiles: write '{}' failed: {e}", name);
-            } else {
-                tracing::info!("seed_vendor_profiles: wrote '{}' to app data", name);
+        if target.exists() {
+            continue;
+        }
+        // Prefer migrating a legacy colon-named / ADS copy if present; never delete it.
+        let legacy = dir.join(format!("{name}.json"));
+        let migrated = if legacy.exists() {
+            match std::fs::read(&legacy) {
+                Ok(bytes) => match std::fs::write(&target, &bytes) {
+                    Ok(()) => {
+                        tracing::info!(
+                            "seed_vendor_profiles: migrated legacy '{}' -> '{}'",
+                            name,
+                            safe_name
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "seed_vendor_profiles: migrate '{}' failed: {e}",
+                            name
+                        );
+                        false
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        "seed_vendor_profiles: read legacy '{}' failed: {e}",
+                        name
+                    );
+                    false
+                }
             }
+        } else {
+            false
+        };
+        if migrated {
+            continue;
+        }
+        if let Err(e) = std::fs::write(&target, json) {
+            tracing::warn!("seed_vendor_profiles: write '{}' failed: {e}", name);
+        } else {
+            tracing::info!("seed_vendor_profiles: wrote '{}' to app data", name);
         }
     }
 
