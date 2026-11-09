@@ -63,13 +63,26 @@ try {
     } catch (e) { log("video", "FAIL", e.message); }
   }
 
-  const before = fs.existsSync(cfg.viscaLog) ? fs.readFileSync(cfg.viscaLog, "utf8").split("\n").length : 0;
+  // PTZ: a real pan drive (not a stop: bytes 7-8 != "03 03") must reach the mock while the axis is held,
+  // then a stop must follow send_ptz_stop.
+  const lines = () => (fs.existsSync(cfg.viscaLog) ? fs.readFileSync(cfg.viscaLog, "utf8").split("\n").filter(Boolean) : []);
+  const hexOf = (l) => JSON.parse(l).hex;
+  const isDrive = (h) => h.startsWith("81 01 06 01") && !h.endsWith("03 03 ff");
+  const isStop = (h) => h.startsWith("81 01 06 01") && h.endsWith("03 03 ff");
+  const before = lines().length;
   const p = await invoke("send_ptz_one_shot", { pan: 0.5, tilt: 0, zoom: 0, speed: 0.5 });
   if (!p.ok) throw new Error(`send_ptz_one_shot: ${p.e}`);
-  await invoke("send_ptz_stop");
-  const pkt = await waitFor(() => fs.readFileSync(cfg.viscaLog, "utf8").split("\n").slice(before - 1)
-    .find((l) => l.includes('"81 01 06 01')), cfg.timeouts.ptzMs, 100, "pan-tilt drive packet at mock");
-  log("ptz", "PASS", pkt.trim());
+  let drive;
+  try {
+    drive = await waitFor(() => lines().slice(before).map(hexOf).find(isDrive), cfg.timeouts.ptzMs, 100, "pan drive packet at mock");
+  } finally {
+    const st = await invoke("send_ptz_stop");
+    if (!st.ok) console.log(`send_ptz_stop error: ${st.e}`);
+  }
+  const afterDrive = lines().length;
+  await waitFor(() => lines().slice(afterDrive - 1).map(hexOf).find(isStop), cfg.timeouts.ptzMs, 100, "stop packet after send_ptz_stop");
+  const pkt = `drive=[${drive}] then stop`;
+  log("ptz", "PASS", pkt);
 } catch (e) {
   log("error", "FAIL", e.message);
 } finally {
