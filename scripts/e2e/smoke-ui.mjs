@@ -75,7 +75,11 @@ async function dragDown(dxFrac, moveMs) {
   await dragProbe();
   await wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [
     { type: "pointerMove", origin: "viewport", x: j.x, y: j.y, duration: 0 }, { type: "pointerDown", button: 0 },
-    { type: "pointerMove", origin: "viewport", x: j.x + Math.round(j.size * dxFrac), y: j.y, duration: moveMs }] }]);
+    // WebView2 doesn't interpolate a timed pointerMove, so a slow drag is explicit steps spread over moveMs.
+    ...(moveMs > 0
+      ? Array.from({ length: 10 }, (_, i) => [{ type: "pause", duration: Math.round(moveMs / 10) },
+          { type: "pointerMove", origin: "viewport", x: j.x + Math.round((j.size * dxFrac * (i + 1)) / 10), y: j.y, duration: 0 }]).flat()
+      : [{ type: "pointerMove", origin: "viewport", x: j.x + Math.round(j.size * dxFrac), y: j.y, duration: 0 }])] }]);
   const ev = await wd.execute("return window.__e2ePtr;");
   const down = ev.find((e) => e.ty === "pointerdown"), moves = ev.filter((e) => e.ty === "pointermove");
   const windowMs = down && moves.length ? Math.round(moves.at(-1).t - down.t) : null;
@@ -88,8 +92,10 @@ async function mockDragStep(name, moveMs, needWindowLt50) {
     const before = lines().length;
     const q = await dragDown(0.25, moveMs);
     if (needWindowLt50 && !(q.windowMs !== null && q.windowMs < 50)) throw new Error(`drag not inside one 50 ms window: ${JSON.stringify(q)}`);
+    if (!needWindowLt50 && !(q.windowMs >= moveMs * 0.8 && q.moves >= 10)) throw new Error(`slow drag not slow: ${JSON.stringify(q)}`);
     let drive = null;
     try { drive = await waitFor(() => lines().slice(before).map(hexOf).find((h) => isDrive(h) && dirOf(h) === "02"), 1500, 50, "right drive packet (final value) at mock"); }
+    catch (e) { throw new Error(`${e.message}; drag=${JSON.stringify(q)} packets=${[...new Set(lines().slice(before).map(hexOf))].join(" / ")}`); }
     finally { await sleep(150); await stickUp(); }
     const tRel = Date.now();
     await waitFor(() => lines().slice(before).map((l) => JSON.parse(l)).find((x) => x.t >= tRel && isStop(x.hex)), cfg.timeouts.ptzMs, 50, "stop after release");
