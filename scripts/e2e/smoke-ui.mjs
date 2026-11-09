@@ -164,21 +164,23 @@ try {
     const startPos = ev.length ? ev[0].cur : null;
     const tol = ev.length ? Math.max(...ev.map((e) => Math.abs(e.next - e.cur))) : null;
     const afterRight = evR.length ? evR.at(-1).next : null;
-    while (ev.length && Math.abs(ev.at(-1).next - startPos) > tol && taps < 8) {
-      await hold(ev.at(-1).next > startPos ? -0.25 : 0.25, 60); taps++; ev = uvcPan(mark);
+    // Aim for the exact start (or E2E_REAL_PTZ_RETURN_TO, used only to restore a known pan); pass needs |final-target| <= tol.
+    const target = process.env.E2E_REAL_PTZ_RETURN_TO ? Number(process.env.E2E_REAL_PTZ_RETURN_TO) : startPos;
+    while (ev.length && ev.at(-1).next !== target && taps < 10) {
+      await hold(ev.at(-1).next > target ? -0.25 : 0.25, 60); taps++; ev = uvcPan(mark);
     }
     const c = await settled();
     const moved = diff(a1, b), back = diff(a1, c);
     const err = await ptzError();
     const viscaDuring = lines().length - viscaBefore;
     const finalPos = ev.length ? ev.at(-1).next : null;
-    const pose = ev.length ? `pan start=${startPos} afterRight=${afterRight} final=${finalPos} tol=${tol} ticks=${ev.length} taps=${taps}` : "pan readback unavailable (no app log)";
+    const pose = ev.length ? `pan start=${startPos} target=${target} afterRight=${afterRight} final=${finalPos} tol=${tol} ticks=${ev.length} taps=${taps}` : "pan readback unavailable (no app log)";
     const detail = `probe="${probe}" right(${lr}) left(${ll}) hold=${holdMs}ms ${pose} imgDiff noise=${noise.toFixed(1)} moved=${moved.toFixed(1)} back=${back.toFixed(1)} mockPackets=${viscaDuring}${err ? " uiError=" + err : ""}`;
     fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/real-ptz.json`, JSON.stringify({ a1, a2, b, c, noise, moved, back, probe, ev }));
     if (err || viscaDuring) log("real_ptz", "FAIL", detail);
     else if (ev.length) {
       const didMove = afterRight !== null && afterRight !== startPos;
-      const returned = Math.abs(finalPos - startPos) <= tol;
+      const returned = Math.abs(finalPos - target) <= tol;
       log("real_ptz", didMove && returned ? "PASS" : "FAIL", `${detail} moved=${didMove} return=${returned ? "within " + tol + " (app UVC readback)" : "NOT returned"}`);
     } else if (moved <= Math.max(3 * noise, 2)) log("real_ptz", "FAIL", `no visible move; ${detail}`);
     else log("real_ptz", "PASS", `${detail} return=unverified (no pose readback)`);
