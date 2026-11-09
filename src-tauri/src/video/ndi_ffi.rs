@@ -418,8 +418,6 @@ impl NdiReceiver {
             Err(AppError::Internal("NDI PTZ absolute zoom rejected".into()))
         }
     }
-
-    }
 }
 
 impl Drop for NdiReceiver {
