@@ -10,6 +10,10 @@ import { effectiveSpeedMultiplierForAxis } from "../../lib/speed-multiplier";
 import { useTauriEvent } from "../../hooks/use-tauri-event";
 import { JoystickPreview } from "./joystick-preview";
 import { PresetGrid } from "./preset-grid";
+import {
+  createAxisIpcThrottle,
+  type AxisIpcThrottle,
+} from "./axis-ipc-throttle";
 
 interface LivePose {
   pan: number;
@@ -99,8 +103,6 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
   const [mouseActive, setMouseActive] = useState(false);
   const [ptzError, setPtzError] = useState<string | null>(null);
   const [livePose, setLivePose] = useState<LivePose | null>(null);
-  /** Slightly longer than controller loop tick — still smooth, fewer IPC writes. */
-  const lastJoystickCall = useRef(0);
   const splitRowRef = useRef<HTMLDivElement>(null);
   const draggingSplit = useRef(false);
   const mouseAxesRef = useRef({ pan: 0, tilt: 0, zoom: 0 });
@@ -185,7 +187,20 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
     [canPtz, setManualPtzAxes, getErrorMessage],
   );
 
+  /** Latest sendCommand so the once-created throttle always calls the current one. */
+  const sendRef = useRef(sendCommand);
+  sendRef.current = sendCommand;
+
+  const axisIpcThrottleRef = useRef<AxisIpcThrottle | null>(null);
+  if (axisIpcThrottleRef.current === null) {
+    axisIpcThrottleRef.current = createAxisIpcThrottle({
+      intervalMs: 50,
+      send: (axes) => sendRef.current(axes.pan, axes.tilt, axes.zoom),
+    });
+  }
+
   const stopCommand = useCallback(() => {
+    axisIpcThrottleRef.current?.cancel();
     setMousePanTilt({ pan: 0, tilt: 0 });
     setMouseZoom(0);
     setMouseActive(false);
@@ -210,23 +225,16 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
   );
 
   // Mouse drag: update UI every frame; throttle IPC to ~controller loop rate (50–60ms).
-  const MOUSE_AXIS_IPC_MS = 50;
-
   const handleJoystickMove = useCallback(
     (p: number, t: number) => {
       if (!canPtz) return;
       setMouseActive(true);
       setMousePanTilt({ pan: p, tilt: t });
       const z = mouseAxesRef.current.zoom;
-      const now = Date.now();
-      if (now - lastJoystickCall.current < MOUSE_AXIS_IPC_MS) {
-        mouseAxesRef.current = { pan: p, tilt: t, zoom: z };
-        return;
-      }
-      lastJoystickCall.current = now;
-      sendCommand(p, t, z);
+      mouseAxesRef.current = { pan: p, tilt: t, zoom: z };
+      axisIpcThrottleRef.current?.schedule({ pan: p, tilt: t, zoom: z });
     },
-    [canPtz, sendCommand],
+    [canPtz],
   );
 
   const handleZoom = useCallback(
@@ -235,21 +243,17 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
       setMouseActive(true);
       setMouseZoom(value);
       const { pan: p, tilt: t } = mouseAxesRef.current;
-      const now = Date.now();
-      if (now - lastJoystickCall.current < MOUSE_AXIS_IPC_MS) {
-        mouseAxesRef.current = { pan: p, tilt: t, zoom: value };
-        return;
-      }
-      lastJoystickCall.current = now;
-      sendCommand(p, t, value);
+      mouseAxesRef.current = { pan: p, tilt: t, zoom: value };
+      axisIpcThrottleRef.current?.schedule({ pan: p, tilt: t, zoom: value });
     },
-    [canPtz, sendCommand],
+    [canPtz],
   );
 
   // On unmount, clear mouse override so HID takes over.
   // Keyboard holds are cleared by app-level `useHotkeys` on blur/unmount.
   useEffect(() => {
     return () => {
+      axisIpcThrottleRef.current?.cancel();
       void clearManualPtzAxes().catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- unmount only
