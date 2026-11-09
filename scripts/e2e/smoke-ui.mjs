@@ -115,9 +115,14 @@ try {
   // ── video ──
   try {
     await waitFor(() => wd.execute(`const b=document.querySelector('button[aria-label="Select ${NAME}"]');return !!(b&&b.parentElement.querySelector('span[title=Live]'));`), cfg.timeouts.videoMs, 200, "Live dot");
-    const seen = new Set();
-    await waitFor(async () => { const s = await canvasSample(); if (s && s.some((v) => v > 8)) seen.add(s.join(",")); return seen.size >= 3; }, cfg.timeouts.videoMs, 150, ">=3 distinct non-black canvas frames");
-    log("video", "PASS", `Live dot + ${seen.size} distinct canvas frames`);
+    // Frames the UI actually decodes (camera-feed decodes each JPEG with createImageBitmap) + canvas not black.
+    // A 32x18 canvas checksum alone was flaky: in a bright static scene consecutive frames downscale identically.
+    await wd.execute(`if(window.__e2eDecodes===undefined){window.__e2eDecodes=0;const o=window.createImageBitmap.bind(window);window.createImageBitmap=(...a)=>{window.__e2eDecodes++;return o(...a);};}return true;`);
+    const d0 = await wd.execute("return window.__e2eDecodes;");
+    const decoded = await waitFor(async () => { const n = (await wd.execute("return window.__e2eDecodes;")) - d0; return n >= 3 && n; }, cfg.timeouts.videoMs, 150, ">=3 frames decoded by the UI");
+    const lit = await waitFor(async () => { const s = await canvasSample(); return s && s.some((v) => v > 8) && s; }, cfg.timeouts.videoMs, 150, "canvas not black");
+    const mean = (lit.reduce((a, v) => a + v, 0) / lit.length).toFixed(1);
+    log("video", "PASS", `Live dot + ${decoded} frames decoded by UI + canvas mean=${mean}`);
   } catch (e) {
     const err = await wd.execute(`const b=document.querySelector('button[aria-label="Select ${NAME}"]');const p=b&&b.parentElement.querySelector('p.text-red-400');return p?p.parentElement.innerText:'';`);
     log("video", "FAIL", `${e.message} ${err}`);
