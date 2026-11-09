@@ -64,6 +64,41 @@ async function stickDown(dxFrac) {
     { type: "pointerMove", origin: "viewport", x: j.x + dx + Math.sign(dx), y: j.y, duration: 0 }] }]);
   return wd.execute(`return document.querySelector('svg[aria-label^="Joystick control"]').getAttribute('aria-label');`);
 }
+// JOY-THROTTLE: quick drag = pointerdown + one move to the final value with no further events, so the whole
+// drag lands inside one 50 ms axis-IPC window (the bug path; no 1 px nudge). Slow drag = 600 ms move, no nudge.
+async function dragProbe() {
+  await wd.execute(`window.__e2ePtr=[]; if(!window.__e2ePtrHook){window.__e2ePtrHook=1; for(const ty of ['pointerdown','pointermove','pointerup'])
+    document.addEventListener(ty,(e)=>{ if(e.target&&e.target.closest&&e.target.closest('svg[aria-label^="Joystick control"]')) (window.__e2ePtr||[]).push({ty,t:performance.now()}); },true);} return true;`);
+}
+async function dragDown(dxFrac, moveMs) {
+  const j = await waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick");
+  await dragProbe();
+  await wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [
+    { type: "pointerMove", origin: "viewport", x: j.x, y: j.y, duration: 0 }, { type: "pointerDown", button: 0 },
+    { type: "pointerMove", origin: "viewport", x: j.x + Math.round(j.size * dxFrac), y: j.y, duration: moveMs }] }]);
+  const ev = await wd.execute("return window.__e2ePtr;");
+  const down = ev.find((e) => e.ty === "pointerdown"), moves = ev.filter((e) => e.ty === "pointermove");
+  const windowMs = down && moves.length ? Math.round(moves.at(-1).t - down.t) : null;
+  const label = await wd.execute(`return document.querySelector('svg[aria-label^="Joystick control"]').getAttribute('aria-label');`);
+  return { windowMs, moves: moves.length, label: label.replace("Joystick control, ", "") };
+}
+const dirOf = (h) => h.split(" ")[6]; // VISCA pan direction byte: 01 left, 02 right, 03 stop
+async function mockDragStep(name, moveMs, needWindowLt50) {
+  try {
+    const before = lines().length;
+    const q = await dragDown(0.25, moveMs);
+    if (needWindowLt50 && !(q.windowMs !== null && q.windowMs < 50)) throw new Error(`drag not inside one 50 ms window: ${JSON.stringify(q)}`);
+    let drive = null;
+    try { drive = await waitFor(() => lines().slice(before).map(hexOf).find((h) => isDrive(h) && dirOf(h) === "02"), 1500, 50, "right drive packet (final value) at mock"); }
+    finally { await sleep(150); await stickUp(); }
+    const tRel = Date.now();
+    await waitFor(() => lines().slice(before).map((l) => JSON.parse(l)).find((x) => x.t >= tRel && isStop(x.hex)), cfg.timeouts.ptzMs, 50, "stop after release");
+    await sleep(700);
+    const late = lines().slice(before).map((l) => JSON.parse(l)).filter((x) => x.t > tRel + 150 && isDrive(x.hex));
+    if (late.length) throw new Error(`drive after release: ${late.length} packets, first [${late[0].hex}]`);
+    log(name, "PASS", `${q.label} window=${q.windowMs}ms moves=${q.moves} -> drive=[${drive}]; stop after release, 0 drives after release`);
+  } catch (e) { log(name, "FAIL", e.message); try { await stickUp(); } catch {} }
+}
 const stickUp = () => wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [{ type: "pointerUp", button: 0 }] }]);
 const ptzError = () => wd.execute(`const p=[...document.querySelectorAll('p.text-red-400')].map(e=>e.innerText.trim()).filter(Boolean);return p.join(' | ');`);
 const lines = () => (fs.existsSync(cfg.viscaLog) ? fs.readFileSync(cfg.viscaLog, "utf8").split("\n").filter(Boolean) : []);
@@ -73,8 +108,9 @@ const isStop = (h) => h.startsWith("81 01 06 01") && h.endsWith("03 03 ff");
 // App stdout (attach mode) carries uvc_control debug lines: "UVC pan adjusted cur=X next=Y".
 const appLines = () => (process.env.E2E_APP_LOG && fs.existsSync(process.env.E2E_APP_LOG)
   ? fs.readFileSync(process.env.E2E_APP_LOG, "utf8").replace(/\x1b\[[0-9;]*m/g, "").split("\n") : []);
-const uvcPan = (from) => appLines().slice(from).map((l) => l.match(/UVC pan adjusted.*?cur\W+(-?\d+).*?next\W+(-?\d+)/) || l.match(/cur\W+(-?\d+).*?next\W+(-?\d+).*UVC pan adjusted/))
-  .filter(Boolean).map((m) => ({ cur: Number(m[1]), next: Number(m[2]) }));
+const uvcPan = (from) => appLines().slice(from).map((l) => { const m = l.match(/UVC pan adjusted.*?cur\W+(-?\d+).*?next\W+(-?\d+)/) || l.match(/cur\W+(-?\d+).*?next\W+(-?\d+).*UVC pan adjusted/);
+  return m && { cur: Number(m[1]), next: Number(m[2]), t: Date.parse(l.trim().split(/\s+/)[0]) }; })
+  .filter(Boolean);
 const statusOk = () => wd.execute(`return [...document.querySelectorAll('span')].some(s=>/· (Connected|Streaming)/.test(s.innerText));`);
 
 try {
@@ -144,6 +180,10 @@ try {
     log("ptz", "PASS", `joystick drag (${label}) -> drive=[${drive}] then stop`);
   }
 
+  // ── JOY-THROTTLE: quick drag (bug path) + slow drag regression, mock VISCA ──
+  await mockDragStep("quick_drag_mock", 0, true);
+  await mockDragStep("slow_drag_mock", 600, false);
+
   // ── real PTZ: switch control to UVC on the same real cam, small pan right then back ──
   try {
     await nav("Settings");
@@ -192,6 +232,30 @@ try {
       log("real_ptz", didMove && returned ? "PASS" : "FAIL", `${detail} moved=${didMove} return=${returned ? "within " + tol + " (app UVC readback)" : "NOT returned"}`);
     } else if (moved <= Math.max(3 * noise, 2)) log("real_ptz", "FAIL", `no visible move; ${detail}`);
     else log("real_ptz", "PASS", `${detail} return=unverified (no pose readback)`);
+
+    // ── JOY-THROTTLE quick drag on the real OBSBOT (UVC), then exact return ──
+    try {
+      const slowD = (evR.length ? evR : ev).map((e) => e.next - e.cur).filter((d) => d > 0);
+      const mark2 = appLines().length;
+      const q = await dragDown(0.25, 0);
+      if (!(q.windowMs !== null && q.windowMs < 50)) throw new Error(`drag not inside one 50 ms window: ${JSON.stringify(q)}`);
+      await sleep(Number(process.env.E2E_QUICK_HOLD_MS || 300));
+      const tRel = Date.now(); await stickUp(); await sleep(1500);
+      let evQ = uvcPan(mark2);
+      const held = evQ.filter((e) => e.t <= tRel + 200), late = evQ.filter((e) => e.t > tRel + 200);
+      const qStart = evQ.length ? evQ[0].cur : null, qPeak = held.length ? held.at(-1).next : null;
+      const qD = held.map((e) => e.next - e.cur);
+      // return to the quick drag's own start
+      let qt = 0;
+      while (evQ.length && evQ.at(-1).next !== qStart && qt < 10) { await hold(evQ.at(-1).next > qStart ? -0.25 : 0.25, 60); qt++; evQ = uvcPan(mark2); }
+      const qFinal = evQ.length ? evQ.at(-1).next : null;
+      const qd = `${q.label} window=${q.windowMs}ms moves=${q.moves} pan ${qStart}->${qPeak}->${qFinal} ticksHeld=${held.length} deltas=[${[...new Set(qD)]}] slowDeltas=[${[...new Set(slowD)]}] ticksAfterRelease=${late.length} returnTaps=${qt}`;
+      if (!held.length) log("quick_drag_uvc", "FAIL", `no UVC move: final axes never sent; ${qd}`);
+      else if (!qD.every((d) => d > 0) || (slowD.length && !qD.every((d) => slowD.includes(d)))) log("quick_drag_uvc", "FAIL", `delta != final-value delta; ${qd}`);
+      else if (late.length) log("quick_drag_uvc", "FAIL", `moved after release; ${qd}`);
+      else if (qFinal !== qStart) log("quick_drag_uvc", "FAIL", `not returned exactly; ${qd}`);
+      else log("quick_drag_uvc", "PASS", qd);
+    } catch (e) { log("quick_drag_uvc", "FAIL", e.message); }
   } catch (e) { if (e) log("real_ptz", "FAIL", e.message); }
 } catch (e) {
   log("error", "FAIL", e.message);
