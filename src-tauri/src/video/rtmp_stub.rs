@@ -1,9 +1,12 @@
 use crate::models::{AppError, VideoSourceConfig};
 use super::traits::{CaptureMode, VideoSource};
 
+// Spec-required stub (SPECIFICATION-TAURI.md: "RtmpVideoSource stub"); not constructed until RTMP lands.
+#[allow(dead_code)]
 pub struct RtmpVideoSource;
 
 impl RtmpVideoSource {
+    #[allow(dead_code)] // spec stub, see struct
     pub fn new() -> Self {
         Self
     }

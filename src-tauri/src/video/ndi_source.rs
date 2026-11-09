@@ -1,23 +1,39 @@
 //! NDI video source — capture thread → ring buffer (JPEG), Windows Runtime FFI.
 //! Reference: Argus_PTZ `PTZControl.NDI.Interop` (find + receiver + PTZ).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
+use std::sync::Mutex;
+#[cfg(windows)]
+use std::thread;
+#[cfg(windows)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
 use image::codecs::jpeg::JpegEncoder;
+#[cfg(windows)]
 use image::{ExtendedColorType, ImageEncoder};
 
 use crate::models::{AppError, VideoSourceConfig};
 
-use super::frame::{FramePacket, PixelFormat, RingBuffer1};
+use super::frame::{FramePacket, RingBuffer1};
+use super::traits::VideoSource;
+#[cfg(windows)]
+use super::frame::PixelFormat;
+#[cfg(windows)]
 use super::ndi_registry::{self, NdiHandle};
-use super::traits::{CaptureMode, VideoSource};
+#[cfg(windows)]
+use super::traits::CaptureMode;
 
 #[cfg(windows)]
 use super::ndi_ffi::{list_source_names, NdiReceiver};
 
+// Fields are only read by the Windows NDI capture impl; the non-Windows stub just constructs it.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct NdiVideoSource {
     camera_id: String,
     source_name: String,
@@ -26,6 +42,7 @@ pub struct NdiVideoSource {
     mode: Arc<AtomicU32>, // 0 live, 1 thumbnail
     join: Option<JoinHandle<()>>,
     /// Shared with PTZ control while streaming.
+    #[cfg(windows)]
     handle: Option<Arc<Mutex<NdiHandle>>>,
 }
 
@@ -42,6 +59,7 @@ impl NdiVideoSource {
             running: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(AtomicU32::new(0)),
             join: None,
+            #[cfg(windows)]
             handle: None,
         }
     }
@@ -212,6 +230,7 @@ fn capture_loop(
     }
 }
 
+#[cfg(windows)]
 fn bgra_to_jpeg(bgra: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
     let mut rgb = Vec::with_capacity((w * h * 3) as usize);
     for px in bgra.chunks_exact(4) {
@@ -220,12 +239,13 @@ fn bgra_to_jpeg(bgra: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, Str
         rgb.push(px[0]);
     }
     let mut out = Vec::new();
-    let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
+    let enc = JpegEncoder::new_with_quality(&mut out, quality);
     enc.write_image(&rgb, w, h, ExtendedColorType::Rgb8)
         .map_err(|e| e.to_string())?;
     Ok(out)
 }
 
+#[cfg(windows)]
 fn downscale_bgra(bgra: &[u8], w: u32, h: u32, max_w: u32) -> Option<(u32, u32, Vec<u8>)> {
     if w <= max_w {
         return None;

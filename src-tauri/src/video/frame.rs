@@ -40,6 +40,8 @@ pub const FRAME_WIRE_VERSION: u8 = 1;
 pub const FRAME_HEADER_FIXED: usize = 28; // through id_len
 
 /// Wire format for legacy base64 JSON path (kept for tests / optional fallback).
+// Spec §5 interim base64 DTO path (SPECIFICATION-TAURI.md "JPEG base64 over Tauri Channel DTO"); kept as fallback, not wired.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize)]
 pub struct FramePacketDto {
     pub camera_id: String,
@@ -51,6 +53,8 @@ pub struct FramePacketDto {
     pub data_b64: String,
 }
 
+// Spec §5 interim base64 DTO path (SPECIFICATION-TAURI.md "JPEG base64 over Tauri Channel DTO"); kept as fallback, not wired.
+#[allow(dead_code)]
 fn serialize_format_u8<S: serde::Serializer>(f: &PixelFormat, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_u8(*f as u8)
 }
@@ -84,6 +88,7 @@ impl FramePacket {
     }
 
     /// Legacy base64 DTO (tests / debug only).
+    #[allow(dead_code)] // spec interim DTO path, see FramePacketDto
     pub fn to_dto(&self) -> FramePacketDto {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&self.data);
@@ -119,16 +124,6 @@ impl<T> RingBuffer1<T> {
         self.inner.lock().expect("ring buffer lock").take()
     }
 
-    pub fn clone_latest(&self) -> Option<T>
-    where
-        T: Clone,
-    {
-        self.inner
-            .lock()
-            .expect("ring buffer lock")
-            .as_ref()
-            .cloned()
-    }
 }
 
 impl<T> Default for RingBuffer1<T> {

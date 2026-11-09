@@ -2,6 +2,7 @@ pub mod frame;
 pub mod manager;
 #[cfg(windows)]
 pub mod ndi_ffi;
+#[cfg(windows)]
 pub mod ndi_registry;
 pub mod ndi_source;
 pub mod rtmp_stub;
@@ -11,7 +12,7 @@ pub mod uvc_device_gate;
 pub mod uvc_resolve;
 pub mod uvc_source;
 
-pub use frame::{FramePacket, FramePacketDto, RingBuffer1};
+pub use frame::{FramePacket, RingBuffer1};
 pub use manager::{VideoManager, VideoSession};
 pub use ndi_source::{list_ndi_sources, NdiVideoSource};
 #[allow(unused_imports)]

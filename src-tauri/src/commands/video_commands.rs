@@ -466,6 +466,8 @@ const PREVIEW_MAX_H: u32 = 180;
 const PREVIEW_MAX_FPS: u32 = 10;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(15);
 
+// Tauri command args are the IPC payload keys (UI contract); bundling them would change the invoke shape.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn start_video_preview(
     app: AppHandle,
