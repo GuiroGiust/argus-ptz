@@ -115,14 +115,17 @@ try {
   // ── video ──
   try {
     await waitFor(() => wd.execute(`const b=document.querySelector('button[aria-label="Select ${NAME}"]');return !!(b&&b.parentElement.querySelector('span[title=Live]'));`), cfg.timeouts.videoMs, 200, "Live dot");
-    // Frames the UI actually decodes (camera-feed decodes each JPEG with createImageBitmap) + canvas not black.
-    // A 32x18 canvas checksum alone was flaky: in a bright static scene consecutive frames downscale identically.
-    await wd.execute(`if(window.__e2eDecodes===undefined){window.__e2eDecodes=0;const o=window.createImageBitmap.bind(window);window.createImageBitmap=(...a)=>{window.__e2eDecodes++;return o(...a);};}return true;`);
-    const d0 = await wd.execute("return window.__e2eDecodes;");
-    const decoded = await waitFor(async () => { const n = (await wd.execute("return window.__e2eDecodes;")) - d0; return n >= 3 && n; }, cfg.timeouts.videoMs, 150, ">=3 frames decoded by the UI");
+    // Distinct frames the feed canvas actually draws: new ImageBitmaps (JPEG path) or a changed raw-pixel
+    // checksum (RGBA putImageData path, sampled across the full frame). Plus canvas not black.
+    // (A 32x18 downscaled checksum flaked in a bright static scene; createImageBitmap alone misses raw frames.)
+    await wd.execute(`if(window.__e2eFrames===undefined){window.__e2eFrames=0;const P=CanvasRenderingContext2D.prototype;const seen=new WeakSet();let last=null;
+      const oD=P.drawImage;P.drawImage=function(src,...r){if(src instanceof ImageBitmap&&!seen.has(src)){seen.add(src);window.__e2eFrames++;}return oD.call(this,src,...r);};
+      const oP=P.putImageData;P.putImageData=function(img,...r){const d=img.data;let h=0;const st=Math.max(4,((d.length/16384)|0)*4);for(let i=0;i<d.length;i+=st){h=(h*31+d[i]+d[i+1]*7+d[i+2]*13)|0;}if(h!==last){last=h;window.__e2eFrames++;}return oP.call(this,img,...r);};}return true;`);
+    const d0 = await wd.execute("return window.__e2eFrames;");
+    const decoded = await waitFor(async () => { const n = (await wd.execute("return window.__e2eFrames;")) - d0; return n >= 3 && n; }, cfg.timeouts.videoMs, 150, ">=3 distinct frames drawn by the UI");
     const lit = await waitFor(async () => { const s = await canvasSample(); return s && s.some((v) => v > 8) && s; }, cfg.timeouts.videoMs, 150, "canvas not black");
     const mean = (lit.reduce((a, v) => a + v, 0) / lit.length).toFixed(1);
-    log("video", "PASS", `Live dot + ${decoded} frames decoded by UI + canvas mean=${mean}`);
+    log("video", "PASS", `Live dot + ${decoded} distinct frames drawn by UI + canvas mean=${mean}`);
   } catch (e) {
     const err = await wd.execute(`const b=document.querySelector('button[aria-label="Select ${NAME}"]');const p=b&&b.parentElement.querySelector('p.text-red-400');return p?p.parentElement.innerText:'';`);
     log("video", "FAIL", `${e.message} ${err}`);
