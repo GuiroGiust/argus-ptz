@@ -167,10 +167,12 @@ try {
     const decoded = await waitFor(async () => { const n = (await wd.execute("return window.__e2eFrames;")) - d0; return n >= 3 && n; }, cfg.timeouts.videoMs, 150, ">=3 distinct frames drawn by the UI");
     const lit = await waitFor(async () => { const s = await canvasSample(); return s && s.some((v) => v > 8) && s; }, cfg.timeouts.videoMs, 150, "canvas not black");
     const mean = (lit.reduce((a, v) => a + v, 0) / lit.length).toFixed(1);
-    log("video", "PASS", `Live dot + ${decoded} distinct frames drawn by UI + canvas mean=${mean}`);
+    log("video", "PASS", `Live dot + ${decoded} distinct frames drawn by UI + canvas luma max=${Math.max(...lit)} mean=${mean}`);
   } catch (e) {
     const err = await wd.execute(`const b=document.querySelector('button[aria-label="Select ${NAME}"]');const p=b&&b.parentElement.querySelector('p.text-red-400');return p?p.parentElement.innerText:'';`);
-    log("video", "FAIL", `${e.message} ${err}`);
+    const s = await canvasSample().catch(() => null);
+    const luma = s && s.length ? `luma(32x18 sample, 0-255) max=${Math.max(...s)} mean=${(s.reduce((a, v) => a + v, 0) / s.length).toFixed(1)}` : "luma n/a (no canvas)";
+    log("video", "FAIL", `${e.message} ${luma} ${err}`);
   }
 
   // ── ptz via joystick -> mock VISCA ──
