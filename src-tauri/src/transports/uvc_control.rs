@@ -226,7 +226,7 @@ mod backend {
             v.clamp(self.min, self.max)
         }
 
-        fn from_norm(&self, norm: f64) -> i32 {
+        fn denorm(&self, norm: f64) -> i32 {
             let n = norm.clamp(-1.0, 1.0);
             let t = (n + 1.0) * 0.5;
             let v = self.min as f64 + t * self.span() as f64;
@@ -508,10 +508,10 @@ mod backend {
     ) -> TransportResult<()> {
         with_control(device_name, device_index, |ctrl, caps, _| unsafe {
             if let Some(r) = caps.pan {
-                set_value(ctrl, CameraControl_Pan.0, r.from_norm(pan))?;
+                set_value(ctrl, CameraControl_Pan.0, r.denorm(pan))?;
             }
             if let Some(r) = caps.tilt {
-                set_value(ctrl, CameraControl_Tilt.0, r.from_norm(tilt))?;
+                set_value(ctrl, CameraControl_Tilt.0, r.denorm(tilt))?;
             }
             if caps.pan.is_none() && caps.tilt.is_none() {
                 return Err(AppError::Internal(
@@ -531,7 +531,7 @@ mod backend {
             let r = caps.zoom.ok_or_else(|| {
                 AppError::Internal("UVC zoom absolute not supported".into())
             })?;
-            set_value(ctrl, CameraControl_Zoom.0, r.from_norm(zoom))?;
+            set_value(ctrl, CameraControl_Zoom.0, r.denorm(zoom))?;
             Ok(())
         })
     }

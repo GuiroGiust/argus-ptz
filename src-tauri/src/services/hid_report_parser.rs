@@ -168,9 +168,9 @@ impl RuntimeHandle {
                     let adjusted = raw - lo;
                     let pressed = match dir {
                         0 => adjusted == 0 || adjusted == 1 || adjusted == 7,
-                        1 => adjusted >= 1 && adjusted <= 3,
-                        2 => adjusted >= 3 && adjusted <= 5,
-                        3 => adjusted >= 5 && adjusted <= 7,
+                        1 => (1..=3).contains(&adjusted),
+                        2 => (3..=5).contains(&adjusted),
+                        3 => (5..=7).contains(&adjusted),
                         _ => false,
                     };
                     if pressed { 1.0 } else { 0.0 }
@@ -200,9 +200,8 @@ impl RuntimeHandle {
 
         // HID extraction failed â€” try vendor report fallback (raw byte offset)
         let report_id = report.first().copied().unwrap_or(0);
-        let val = self.try_vendor_extract(axis.name, report_id, report);
-        if val.is_some() {
-            return val.unwrap();
+        if let Some(val) = self.try_vendor_extract(axis.name, report_id, report) {
+            return val;
         }
 
         tracing::trace!(
@@ -234,9 +233,9 @@ impl RuntimeHandle {
                 let dir = HAT_DIRECTIONS.iter().find(|(_, n)| *n == name).map(|(d, _)| *d);
                 let pressed = match dir {
                     Some(0) => adjusted == 0 || adjusted == 1 || adjusted == 7,
-                    Some(1) => adjusted >= 1 && adjusted <= 3,
-                    Some(2) => adjusted >= 3 && adjusted <= 5,
-                    Some(3) => adjusted >= 5 && adjusted <= 7,
+                    Some(1) => (1..=3).contains(&adjusted),
+                    Some(2) => (3..=5).contains(&adjusted),
+                    Some(3) => (5..=7).contains(&adjusted),
                     _ => false,
                 };
                 if pressed { return Some(1.0); }
@@ -536,14 +535,13 @@ impl Drop for RuntimeHandle {
 /// Sticks rest near 0; triggers that rest at the low end of an unsigned range rest near -1.
 fn normalize_hid_value(raw: u32, logical_min: i32, logical_max: i32, bit_size: u16) -> f64 {
     let val: f64 = if logical_min < 0 {
-        let v = if bit_size <= 8 {
+        if bit_size <= 8 {
             (raw as i8) as f64
         } else if bit_size <= 16 {
             (raw as i16) as f64
         } else {
             raw as f64
-        };
-        v
+        }
     } else {
         raw as f64
     };
@@ -612,7 +610,7 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
     .map_err(|e| format!("CreateFileW failed: {}", e))?;
 
     let mut preparsed: PHIDP_PREPARSED_DATA = PHIDP_PREPARSED_DATA(ptr::null_mut::<c_void>() as isize);
-    if unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } == false
+    if !unsafe { HidD_GetPreparsedData(handle, &mut preparsed) }
         || preparsed.0 == ptr::null_mut::<c_void>() as isize
     {
         unsafe { let _ = CloseHandle(handle); }
@@ -690,7 +688,7 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
 
         let total_bits = if cap.IsRange {
             unsafe {
-                (cap.Anonymous.Range.UsageMax - cap.Anonymous.Range.UsageMin + 1) as u16 * cap.BitSize
+                (cap.Anonymous.Range.UsageMax - cap.Anonymous.Range.UsageMin + 1) * cap.BitSize
             }
         } else {
             cap.ReportCount * cap.BitSize
@@ -779,12 +777,12 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
 
     // â”€â”€ Build discovery dump â”€â”€
     let mut dump = String::new();
-    dump.push_str(&format!("=== HID Discovery Dump ===\n"));
+    dump.push_str("=== HID Discovery Dump ===\n");
     dump.push_str(&format!("Device: {}\n", product_name));
     dump.push_str(&format!("InputReportByteLength: {}\n", caps.InputReportByteLength));
     dump.push_str(&format!("NumberInputValueCaps: {}\n", caps.NumberInputValueCaps));
     dump.push_str(&format!("NumberInputButtonCaps: {}\n", caps.NumberInputButtonCaps));
-    dump.push_str(&format!("\n--- Value Caps ---\n"));
+    dump.push_str("\n--- Value Caps ---\n");
 
     unsafe {
         for (i, cap) in value_caps.iter().enumerate() {
@@ -802,7 +800,7 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
     }
 
     // ── Dump per-report bit positions ──
-    dump.push_str(&format!("\n--- Per-Cap Starting Bit Positions ---\n"));
+    dump.push_str("\n--- Per-Cap Starting Bit Positions ---\n");
     unsafe {
         for (i, cap) in value_caps.iter().enumerate() {
             if i >= cap_start_bits.len() { break; }
@@ -824,7 +822,7 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
             ));
         }
     }
-    dump.push_str(&format!("\n--- Report Bit Positions ---\n"));
+    dump.push_str("\n--- Report Bit Positions ---\n");
     for rid in 0..256u16 {
         if report_bit_positions[rid as usize] > 0 {
             dump.push_str(&format!(
@@ -838,7 +836,7 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
     // fallback from value caps with Button usage page
     let mut button_count: u16 = 0;
 
-    dump.push_str(&format!("\n--- Button Caps ---\n"));
+    dump.push_str("\n--- Button Caps ---\n");
     if caps.NumberInputButtonCaps > 0 {
         let mut btn_caps_len = caps.NumberInputButtonCaps;
         let mut btn_caps = vec![HIDP_BUTTON_CAPS::default(); btn_caps_len as usize];
@@ -898,7 +896,7 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
     }
 
     if button_count == 0 {
-        dump.push_str(&format!("  (no button caps â€” checking value caps)\n"));
+        dump.push_str("  (no button caps â€” checking value caps)\n");
         for cap in &value_caps {
             if cap.UsagePage == USAGE_BUTTON {
                 button_count += cap.ReportCount;
@@ -906,7 +904,7 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
         }
     }
 
-    dump.push_str(&format!("\n--- Discovered Axes ---\n"));
+    dump.push_str("\n--- Discovered Axes ---\n");
     for ax in &axes {
         let hat_info = match ax.hat_direction {
             Some(d) => format!(" hat_dir={}", d),
@@ -978,7 +976,7 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
                 mapping_type: def.mapping_type.clone(),
                 bit_size: def.bit_size,
             }).collect();
-            for (_name, dpad) in &vp.dpads {
+            for dpad in vp.dpads.values() {
                 if dpad.encoding == "bitfield" {
                     for (_, dir_name) in HAT_DIRECTIONS {
                         let dir_bit = dpad.direction_bits.get(*dir_name).copied();
@@ -1021,7 +1019,7 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
         );
     }
 
-    dump.push_str(&format!("\n--- Discovery Context ---\n"));
+    dump.push_str("\n--- Discovery Context ---\n");
     dump.push_str(&format!("InputReportByteLength: {}\n", caps.InputReportByteLength));
     dump.push_str(&format!("OutputReportByteLength: {}\n", caps.OutputReportByteLength));
     dump.push_str(&format!("has_report_id: {}\n", has_report_id));

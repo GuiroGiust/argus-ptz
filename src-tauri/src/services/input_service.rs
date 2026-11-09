@@ -111,7 +111,6 @@ impl InputService {
             );
             *self.raw_poller.lock().unwrap() = Some(raw_poller);
             tracing::info!("InputService: HidPoller started (Windows)");
-            return;
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -380,12 +379,11 @@ impl InputService {
         }
         #[cfg(target_os = "windows")]
         {
-            return self
-                .raw_poller
+            self.raw_poller
                 .lock()
                 .ok()
                 .map(|g| g.is_some())
-                .unwrap_or(false);
+                .unwrap_or(false)
         }
         #[cfg(not(target_os = "windows"))]
         {

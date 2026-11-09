@@ -12,8 +12,6 @@ fn map() -> &'static Mutex<HashMap<String, Arc<Mutex<NdiHandle>>>> {
 
 /// Keys: camera UUID and NDI source name (lowercase).
 pub struct NdiHandle {
-    pub camera_id: String,
-    pub source_name: String,
     pub receiver: NdiReceiver,
 }
 

@@ -93,8 +93,6 @@ impl VideoSource for NdiVideoSource {
 
         let receiver = NdiReceiver::connect(&name)?;
         let handle = Arc::new(Mutex::new(NdiHandle {
-            camera_id: self.camera_id.clone(),
-            source_name: name.clone(),
             receiver,
         }));
         ndi_registry::register(&self.camera_id, &name, handle.clone());
