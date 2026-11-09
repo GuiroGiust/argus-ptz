@@ -30,7 +30,12 @@
   --color-sidebar-border: #e5e7eb;
 }
 
-/* ── Drag region ── */
+/* ── Drag region ──
+   Selection only. Window movement is Tauri's injected drag.js
+   (plugin:window|start_dragging), which needs
+   core:window:allow-start-dragging. Do not add app-region: drag here:
+   wry enables WebView2 non-client regions, and that CSS would swallow
+   clicks on the theme / window buttons inside the title bar. */
 
 [data-tauri-drag-region] {
   user-select: none;

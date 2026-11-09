@@ -107,30 +107,27 @@ export function TitleBar() {
     };
   }, []);
 
-  const handleDoubleClick = useCallback(async () => {
-    await appWindow.toggleMaximize().catch(console.error);
-    setMaximized(await appWindow.isMaximized());
-  }, []);
-
   const handleMaximizeToggle = useCallback(async () => {
     await appWindow.toggleMaximize().catch(console.error);
     setMaximized(await appWindow.isMaximized());
   }, []);
 
   return (
+    // Tauri 2.11 drag.js: "deep" drags non-clickable descendants (label + SVG icon).
+    // A bare attribute is self-only, so the icon never hit-tests as a drag target.
+    // Double-click maximize stays in drag.js (internal_toggle_maximize).
     <header
-      data-tauri-drag-region
-      onDoubleClick={handleDoubleClick}
+      data-tauri-drag-region="deep"
       className="flex h-10 shrink-0 items-center justify-between bg-surface-secondary select-none"
     >
-      <div data-tauri-drag-region className="flex items-center gap-2 px-4">
+      <div className="flex h-full items-center gap-2 px-4">
         <CrosshairIcon className="h-5 w-5 text-accent" />
-        <span data-tauri-drag-region className="text-sm font-semibold text-content-primary tracking-wide">
+        <span className="text-sm font-semibold text-content-primary tracking-wide">
           Argus PTZ
         </span>
       </div>
 
-      <nav className="flex h-full" data-tauri-drag-region>
+      <nav className="flex h-full" data-tauri-drag-region="false">
         <div className="mx-1 w-px bg-border" />
         <WindowButton
           onClick={toggleTheme}
@@ -190,6 +187,7 @@ function WindowButton({ onClick, label, ariaLabel, children, className = "" }: W
   return (
     <button
       type="button"
+      data-tauri-drag-region="false"
       aria-label={ariaLabel}
       title={label}
       onClick={onClick}

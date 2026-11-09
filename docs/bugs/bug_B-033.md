@@ -1,9 +1,10 @@
 # Bug B-033 — App window cannot be dragged by "Argus PTZ" title bar
 
-**Status:** open
+**Status:** fixed
 **Priority:** high
 **Component:** `menu-bar` / Tauri window drag region
 **Opened:** 2026-07-19
+**Closed:** 2026-10-28
 
 ---
 
@@ -33,15 +34,24 @@ Mouse drag on the title bar has no effect. The window cannot be repositioned.
 
 ## Analysis
 
-The `data-tauri-drag-region` attribute is placed on four elements in `menu-bar.tsx`:
+Checked against Tauri **2.11.2** (`drag.js` in `crates/tauri/src/window/scripts/drag.js`) and wry **0.55** (WebView2 non-client regions enabled). The original CSS hypothesis does not match this runtime.
 
-- `<header>` (line 122)
-- Left `<div>` (line 126) — contains icon + "Argus PTZ"
-- `<span>` (line 128) — "Argus PTZ" text
-- `<nav>` (line 133) — button area (theming, layout, window controls)
+`data-tauri-drag-region` is not a CSS hook. On mousedown, Tauri's injected script calls `plugin:window|start_dragging` (double-click calls `internal_toggle_maximize`). `core:window:default` includes `allow-internal-toggle-maximize` and does **not** include `allow-start-dragging`. This app's capability granted close, minimize, and toggle-maximize, so the window buttons worked, and the drag invoke was rejected with no UI error.
 
-The CSS in `styles.css:33-38` only sets `user-select: none` and `-webkit-user-select: none` — it does **not** include `-webkit-app-region: drag`, which is required for `data-tauri-drag-region` to function in Tauri 2 on Windows.
+`-webkit-app-region: drag` was not added. wry turns on WebView2 non-client hit testing, so that property consumes pointer events. Putting it on the header would steal clicks from the theme and window buttons. `styles.css` only disables text selection, which is correct.
 
-Additionally, the `<nav>` element should not have `data-tauri-drag-region` since it contains interactive buttons (theme toggle, layout toggle, minimize, maximize, close). The button clicks and drag initiation may conflict.
+A second gap remained after the permission: Tauri 2.11 treats a bare / `"true"` attribute (what React emits for `data-tauri-drag-region`) as **self-only**. The crosshair is an SVG, and `drag.js` skips non-`HTMLElement` nodes, so the icon never dragged. `"deep"` drags non-clickable descendants. `"false"` opts a subtree out. The `<nav>` previously carried the drag attribute next to the buttons; those buttons are `<button>` elements so the script already ignored them, but the nav is now explicitly opted out.
 
-**Root cause:** Missing `-webkit-app-region: drag` in the CSS for `[data-tauri-drag-region]`. Without it, the attribute has no effect on the webview's drag behavior on Windows.
+The header's React `onDoubleClick` → `toggleMaximize` was removed. `drag.js` already toggles maximize on a double-click in the drag region (`internal_toggle_maximize`, allowed via `core:default`). Keeping both handlers could toggle twice. The maximize glyph still tracks `onResized`.
+
+## Fix
+
+1. `src-tauri/capabilities/default.json` — `core:window:allow-start-dragging`.
+2. `src/components/layout/menu-bar.tsx` — header `data-tauri-drag-region="deep"`; nav and window buttons `data-tauri-drag-region="false"`.
+3. Spec §7.1 notes the same contract. No `app-region` CSS.
+
+## Verification
+
+- `tsc --noEmit`
+- `npm test`
+- Native window move was not exercised in this environment (no Windows WebView2). Confirm on a Windows dev build: drag the label, icon, and header background; theme, layout, minimize, maximize, and close still click; double-click on the title toggles maximize once.
