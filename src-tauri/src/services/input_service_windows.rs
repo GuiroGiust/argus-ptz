@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use hidapi::{HidApi, HidDevice};
 use tauri::{AppHandle, Emitter, Manager};
-use tracing;
 
 use crate::events;
 use crate::models::{

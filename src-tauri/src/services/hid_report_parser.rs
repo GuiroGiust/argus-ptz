@@ -6,7 +6,6 @@ use std::fs;
 use std::path::Path;
 use std::ptr;
 
-use tracing;
 use windows::core::PCWSTR;
 use windows::Win32::Devices::HumanInterfaceDevice::*;
 use windows::Win32::Foundation::*;

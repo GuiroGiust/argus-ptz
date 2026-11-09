@@ -4,7 +4,7 @@
 //! Other OS: compile-time stub returning a clear error.
 
 use async_trait::async_trait;
-use tracing::{debug, info, warn};
+use tracing::info;
 
 use crate::models::{AppError, ControlConnectionSettings, UvcSettings};
 use crate::transports::traits::{CameraTransport, TransportResult};
@@ -457,10 +457,10 @@ mod backend {
                     let next = r.clamp(cur + relative_delta(&r, pan, speed));
                     if next != cur {
                         set_value(ctrl, CameraControl_Pan.0, next)?;
-                        debug!(cur, next, "UVC pan adjusted");
+                        tracing::debug!(cur, next, "UVC pan adjusted");
                     }
                 } else {
-                    warn!("UVC pan not supported on this device");
+                    tracing::warn!("UVC pan not supported on this device");
                 }
             }
             if tilt.abs() >= 0.01 {
@@ -470,10 +470,10 @@ mod backend {
                     let next = r.clamp(cur + relative_delta(&r, tilt, speed));
                     if next != cur {
                         set_value(ctrl, CameraControl_Tilt.0, next)?;
-                        debug!(cur, next, "UVC tilt adjusted");
+                        tracing::debug!(cur, next, "UVC tilt adjusted");
                     }
                 } else {
-                    warn!("UVC tilt not supported on this device");
+                    tracing::warn!("UVC tilt not supported on this device");
                 }
             }
             Ok(())
@@ -494,7 +494,7 @@ mod backend {
             let next = r.clamp(cur + relative_delta(&r, zoom, speed));
             if next != cur {
                 set_value(ctrl, CameraControl_Zoom.0, next)?;
-                debug!(cur, next, "UVC zoom adjusted");
+                tracing::debug!(cur, next, "UVC zoom adjusted");
             }
             Ok(())
         })
@@ -596,6 +596,7 @@ mod backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::CameraProtocol;
 
     #[tokio::test]
     async fn raw_commands_rejected() {
@@ -620,7 +621,3 @@ mod tests {
         assert_eq!(merged.uvc_device_index, 2);
     }
 }
-
-// Re-export CameraProtocol for tests module convenience
-#[cfg(test)]
-use crate::models::CameraProtocol;
