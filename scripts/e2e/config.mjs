@@ -21,6 +21,9 @@ export const cfg = {
   viscaPort: Number(process.env.E2E_VISCA_PORT || 52381),
   fakeCameraUrl: process.env.E2E_FAKE_CAM_URL || "http://127.0.0.1:8090/cam.mjpg",
   videoProtocol: process.env.E2E_VIDEO_PROTOCOL || "Uvc",
+  // UVC device picked from the app's own list_webcam_devices (substring, case-insensitive; "" = first device)
+  uvcMatch: process.env.E2E_UVC_MATCH ?? (isWin ? "OBSBOT" : ""),
+  uvcSize: isWin ? { width: 1280, height: 720, frame_rate: 30 } : { width: 640, height: 360, frame_rate: 15 },
   viscaLog: process.env.E2E_VISCA_LOG || os.tmpdir() + "/argus-e2e-visca.jsonl",
   timeouts: { launchMs: 60000, uiMs: 15000, videoMs: 15000, ptzMs: 5000 },
 };

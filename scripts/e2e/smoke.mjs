@@ -22,12 +22,21 @@ try {
     cfg.timeouts.launchMs, 250, "app shell rendered");
   log("launch", "PASS");
 
+  let uvcDev = { index: 0, name: "" };
+  if (cfg.videoProtocol === "Uvc") {
+    const l = await invoke("list_webcam_devices");
+    const devs = l.ok ? l.v : [];
+    const m = cfg.uvcMatch.toLowerCase();
+    const pick = devs.find((d) => d.name.toLowerCase().includes(m)) || (m ? null : devs[0]);
+    if (pick) uvcDev = pick;
+    log("discover", pick ? "PASS" : "BLOCKED", pick ? `uvc=${pick.index}:${pick.name}` : `no UVC match '${cfg.uvcMatch}' in ${JSON.stringify(devs.map((d) => d.name))}${l.ok ? "" : " " + l.e}`);
+  }
   const added = await invoke("add_camera", { source: {
     id: "00000000-0000-0000-0000-000000000000", source_name: NAME,
     video: { protocol: cfg.videoProtocol, source_name: NAME, url: cfg.fakeCameraUrl },
     control: { protocol: "ViscaUdp", ip_address: cfg.viscaHost, port: cfg.viscaPort, serial_port: "",
       default_pan_tilt_speed: 0.5, default_zoom_speed: 0.5, uvc_device_name: "", uvc_device_index: 0 },
-    uvc: { device_index: 0, device_name: "", width: 640, height: 360, frame_rate: 15 },
+    uvc: { device_index: uvcDev.index, device_name: uvcDev.name, ...cfg.uvcSize },
     presets: [], preset_offset: [0, 0, 0], status: "Disconnected", is_active: false } });
   if (!added.ok) throw new Error(`add_camera: ${added.e}`);
   const id = added.v.id;
