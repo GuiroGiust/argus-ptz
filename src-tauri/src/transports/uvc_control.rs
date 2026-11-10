@@ -3,6 +3,8 @@
 //! Windows: DirectShow `IAMCameraControl` (pan/tilt/zoom).
 //! Other OS: compile-time stub returning a clear error.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use tracing::info;
 
@@ -44,6 +46,87 @@ impl PropRange {
 
 /// Fraction of full range moved per tick at full stick + full speed.
 const RELATIVE_RANGE_FRACTION: f64 = 0.04;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn relative_delta(range: &PropRange, axis: f64, speed: f64) -> i32 {
+    let span = range.span() as f64;
+    let raw = axis * speed * span * RELATIVE_RANGE_FRACTION;
+    let mut d = raw.round() as i32;
+    if d == 0 && axis.abs() > 0.01 {
+        d = range.step * if axis > 0.0 { 1 } else { -1 };
+    }
+    d
+}
+
+/// How long after our last command the readback is allowed to lag it. The PTZ loop ticks
+/// every 50 ms and the OBSBOT readback trails a held move by 2-3 ticks.
+const READBACK_SETTLE: Duration = Duration::from_millis(500);
+
+/// Raw value to send for one relative tick, or `None` when it would not move.
+///
+/// `last` is what we last sent this axis and how long ago. Step from it while a move is
+/// in flight (sent within [`READBACK_SETTLE`]) whatever the readback says: the OBSBOT
+/// readback lags a held move and also reads 1 above a negative value just set, and
+/// stepping from the readback resent or reversed values. Once settled, keep `last` if
+/// the readback is within one step of it; otherwise the camera moved externally (or this
+/// is the first tick), so trust the readback.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn relative_target(
+    range: &PropRange,
+    readback: i32,
+    last: Option<(i32, Duration)>,
+    axis: f64,
+    speed: f64,
+) -> Option<i32> {
+    let base = match last {
+        Some((c, age)) if age < READBACK_SETTLE || (readback - c).abs() <= range.step => {
+            range.clamp(c)
+        }
+        _ => readback,
+    };
+    let next = range.clamp(base + relative_delta(range, axis, speed));
+    (next != base).then_some(next)
+}
+
+/// Last raw value commanded per (device name, device index, control property).
+/// Process-wide because UVC transports are short-lived (one per command or loop owner).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod last_commanded {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type Key = (String, u32, i32);
+
+    fn map() -> &'static Mutex<HashMap<Key, (i32, Instant)>> {
+        static MAP: OnceLock<Mutex<HashMap<Key, (i32, Instant)>>> = OnceLock::new();
+        MAP.get_or_init(Default::default)
+    }
+
+    /// Last commanded value and its age.
+    pub fn get(device: &str, index: u32, prop: i32) -> Option<(i32, Duration)> {
+        let m = map().lock().unwrap_or_else(|e| e.into_inner());
+        m.get(&(device.to_string(), index, prop))
+            .map(|&(v, at)| (v, at.elapsed()))
+    }
+
+    pub fn set(device: &str, index: u32, prop: i32, value: i32) {
+        let mut m = map().lock().unwrap_or_else(|e| e.into_inner());
+        m.insert((device.to_string(), index, prop), (value, Instant::now()));
+    }
+}
+
+/// App pan sign -> UVC device sign. On UVC CT the OBSBOT pans opposite to the app's
+/// convention (matches OSC's yaw inversion); UVC tilt already matches, so it is untouched
+/// (verified on hardware, UVC-NEG r3). Applied to every UVC camera at the transport
+/// boundary (relative, absolute, recall, readback), so stored poses and presets stay in
+/// app convention. Self-inverse.
+const PAN_SIGN: f64 = -1.0;
+const TILT_SIGN: f64 = 1.0;
+
+fn flip_pan_tilt(pan: f64, tilt: f64) -> (f64, f64) {
+    (pan * PAN_SIGN, tilt * TILT_SIGN)
+}
 
 /// UVC Camera Terminal control transport.
 #[derive(Debug)]
@@ -129,8 +212,7 @@ impl CameraTransport for UvcControlTransport {
             // Absolute UVC CT has no continuous "stop" — holding position is a no-op.
             return Ok(());
         }
-        let pan = pan.clamp(-1.0, 1.0);
-        let tilt = tilt.clamp(-1.0, 1.0);
+        let (pan, tilt) = flip_pan_tilt(pan.clamp(-1.0, 1.0), tilt.clamp(-1.0, 1.0));
         let speed = speed.clamp(0.0, 1.0).max(0.05);
         self.run_blocking(move |name, index| {
             backend::adjust_pan_tilt(name, index, pan, tilt, speed)
@@ -154,8 +236,7 @@ impl CameraTransport for UvcControlTransport {
         tilt: f64,
         _speed: f64,
     ) -> TransportResult<()> {
-        let pan = pan.clamp(-1.0, 1.0);
-        let tilt = tilt.clamp(-1.0, 1.0);
+        let (pan, tilt) = flip_pan_tilt(pan.clamp(-1.0, 1.0), tilt.clamp(-1.0, 1.0));
         self.run_blocking(move |name, index| backend::set_pan_tilt_absolute(name, index, pan, tilt))
             .await
     }
@@ -190,11 +271,8 @@ impl CameraTransport for UvcControlTransport {
         let (pan, tilt, zoom) = self
             .run_blocking(backend::get_pose)
             .await?;
-        Ok(Some((
-            pan.unwrap_or(0.0),
-            tilt.unwrap_or(0.0),
-            zoom.unwrap_or(0.0),
-        )))
+        let (pan, tilt) = flip_pan_tilt(pan.unwrap_or(0.0), tilt.unwrap_or(0.0));
+        Ok(Some((pan, tilt, zoom.unwrap_or(0.0))))
     }
 }
 
@@ -458,14 +536,24 @@ mod backend {
         })
     }
 
-    fn relative_delta(range: &PropRange, axis: f64, speed: f64) -> i32 {
-        let span = range.span() as f64;
-        let raw = axis * speed * span * RELATIVE_RANGE_FRACTION;
-        let mut d = raw.round() as i32;
-        if d == 0 && axis.abs() > 0.01 {
-            d = range.step * if axis > 0.0 { 1 } else { -1 };
+    /// One relative tick on one axis; see [`relative_target`](super::relative_target).
+    unsafe fn step_axis(
+        ctrl: &IAMCameraControl,
+        device_name: &str,
+        device_index: u32,
+        r: PropRange,
+        prop: i32,
+        axis: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        let cur = get_value(ctrl, prop)?;
+        let last = last_commanded::get(device_name, device_index, prop);
+        if let Some(next) = relative_target(&r, cur, last, axis, speed) {
+            set_value(ctrl, prop, next)?;
+            last_commanded::set(device_name, device_index, prop, next);
+            tracing::debug!(prop, cur, ?last, next, "UVC relative step");
         }
-        d
+        Ok(())
     }
 
     pub fn adjust_pan_tilt(
@@ -478,25 +566,15 @@ mod backend {
         with_control(device_name, device_index, |ctrl, caps, _| unsafe {
             if pan.abs() >= 0.01 {
                 if let Some(r) = caps.pan {
-                    let cur = get_value(ctrl, CameraControl_Pan.0)?;
-                    let next = r.clamp(cur + relative_delta(&r, pan, speed));
-                    if next != cur {
-                        set_value(ctrl, CameraControl_Pan.0, next)?;
-                        tracing::debug!(cur, next, "UVC pan adjusted");
-                    }
+                    step_axis(ctrl, device_name, device_index, r, CameraControl_Pan.0, pan, speed)?;
                 } else {
                     tracing::warn!("UVC pan not supported on this device");
                 }
             }
             if tilt.abs() >= 0.01 {
                 if let Some(r) = caps.tilt {
-                    let cur = get_value(ctrl, CameraControl_Tilt.0)?;
                     // Screen-up is usually positive tilt stick; many UVC devices invert — leave raw.
-                    let next = r.clamp(cur + relative_delta(&r, tilt, speed));
-                    if next != cur {
-                        set_value(ctrl, CameraControl_Tilt.0, next)?;
-                        tracing::debug!(cur, next, "UVC tilt adjusted");
-                    }
+                    step_axis(ctrl, device_name, device_index, r, CameraControl_Tilt.0, tilt, speed)?;
                 } else {
                     tracing::warn!("UVC tilt not supported on this device");
                 }
@@ -515,13 +593,7 @@ mod backend {
             let r = caps.zoom.ok_or_else(|| {
                 AppError::Internal("UVC zoom not supported on this device".into())
             })?;
-            let cur = get_value(ctrl, CameraControl_Zoom.0)?;
-            let next = r.clamp(cur + relative_delta(&r, zoom, speed));
-            if next != cur {
-                set_value(ctrl, CameraControl_Zoom.0, next)?;
-                tracing::debug!(cur, next, "UVC zoom adjusted");
-            }
-            Ok(())
+            step_axis(ctrl, device_name, device_index, r, CameraControl_Zoom.0, zoom, speed)
         })
     }
 
@@ -541,6 +613,19 @@ mod backend {
         })
     }
 
+    /// Absolute set that also becomes the base for the next relative tick.
+    unsafe fn set_absolute(
+        ctrl: &IAMCameraControl,
+        device_name: &str,
+        device_index: u32,
+        prop: i32,
+        value: i32,
+    ) -> TransportResult<()> {
+        set_value(ctrl, prop, value)?;
+        last_commanded::set(device_name, device_index, prop, value);
+        Ok(())
+    }
+
     pub fn set_pan_tilt_absolute(
         device_name: &str,
         device_index: u32,
@@ -549,10 +634,10 @@ mod backend {
     ) -> TransportResult<()> {
         with_control(device_name, device_index, |ctrl, caps, _| unsafe {
             if let Some(r) = caps.pan {
-                set_value(ctrl, CameraControl_Pan.0, r.denorm(pan))?;
+                set_absolute(ctrl, device_name, device_index, CameraControl_Pan.0, r.denorm(pan))?;
             }
             if let Some(r) = caps.tilt {
-                set_value(ctrl, CameraControl_Tilt.0, r.denorm(tilt))?;
+                set_absolute(ctrl, device_name, device_index, CameraControl_Tilt.0, r.denorm(tilt))?;
             }
             if caps.pan.is_none() && caps.tilt.is_none() {
                 return Err(AppError::Internal(
@@ -572,8 +657,7 @@ mod backend {
             let r = caps.zoom.ok_or_else(|| {
                 AppError::Internal("UVC zoom absolute not supported".into())
             })?;
-            set_value(ctrl, CameraControl_Zoom.0, r.denorm(zoom))?;
-            Ok(())
+            set_absolute(ctrl, device_name, device_index, CameraControl_Zoom.0, r.denorm(zoom))
         })
     }
 
@@ -678,6 +762,151 @@ mod tests {
         let r = PropRange { min: 0, max: 10, step: 1 };
         assert_eq!(r.norm(-5), -1.0);
         assert_eq!(r.norm(50), 1.0);
+    }
+
+    const R: PropRange = PropRange { min: -170, max: 170, step: 1 };
+    const TICK: Duration = Duration::from_millis(50);
+    const SETTLED: Duration = Duration::from_secs(2);
+
+    /// Fake OBSBOT axis: readback trails the commands by `lag` ticks and reads one
+    /// above a negative value.
+    struct ObsbotLikeAxis {
+        sent: Vec<i32>,
+        lag: usize,
+    }
+
+    impl ObsbotLikeAxis {
+        fn new(start: i32, lag: usize) -> Self {
+            Self { sent: vec![start], lag }
+        }
+
+        fn readback(&self) -> i32 {
+            let i = self.sent.len().saturating_sub(1 + self.lag);
+            let v = self.sent[i];
+            if v < 0 {
+                v + 1
+            } else {
+                v
+            }
+        }
+
+        /// Let the camera catch up (readback = last commanded, quirk included).
+        fn settle(&mut self) {
+            let v = *self.sent.last().unwrap();
+            self.sent.extend(std::iter::repeat(v).take(self.lag));
+        }
+    }
+
+    /// Drive `ticks` held relative steps 50 ms apart, the way backend::step_axis does.
+    /// `last` starts as the caller's (value, age); returns the values sent.
+    fn drive(
+        axis: &mut ObsbotLikeAxis,
+        last: &mut Option<(i32, Duration)>,
+        dir: f64,
+        ticks: usize,
+    ) -> Vec<i32> {
+        let mut out = Vec::new();
+        for _ in 0..ticks {
+            match relative_target(&R, axis.readback(), *last, dir, 0.05) {
+                Some(next) => {
+                    axis.sent.push(next);
+                    *last = Some((next, TICK));
+                    out.push(next);
+                }
+                None => axis.sent.push(*axis.sent.last().unwrap()),
+            }
+        }
+        out
+    }
+
+    fn strictly(sent: &[i32], dir: i32) -> bool {
+        sent.windows(2).all(|w| (w[1] - w[0]).signum() == dir)
+    }
+
+    #[test]
+    fn negative_steps_keep_moving_on_obsbot_readback() {
+        let mut axis = ObsbotLikeAxis::new(0, 0);
+        let mut last = None;
+        let sent = drive(&mut axis, &mut last, -1.0, 20);
+        assert_eq!(sent.len(), 20);
+        assert!(strictly(&sent, -1), "{sent:?}");
+    }
+
+    #[test]
+    fn lagging_readback_never_reverses_a_held_move() {
+        for lag in [2, 3] {
+            for (start, dir) in [(-10, -1.0), (-10, 1.0), (20, -1.0), (20, 1.0)] {
+                let mut axis = ObsbotLikeAxis::new(start, lag);
+                let mut last = Some((start, SETTLED));
+                let sent = drive(&mut axis, &mut last, dir, 30);
+                assert_eq!(sent.len(), 30, "lag={lag} start={start} dir={dir}");
+                assert!(strictly(&sent, dir as i32), "lag={lag} {sent:?}");
+                assert_eq!(*sent.last().unwrap(), start + 30 * dir as i32);
+            }
+        }
+    }
+
+    #[test]
+    fn taps_return_exactly_with_lag() {
+        // Left tap, settle, right tap of the same length lands on the start value.
+        let mut axis = ObsbotLikeAxis::new(-12, 3);
+        let mut last = Some((-12, SETTLED));
+        drive(&mut axis, &mut last, -1.0, 5);
+        axis.settle();
+        last = last.map(|(v, _)| (v, SETTLED));
+        let back = drive(&mut axis, &mut last, 1.0, 5);
+        assert_eq!(*back.last().unwrap(), -12, "{back:?}");
+    }
+
+    #[test]
+    fn negative_steps_continue_after_absolute_set() {
+        // Absolute set of -12 recorded as last commanded; device reads -11.
+        let mut axis = ObsbotLikeAxis::new(-12, 0);
+        let mut last = Some((-12, SETTLED));
+        assert_eq!(drive(&mut axis, &mut last, -1.0, 3), vec![-13, -14, -15]);
+    }
+
+    #[test]
+    fn positive_steps_unchanged() {
+        assert_eq!(relative_target(&R, 10, None, 1.0, 0.05), Some(11));
+        assert_eq!(relative_target(&R, 10, Some((10, SETTLED)), 1.0, 0.05), Some(11));
+        let mut axis = ObsbotLikeAxis::new(0, 0);
+        let mut last = None;
+        assert_eq!(drive(&mut axis, &mut last, 1.0, 3), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn external_move_after_settle_trusts_readback() {
+        assert_eq!(relative_target(&R, 50, Some((-5, SETTLED)), -1.0, 0.05), Some(49));
+        // Mid-move the readback is ignored, even when far off.
+        assert_eq!(relative_target(&R, 50, Some((-5, TICK)), -1.0, 0.05), Some(-6));
+    }
+
+    #[test]
+    fn stops_at_range_limit() {
+        assert_eq!(relative_target(&R, -169, Some((-170, TICK)), -1.0, 0.05), None);
+        assert_eq!(relative_target(&R, -169, Some((-170, SETTLED)), -1.0, 0.05), None);
+        assert_eq!(relative_target(&R, 170, Some((170, SETTLED)), 1.0, 0.05), None);
+    }
+
+    #[test]
+    fn pan_flipped_tilt_kept() {
+        // Hardware (UVC-NEG r3): pan must invert to move right; tilt already moves up.
+        assert_eq!(flip_pan_tilt(1.0, 1.0), (-1.0, 1.0));
+        assert_eq!(flip_pan_tilt(-0.5, -0.25), (0.5, -0.25));
+    }
+
+    #[test]
+    fn pan_tilt_flip_round_trips_through_device_units() {
+        // absolute set: app -> flip -> denorm; readback: norm -> flip -> app.
+        for n in [-1.0, -0.37, 0.0, 0.25, 1.0] {
+            let (dev_p, dev_t) = flip_pan_tilt(n, -n);
+            let (raw_p, raw_t) = (R.denorm(dev_p), R.denorm(dev_t));
+            let (app_p, app_t) = flip_pan_tilt(R.norm(raw_p), R.norm(raw_t));
+            let one_step = 2.0 / R.span() as f64;
+            assert!((app_p - n).abs() <= one_step, "pan n={n} back={app_p}");
+            assert!((app_t - -n).abs() <= one_step, "tilt n={n} back={app_t}");
+        }
     }
 
     #[test]
