@@ -190,6 +190,7 @@ pub fn run() {
                 let emit_handle = app.handle().clone();
                 let reconnect = crate::services::CameraManager::start_reconnect_loop(
                     app.state::<AppState>().camera_manager.clone(),
+                    app.state::<AppState>().reconnect_gate.clone(),
                     |control| async move {
                         commands::camera_commands::probe_control_connection(&control).await
                     },
