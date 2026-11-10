@@ -28,7 +28,7 @@ pub async fn apply_preset_offset(
     write_preset_offset(&app, &state, uuid, camera_id, (pan, tilt, zoom)).await
 }
 
-/// Capture current tracked pose as the calibration offset ("New Center").
+/// Capture current pose (live readback, else tracked) as the calibration offset ("New Center").
 /// On recall: `target = stored_preset + offset` (clamped).
 #[tauri::command]
 pub async fn set_preset_offset_from_current(
@@ -39,7 +39,7 @@ pub async fn set_preset_offset_from_current(
     let uuid = Uuid::parse_str(&camera_id)
         .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
 
-    let pose = state.get_last_pose(&uuid).ok_or_else(|| {
+    let pose = new_center_pose(&state, &uuid).await.ok_or_else(|| {
         AppError::Internal(
             "No tracked position yet — move the camera first, then set New Center".into(),
         )
@@ -59,6 +59,13 @@ pub async fn set_preset_offset_from_current(
         "preset offset set from current pose (New Center)"
     );
     Ok(offset)
+}
+
+/// Pose New Center captures: hardware readback first (UVC joystick motion never updates
+/// the tracked pose, so it is stale), tracked pose only when readback is unavailable.
+pub(crate) async fn new_center_pose(state: &AppState, uuid: &Uuid) -> Option<PtzPose> {
+    let live = crate::commands::camera_commands::capture_live_pose(state, uuid).await;
+    live.or_else(|| state.get_last_pose(uuid))
 }
 
 /// Clear calibration offset to (0, 0, 0).

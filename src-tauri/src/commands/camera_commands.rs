@@ -787,6 +787,42 @@ mod live_pose_tests {
         assert_eq!((tracked.pan, tracked.tilt, tracked.zoom), readback);
     }
 
+    /// NC-LIVE: joystick moved a UVC head away from the last save pose; New Center
+    /// must capture where the camera is now, not the stale tracked pose.
+    #[tokio::test]
+    async fn new_center_uses_live_pose_over_stale_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState {
+            camera_manager: Arc::new(RwLock::new(CameraManager::new(dir.path().to_path_buf()))),
+            ..Default::default()
+        };
+        let cam = CameraSource {
+            id: Uuid::new_v4(),
+            control: ControlConnectionSettings {
+                protocol: CameraProtocol::Uvc,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let uuid = cam.id;
+        state.camera_manager.write().unwrap().add_camera(cam).unwrap();
+        state.set_last_pose(uuid, PtzPose { pan: -0.31, tilt: -0.30, zoom: 0.0 });
+        let live = (-0.46, -0.45, 0.0);
+        state.transport_registry.write().unwrap().register(
+            CameraProtocol::Uvc,
+            Arc::new(move |_s| {
+                Box::pin(async move {
+                    Ok(Box::new(PosedTransport(live)) as Box<dyn CameraTransport>)
+                })
+            }),
+        );
+
+        let pose = crate::commands::preset_commands::new_center_pose(&state, &uuid)
+            .await
+            .expect("pose");
+        assert_eq!((pose.pan, pose.tilt, pose.zoom), live);
+    }
+
     #[tokio::test]
     async fn no_factory_falls_back() {
         let dir = tempfile::tempdir().unwrap();
