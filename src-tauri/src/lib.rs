@@ -12,6 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use state::AppState;
+
+/// Handle of the §8.4 reconnect loop; aborted on window close (shutdown).
+struct ReconnectLoop(std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
 use tauri::Manager;
 use tracing_subscriber::EnvFilter;
 
@@ -181,6 +184,25 @@ pub fn run() {
                 }
             }
 
+            // Spec §8.4: 5s auto-reconnect for Error/Disconnected cameras (after camera load).
+            {
+                use tauri::Emitter;
+                let emit_handle = app.handle().clone();
+                let reconnect = crate::services::CameraManager::start_reconnect_loop(
+                    app.state::<AppState>().camera_manager.clone(),
+                    |control| async move {
+                        commands::camera_commands::probe_control_connection(&control).await
+                    },
+                    move |id, status| {
+                        let _ = emit_handle.emit(
+                            crate::events::CAMERA_STATUS_CHANGED,
+                            serde_json::json!({ "id": id.to_string(), "status": format!("{status:?}") }),
+                        );
+                    },
+                );
+                app.manage(ReconnectLoop(std::sync::Mutex::new(Some(reconnect))));
+            }
+
             // Safety net: if the frontend never signals ready (crash / old build),
             // still start input after the cold-start window so controllers work.
             let handle = app.handle().clone();
@@ -219,6 +241,12 @@ pub fn run() {
                     .read()
                     .expect("latency monitor lock")
                     .stop();
+                if let Some(reconnect) = window
+                    .try_state::<ReconnectLoop>()
+                    .and_then(|r| r.0.lock().ok().and_then(|mut h| h.take()))
+                {
+                    reconnect.abort();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
