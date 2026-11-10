@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { cfg } from "./config.mjs";
 import { WebDriver, waitFor } from "./webdriver.mjs";
+import { clickReset, verdictOf, exitOf } from "./reset-click.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const results = [];
@@ -535,12 +536,10 @@ try {
       const fb = (r) => `${r.name.slice(7)} saved ${r.p}/${r.t} expect ${r.p + shP}/${r.t + shT} recalled ${r.rp}/${r.rt} shift ${r.rp - r.p}/${r.rt - r.t}${r.rerr ? " err=" + r.rerr : ""}`;
       // clear the offset again (Reset), then restore start pose
       fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/new-center.json`, JSON.stringify({ ncP, ncT, dz, op, ot, oz, shP, shT, rA, rB }));
-      // Reset: real click first; if the header overflows and another control covers it, report that and use a DOM click.
-      let resetNote = "";
-      try { await click(`return document.querySelector('button[title^="Clear recall offset"]:not([disabled])');`, [], "Reset offset"); }
-      catch (e) { if (!/intercepted/.test(e.message)) throw e; resetNote = ` (Reset covered: ${e.message.replace(/^.*Other element would receive the click: /, "").slice(0, 80)}; DOM click used)`;
-        await wd.execute(`document.querySelector('button[title^="Clear recall offset"]:not([disabled])').click();`); }
-      const dr = await waitFor(async () => { const t = await delta(); return /^Δ0\.00\/0\.00\/0\.00$/.test(t || "") && t; }, cfg.timeouts.uiMs, 200, "offset cleared");
+      // Reset: one real click (scripts/e2e/reset-click.mjs); DOM fallback only behind E2E_RESET_DOM_FALLBACK=1.
+      const how = await clickReset(wd, el, log);
+      const dr = how === "failed" ? "not cleared (Reset real click failed)"
+        : await waitFor(async () => { const t = await delta(); return /^Δ0\.00\/0\.00\/0\.00$/.test(t || "") && t; }, cfg.timeouts.uiMs, 200, "offset cleared");
       await moveTo(pan0);
       const pr = await returnTo("pan", pan0, (s, big) => (big ? hold(0.25 * s * panSign, 0) : nudge(0.25 * s * panSign, 0)));
       const tr = await returnTo("tilt", tilt0, (s, big) => (big ? tap(0, -0.25 * s * tiltSign, 0) : nudgeXY(0, -0.25 * s * tiltSign)), true);
@@ -548,7 +547,7 @@ try {
       fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/new-center.json`, JSON.stringify({ ncP, ncT, dz, shP, shT, rA, rB, pr, tr, log: appLines().slice(ncLog).filter((l) => /preset|offset|recall|readback/i.test(l)) }));
       const head = `NewCenter device pan/tilt ${ncP}/${ncT}, tracked pan ${ncTracked}, offset ${dz} (log ${op}/${ot}/${oz}) -> expected shift pan ${shP} tilt ${shT} (raw); tol ${TOL} device readback${ncErr ? " ncErr=" + ncErr : ""}`;
       log("new_center_a", okA ? "PASS" : "FAIL", `${head} | ${rA.map(fa).join(" ; ")}`);
-      log("new_center_b", okB ? "PASS" : "FAIL", `${rB.map(fb).join(" ; ")} | reset ${dr}${resetNote} | app.log: ${ncl.join(" || ")}`);
+      log("new_center_b", okB ? "PASS" : "FAIL", `${rB.map(fb).join(" ; ")} | reset ${dr} (${how} click) | app.log: ${ncl.join(" || ")}`);
       if (pr.final !== pan0 || tr.final !== tilt0) log("restore_pose", "FAIL", `after new_center: pan ${pr.final}/${pan0} tilt ${tr.final}/${tilt0} (device readback)`);
     } catch (e) { log("new_center", "FAIL", e.message); }
   } catch (e) { if (e) log("real_ptz", "FAIL", e.message); }
@@ -557,7 +556,7 @@ try {
 } finally {
   await wd.deleteSession();
 }
-const verdict = results.includes("FAIL") ? "FAIL" : results.includes("BLOCKED") ? "BLOCKED" : "PASS";
+const verdict = verdictOf(results);
 if (process.env.E2E_APP_PID) console.log(`NOTE focus_guard bring-to-front=${focusRestores.length}${focusRestores.length ? " first=" + JSON.stringify(focusRestores[0]) : ""}`);
 console.log(`SMOKE RESULT: ${verdict}`);
-process.exitCode = verdict === "PASS" ? 0 : verdict === "FAIL" ? 1 : 3;
+process.exitCode = exitOf(verdict);
