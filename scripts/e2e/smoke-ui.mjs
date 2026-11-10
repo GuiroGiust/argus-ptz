@@ -187,6 +187,39 @@ function shift(A, B, axis) {
   }
   return { s: best.s, err: +best.e.toFixed(1), err0: +e0.toFixed(1), conclusive: best.s !== 0 && best.e < 0.8 * e0 };
 }
+// ── PTZ-LAT: continuous drive for the latency measure (opt-in: E2E_LAT_DRIVE_S seconds, 0/unset = skip).
+// Symmetric cycles (pan right/left, tilt up/down, zoom in/out on the zoom rail, a stop after each) so the
+// camera ends near where it started. Reports the argus_ptz_lat lines logged inside the drive window.
+const LAT_S = Number(process.env.E2E_LAT_DRIVE_S || 0);
+async function holdAt(x, y, dx, dy, ms) {
+  await wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [
+    { type: "pointerMove", origin: "viewport", x, y, duration: 0 }, { type: "pointerDown", button: 0 },
+    { type: "pointerMove", origin: "viewport", x: x + dx, y: y + dy, duration: 60 },
+    { type: "pointerMove", origin: "viewport", x: x + dx + Math.sign(dx), y: y + dy + Math.sign(dy), duration: 0 }] }]);
+  await sleep(ms); await stickUp(); await sleep(250);
+}
+async function zoomRail() {
+  return wd.execute(`const z=document.querySelector('svg[aria-label^="Joystick control"] [data-zone="zoom"]'); if(!z) return null;
+    const r=z.getBoundingClientRect(); return {x:Math.round(r.left+r.width/2), y:Math.round(r.top+r.height/2), h:r.height};`);
+}
+async function latDrive(name) {
+  const mk = appLines().length, t0 = new Date().toISOString(), end = Date.now() + LAT_S * 1000;
+  let cycles = 0, zoomOk = true;
+  while (Date.now() < end) {
+    const j = await aim(), d = Math.round(j.size * 0.25);
+    await holdAt(j.x, j.y, d, 0, 1200); await holdAt(j.x, j.y, -d, 0, 1200);
+    await holdAt(j.x, j.y, 0, -d, 600); await holdAt(j.x, j.y, 0, d, 600);
+    const z = await zoomRail();
+    if (z) { await ensureFocus(); const dz = Math.round(z.h * 0.25); await holdAt(z.x, z.y, 0, -dz, 400); await holdAt(z.x, z.y, 0, dz, 400); } else zoomOk = false;
+    cycles++;
+  }
+  const t1 = new Date().toISOString();
+  const lat = appLines().slice(mk).map((l) => l.replace(/\x1b\[[0-9;]*m/g, "")).filter((l) => /argus_ptz_lat/.test(l));
+  const last = (st) => (lat.filter((l) => l.includes(`stage="${st}"`) || l.includes(`stage=${st}`)).at(-1) || "none").replace(/^.*argus_ptz_lat\S*:\s*/, "");
+  const nD = lat.filter((l) => /stage="?dispatch/.test(l)).length, nA = lat.filter((l) => /stage="?visca_ack/.test(l)).length;
+  fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/${name}.txt`, [`window ${t0} .. ${t1} cycles=${cycles}`, ...lat].join("\n") + "\n");
+  log(name, nD ? "PASS" : "FAIL", `${t0}..${t1} ${LAT_S}s cycles=${cycles}${zoomOk ? "" : " (no zoom rail)"} dispatchLines=${nD} ackLines=${nA} | last dispatch: ${last("dispatch")} | last visca_ack: ${last("visca_ack")}`);
+}
 // ── Device readback (read-only): scripts/e2e/uvc-read.ps1 -> {"pan","tilt","zoom"} raw units, Windows only.
 // Used for every real-camera position decision and pass check, so a commanded value running ahead of
 // the camera (358ce31: up to ~5 steps) can't cause overshoot or a false return.
@@ -308,6 +341,7 @@ try {
   // ── JOY-THROTTLE: quick drag (bug path) + slow drag regression, mock VISCA ──
   await mockDragStep("quick_drag_mock", 0, true);
   await mockDragStep("slow_drag_mock", 600, false);
+  if (LAT_S > 0) { try { await latDrive("lat_drive_mock"); } catch (e) { log("lat_drive_mock", "FAIL", e.message); } }
 
   // ── real PTZ: switch control to UVC on the same real cam, small pan right then back ──
   try {
@@ -436,6 +470,17 @@ try {
       log("preset_recall", ok ? "PASS" : "FAIL", d);
       if (panR.final !== pan0 || tiltR2.final !== tilt0) log("restore_pose", "FAIL", `camera not restored: pan ${panR.final}/${pan0} tilt ${tiltR2.final}/${tilt0} (device readback)`);
     } catch (e) { if (e) log("preset_recall", "FAIL", e.message); }
+
+    if (LAT_S > 0) {
+      try {
+        const p0 = await rbSettled("pan"), t0 = await rbSettled("tilt"), z0 = rbNow()?.zoom ?? null;
+        await latDrive("lat_drive_uvc");
+        const pr = await returnTo("pan", p0, (s, big) => (big ? hold(0.25 * s * panSign, 0) : nudge(0.25 * s * panSign, 0)));
+        const tr = await returnTo("tilt", t0, (s, big) => (big ? tap(0, -0.25 * s * tiltSign, 0) : nudgeXY(0, -0.25 * s * tiltSign)), true);
+        const z1 = rbNow()?.zoom ?? null;
+        log("lat_restore", pr.final === p0 && tr.final === t0 ? "PASS" : "FAIL", `pan ${p0}->${pr.final} (${pr.taps} steps) tilt ${t0}->${tr.final} (${tr.taps} steps) zoom ${z0}->${z1} (device readback; zoom restored outside the app if changed)`);
+      } catch (e) { log("lat_drive_uvc", "FAIL", e.message); }
+    }
   } catch (e) { if (e) log("real_ptz", "FAIL", e.message); }
 } catch (e) {
   log("error", "FAIL", e.message);
