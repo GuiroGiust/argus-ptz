@@ -48,8 +48,20 @@ try {
     cfg.timeouts.uiMs, 250, "camera name visible in UI");
   log("add_connect", "PASS", `id=${id}`);
 
+  // Frame callback parses the AFPk packed frame (src/lib/frame-packet.ts): counts frames, distinct payloads
+  // (sampled checksum) and the mean luma of every 3rd frame (RGBA direct, JPEG via createImageBitmap).
   const v = await wd.executeAsync(`const [id,done]=arguments;const I=window.__TAURI_INTERNALS__;
-    window.__e2eFrames=0;const ch=I.transformCallback(()=>{window.__e2eFrames++;});
+    const S=window.__e2eV={frames:0,distinct:0,last:-1,fmt:null,w:0,h:0,luma:[],bytes:0,err:null};
+    const lumaOf=(px,n)=>{let t=0,k=0;const st=Math.max(4,Math.floor(n/4/2000)*4);for(let i=0;i+2<n;i+=st){t+=(px[i]+px[i+1]+px[i+2])/3;k++;}return k?Math.round(t/k*10)/10:null;};
+    const ch=I.transformCallback((a)=>{try{
+      let raw=(a&&a.message!==undefined)?a.message:a; const b=raw instanceof ArrayBuffer?new Uint8Array(raw):ArrayBuffer.isView(raw)?new Uint8Array(raw.buffer,raw.byteOffset,raw.byteLength):Array.isArray(raw)?Uint8Array.from(raw):null;
+      S.frames++; if(!b||b.length<28||b[0]!==0x41||b[3]!==0x6b){S.err='not AFPk: '+(typeof raw);return;}
+      const dv=new DataView(b.buffer,b.byteOffset,b.byteLength); const idLen=dv.getUint32(24,true); const d=b.subarray(28+idLen);
+      S.fmt=b[5]===1?'jpeg':'rgba'; S.w=dv.getUint16(8,true); S.h=dv.getUint16(10,true); S.bytes=d.length;
+      let c=0; for(let i=0;i<d.length;i+=Math.max(1,Math.floor(d.length/4096)))c=(c*31+d[i])>>>0; if(c!==S.last){S.distinct++;S.last=c;}
+      if(S.frames%3===0&&S.luma.length<10){ if(S.fmt==='rgba') S.luma.push(lumaOf(d,d.length));
+        else createImageBitmap(new Blob([d.slice()],{type:'image/jpeg'})).then(bm=>{const cv=new OffscreenCanvas(64,36);const x=cv.getContext('2d');x.drawImage(bm,0,0,64,36);const g=x.getImageData(0,0,64,36).data;S.luma.push(lumaOf(g,g.length));}).catch(e=>{S.err='jpeg decode: '+e;}); }
+    }catch(e){S.err=String(e);}});
     I.invoke('start_video',{cameraId:id,onFrame:'__CHANNEL__:'+ch})
      .then(()=>done({ok:true}),e=>done({ok:false,e:typeof e==='string'?e:JSON.stringify(e)}));`, [id]);
   if (!v.ok) {
@@ -57,10 +69,13 @@ try {
     log("video", blocked ? "BLOCKED" : "FAIL", `start_video: ${v.e}`);
   } else {
     try {
-      const n = await waitFor(async () => { const f = await wd.execute("return window.__e2eFrames;"); return f >= 3 && f; },
-        cfg.timeouts.videoMs, 250, ">=3 frames");
-      log("video", "PASS", `frames=${n}`);
-    } catch (e) { log("video", "FAIL", e.message); }
+      // Live = >=3 frames, >=3 distinct payloads, >=2 luma samples, luma not flat black.
+      const st = await waitFor(async () => { const s = await wd.execute("return window.__e2eV;"); return s.frames >= 3 && s.distinct >= 3 && s.luma.length >= 2 && s; },
+        cfg.timeouts.videoMs, 250, ">=3 distinct frames with luma");
+      const lit = st.luma.filter((x) => x !== null);
+      const d = `frames=${st.frames} distinct=${st.distinct} ${st.fmt} ${st.w}x${st.h} bytes=${st.bytes} luma=[${lit.join(",")}]${st.err ? " err=" + st.err : ""}`;
+      log("video", Math.max(...lit) > 10 && !st.err ? "PASS" : "FAIL", d);
+    } catch (e) { const s = await wd.execute("return window.__e2eV;").catch(() => null); log("video", "FAIL", `${e.message} state=${JSON.stringify(s)}`); }
   }
 
   // PTZ: a real pan drive (not a stop: bytes 7-8 != "03 03") must reach the mock while the axis is held,
