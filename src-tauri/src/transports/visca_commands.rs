@@ -1,17 +1,17 @@
-/// VISCA command byte builders.
-///
-/// Produces raw VISCA byte sequences (starting with `0x81`, ending with `0xFF`)
-/// suitable for both UDP (with payload framing) and Serial transports.
-///
-/// ## Speed Ranges (VISCA Spec)
-/// - Pan speed: `0x01` – `0x18` (1–24)
-/// - Tilt speed: `0x01` – `0x14` (1–20)
-/// - Zoom speed: `0x00` – `0x07` (0–7)
-///
-/// ## Direction Nibbles (Pan/Tilt Drive)
-/// Low nibble of direction byte:
-/// - Pan: `1` = left, `2` = right, `3` = stop
-/// - Tilt: `1` = up, `2` = down, `3` = stop
+//! VISCA command byte builders.
+//!
+//! Produces raw VISCA byte sequences (starting with `0x81`, ending with `0xFF`)
+//! suitable for both UDP (with payload framing) and Serial transports.
+//!
+//! ## Speed Ranges (VISCA Spec)
+//! - Pan speed: `0x01` – `0x18` (1–24)
+//! - Tilt speed: `0x01` – `0x14` (1–20)
+//! - Zoom speed: `0x00` – `0x07` (0–7)
+//!
+//! ## Direction Nibbles (Pan/Tilt Drive)
+//! Low nibble of direction byte:
+//! - Pan: `1` = left, `2` = right, `3` = stop
+//! - Tilt: `1` = up, `2` = down, `3` = stop
 
 /// Scale a [0, 1] speed factor to a VISCA pan speed byte [1, 24].
 fn scale_pan_speed(speed: f64) -> u8 {
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn test_scale_pan_speed_half() {
         let s = scale_pan_speed(0.5);
-        assert!(s >= 1 && s <= 24);
+        assert!((1..=24).contains(&s));
     }
 
     #[test]

@@ -10,7 +10,6 @@ use serde::Serialize;
 use tauri::AppHandle;
 #[cfg(not(target_os = "windows"))]
 use tauri::Emitter;
-use tracing;
 
 #[cfg(not(target_os = "windows"))]
 use crate::events;
@@ -90,7 +89,7 @@ impl InputService {
         _active_profiles: Arc<RwLock<HashMap<String, ControllerProfile>>>,
         _configured_names: Arc<RwLock<HashSet<String>>>,
         joystick_values: Arc<RwLock<JoystickValues>>,
-        button_action_service: std::sync::Arc<crate::services::button_action_service::ButtonActionService>,
+        _button_action_service: std::sync::Arc<crate::services::button_action_service::ButtonActionService>,
     ) {
         if self.started.swap(true, Ordering::SeqCst) {
             tracing::debug!("InputService: start ignored (already started)");
@@ -108,11 +107,10 @@ impl InputService {
                 joystick_values.clone(),
                 self.controllers.clone(),
                 self.vendor_profiles_dirty.clone(),
-                button_action_service,
+                _button_action_service,
             );
             *self.raw_poller.lock().unwrap() = Some(raw_poller);
             tracing::info!("InputService: HidPoller started (Windows)");
-            return;
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -381,12 +379,11 @@ impl InputService {
         }
         #[cfg(target_os = "windows")]
         {
-            return self
-                .raw_poller
+            self.raw_poller
                 .lock()
                 .ok()
                 .map(|g| g.is_some())
-                .unwrap_or(false);
+                .unwrap_or(false)
         }
         #[cfg(not(target_os = "windows"))]
         {

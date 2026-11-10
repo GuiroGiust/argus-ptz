@@ -4,7 +4,7 @@
 //! Other OS: compile-time stub returning a clear error.
 
 use async_trait::async_trait;
-use tracing::{debug, info, warn};
+use tracing::info;
 
 use crate::models::{AppError, ControlConnectionSettings, UvcSettings};
 use crate::transports::traits::{CameraTransport, TransportResult};
@@ -226,7 +226,7 @@ mod backend {
             v.clamp(self.min, self.max)
         }
 
-        fn from_norm(&self, norm: f64) -> i32 {
+        fn denorm(&self, norm: f64) -> i32 {
             let n = norm.clamp(-1.0, 1.0);
             let t = (n + 1.0) * 0.5;
             let v = self.min as f64 + t * self.span() as f64;
@@ -457,10 +457,10 @@ mod backend {
                     let next = r.clamp(cur + relative_delta(&r, pan, speed));
                     if next != cur {
                         set_value(ctrl, CameraControl_Pan.0, next)?;
-                        debug!(cur, next, "UVC pan adjusted");
+                        tracing::debug!(cur, next, "UVC pan adjusted");
                     }
                 } else {
-                    warn!("UVC pan not supported on this device");
+                    tracing::warn!("UVC pan not supported on this device");
                 }
             }
             if tilt.abs() >= 0.01 {
@@ -470,10 +470,10 @@ mod backend {
                     let next = r.clamp(cur + relative_delta(&r, tilt, speed));
                     if next != cur {
                         set_value(ctrl, CameraControl_Tilt.0, next)?;
-                        debug!(cur, next, "UVC tilt adjusted");
+                        tracing::debug!(cur, next, "UVC tilt adjusted");
                     }
                 } else {
-                    warn!("UVC tilt not supported on this device");
+                    tracing::warn!("UVC tilt not supported on this device");
                 }
             }
             Ok(())
@@ -494,7 +494,7 @@ mod backend {
             let next = r.clamp(cur + relative_delta(&r, zoom, speed));
             if next != cur {
                 set_value(ctrl, CameraControl_Zoom.0, next)?;
-                debug!(cur, next, "UVC zoom adjusted");
+                tracing::debug!(cur, next, "UVC zoom adjusted");
             }
             Ok(())
         })
@@ -508,10 +508,10 @@ mod backend {
     ) -> TransportResult<()> {
         with_control(device_name, device_index, |ctrl, caps, _| unsafe {
             if let Some(r) = caps.pan {
-                set_value(ctrl, CameraControl_Pan.0, r.from_norm(pan))?;
+                set_value(ctrl, CameraControl_Pan.0, r.denorm(pan))?;
             }
             if let Some(r) = caps.tilt {
-                set_value(ctrl, CameraControl_Tilt.0, r.from_norm(tilt))?;
+                set_value(ctrl, CameraControl_Tilt.0, r.denorm(tilt))?;
             }
             if caps.pan.is_none() && caps.tilt.is_none() {
                 return Err(AppError::Internal(
@@ -531,7 +531,7 @@ mod backend {
             let r = caps.zoom.ok_or_else(|| {
                 AppError::Internal("UVC zoom absolute not supported".into())
             })?;
-            set_value(ctrl, CameraControl_Zoom.0, r.from_norm(zoom))?;
+            set_value(ctrl, CameraControl_Zoom.0, r.denorm(zoom))?;
             Ok(())
         })
     }
@@ -596,6 +596,7 @@ mod backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::CameraProtocol;
 
     #[tokio::test]
     async fn raw_commands_rejected() {
@@ -620,7 +621,3 @@ mod tests {
         assert_eq!(merged.uvc_device_index, 2);
     }
 }
-
-// Re-export CameraProtocol for tests module convenience
-#[cfg(test)]
-use crate::models::CameraProtocol;

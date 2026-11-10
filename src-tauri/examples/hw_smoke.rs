@@ -409,8 +409,8 @@ fn print_report(checks: &[Check]) {
     println!();
     println!("=== HW SMOKE REPORT ===");
     println!(
-        "{:<42} {:<6} {}",
-        "CHECK", "RESULT", "DETAIL"
+        "{:<42} {:<6} DETAIL",
+        "CHECK", "RESULT"
     );
     println!("{}", "-".repeat(100));
     for c in checks {

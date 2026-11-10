@@ -99,21 +99,11 @@ impl Default for CameraPreset {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VideoConnectionSettings {
     pub protocol: String,
     pub source_name: String,
     pub url: String,
-}
-
-impl Default for VideoConnectionSettings {
-    fn default() -> Self {
-        Self {
-            protocol: String::new(),
-            source_name: String::new(),
-            url: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,21 +237,11 @@ impl Default for ControllerProfile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ButtonMapping {
     pub action: String,
     pub primary_button: String,
     pub secondary_button: Option<String>,
-}
-
-impl Default for ButtonMapping {
-    fn default() -> Self {
-        Self {
-            action: String::new(),
-            primary_button: String::new(),
-            secondary_button: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,25 +298,13 @@ impl Default for JoystickValues {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DiscoveredDevice {
     pub id: String,
     pub name: String,
     pub protocol: CameraProtocol,
     pub address: String,
     pub port: Option<u16>,
-}
-
-impl Default for DiscoveredDevice {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            protocol: CameraProtocol::default(),
-            address: String::new(),
-            port: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,7 +400,7 @@ pub struct ByteDelta {
     pub is_active: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ControllerInfo {
     pub display_name: String,
     pub id: String,
@@ -445,36 +413,11 @@ pub struct ControllerInfo {
     pub button_byte_offsets: Vec<usize>,
 }
 
-impl Default for ControllerInfo {
-    fn default() -> Self {
-        Self {
-            display_name: String::new(),
-            id: String::new(),
-            controller_type: String::new(),
-            available_axes: Vec::new(),
-            button_count: 0,
-            axes: Vec::new(),
-            has_vendor_profile: false,
-            button_byte_offsets: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VideoSourceConfig {
     pub protocol: String,
     pub source_name: String,
     pub url: String,
-}
-
-impl Default for VideoSourceConfig {
-    fn default() -> Self {
-        Self {
-            protocol: String::new(),
-            source_name: String::new(),
-            url: String::new(),
-        }
-    }
 }
 
 // ── Error Types ──

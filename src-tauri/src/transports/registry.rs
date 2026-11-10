@@ -7,8 +7,12 @@ use crate::models::{AppError, CameraProtocol, ControlConnectionSettings};
 
 use super::traits::{CameraTransport, TransportResult};
 
+/// Boxed future a transport factory returns.
+pub type TransportFuture =
+    Pin<Box<dyn Future<Output = TransportResult<Box<dyn CameraTransport>>> + Send>>;
+
 pub type TransportFactory = Arc<
-    dyn Fn(ControlConnectionSettings) -> Pin<Box<dyn Future<Output = TransportResult<Box<dyn CameraTransport>>> + Send>>
+    dyn Fn(ControlConnectionSettings) -> TransportFuture
         + Send
         + Sync,
 >;
@@ -110,7 +114,7 @@ mod tests {
 
     fn mock_factory(
         _settings: ControlConnectionSettings,
-    ) -> Pin<Box<dyn Future<Output = TransportResult<Box<dyn CameraTransport>>> + Send>> {
+    ) -> TransportFuture {
         Box::pin(async { Ok(Box::new(MockTransport) as Box<dyn CameraTransport>) })
     }
 

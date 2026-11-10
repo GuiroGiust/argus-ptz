@@ -2,7 +2,6 @@
 //! Windows DirectShow; dual-open via `uvc_device_gate`.
 
 use serde::{Deserialize, Serialize};
-use tracing::debug;
 
 use crate::models::AppError;
 
@@ -342,7 +341,7 @@ mod backend {
             }
         }
 
-        debug!(device = %friendly, n = props.len(), "UVC image caps");
+        tracing::debug!(device = %friendly, n = props.len(), "UVC image caps");
         Ok(UvcImageCaps {
             device_name: friendly,
             props,

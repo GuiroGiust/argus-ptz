@@ -1,7 +1,10 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+#[cfg(test)]
 use crate::models::AppError;
 
 use super::frame::{FramePacket, RingBuffer1};
@@ -49,10 +52,6 @@ impl VideoManager {
         self.sessions.remove(camera_id)
     }
 
-    pub fn get(&self, camera_id: &str) -> Option<&VideoSession> {
-        self.sessions.get(camera_id)
-    }
-
     pub fn get_mut(&mut self, camera_id: &str) -> Option<&mut VideoSession> {
         self.sessions.get_mut(camera_id)
     }
@@ -61,10 +60,12 @@ impl VideoManager {
         self.sessions.contains_key(camera_id)
     }
 
+    #[cfg(test)]
     pub fn session_count(&self) -> usize {
         self.sessions.len()
     }
 
+    #[cfg(test)]
     pub fn start_session(&mut self, camera_id: &str) -> Result<(), AppError> {
         let session = self
             .sessions
@@ -73,6 +74,7 @@ impl VideoManager {
         session.source.start()
     }
 
+    #[cfg(test)]
     pub fn stop_session(&mut self, camera_id: &str) -> Result<(), AppError> {
         let session = self
             .sessions
@@ -80,21 +82,6 @@ impl VideoManager {
             .ok_or_else(|| AppError::CameraNotFound(camera_id.to_string()))?;
         session.cancel.store(true, Ordering::SeqCst);
         session.source.stop()
-    }
-
-    /// Push a frame into a session's ring buffer. Called from the capture thread.
-    pub fn push_frame(&self, camera_id: &str, packet: FramePacket) {
-        // We hold the manager lock briefly to look up the ring buffer Arc,
-        // then release before pushing so the capture thread never stalls.
-        // For now, push directly via get — 1.2 may add Arc<RingBuffer1> lookup.
-        if let Some(session) = self.sessions.get(camera_id) {
-            session.latest.push(packet);
-        }
-    }
-
-    /// Take the latest frame from a session (consumer side).
-    pub fn take_latest(&self, camera_id: &str) -> Option<FramePacket> {
-        self.sessions.get(camera_id).and_then(|s| s.latest.take())
     }
 }
 

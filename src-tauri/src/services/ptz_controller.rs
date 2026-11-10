@@ -262,11 +262,10 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let manual = state
+            let manual = *state
                 .manual_ptz_override
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+                .unwrap_or_else(|e| e.into_inner());
             let ui_speed_scale = state
                 .ui_ptz_speed_scale
                 .read()
@@ -325,12 +324,10 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
             .unwrap_or(true);
 
         if needs_recreate {
-            let transport_registry = {
-                let state_ref = app_handle.state::<AppState>();
-                let reg = state_ref.transport_registry.clone();
-                drop(state_ref);
-                reg
-            };
+            let transport_registry = app_handle
+                .state::<AppState>()
+                .transport_registry
+                .clone();
             let mut control = camera.control.clone().with_uvc_identity(&camera.uvc);
             if control.port == 0 {
                 control.port = match control.protocol {

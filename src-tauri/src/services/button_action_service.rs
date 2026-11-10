@@ -72,9 +72,7 @@ impl ButtonActionService {
                 if !is_fireable(&m.action) {
                     return None;
                 }
-                let Some(ref sec) = m.secondary_button else {
-                    return None;
-                };
+                let sec = m.secondary_button.as_ref()?;
                 if sec.trim().is_empty() {
                     return None;
                 }

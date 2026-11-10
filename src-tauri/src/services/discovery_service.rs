@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
-use tracing;
 
 use crate::events;
 use crate::models::{CameraProtocol, DiscoveredDevice};
@@ -64,7 +63,7 @@ impl DiscoveryService {
                 match format!("{BROADCAST_ADDR}:{VISCA_PORT}")
                     .to_socket_addrs()
                     .and_then(|mut addrs| addrs.next().ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::Other, "no address resolved")
+                        std::io::Error::other("no address resolved")
                     })) {
                     Ok(addr) => Some(addr),
                     Err(e) => {

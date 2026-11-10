@@ -52,7 +52,9 @@ pub fn evaluate_bezier(t: f64, bezier: &BezierParams) -> f64 {
 
 fn is_monotonic(bezier: &BezierParams) -> bool {
     let mid_x = (bezier.x1 + bezier.x2) / 2.0;
-    mid_x >= 0.0 && mid_x <= 1.0 && bezier.x1 >= 0.0 && bezier.x1 <= 1.0 && bezier.x2 >= 0.0 && bezier.x2 <= 1.0
+    (0.0..=1.0).contains(&mid_x)
+        && (0.0..=1.0).contains(&bezier.x1)
+        && (0.0..=1.0).contains(&bezier.x2)
 }
 
 #[cfg(test)]

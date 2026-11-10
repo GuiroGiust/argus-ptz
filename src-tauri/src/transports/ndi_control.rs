@@ -2,7 +2,7 @@
 //! Falls back to a short-lived receiver when video is not open.
 
 use async_trait::async_trait;
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::models::{AppError, ControlConnectionSettings};
 use crate::transports::traits::{CameraTransport, TransportResult};
@@ -99,7 +99,7 @@ impl CameraTransport for NdiControlTransport {
                     if pan.abs() < 0.01 && tilt.abs() < 0.01 {
                         return recv.ptz_pan_tilt_speed(0.0, 0.0);
                     }
-                    debug!(pan, tilt, "NDI PTZ pan/tilt speed");
+                    tracing::debug!(pan, tilt, "NDI PTZ pan/tilt speed");
                     recv.ptz_pan_tilt_speed(pan as f32, tilt as f32)
                 })
             }

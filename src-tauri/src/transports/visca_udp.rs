@@ -127,17 +127,12 @@ impl ViscaUdpTransport {
     /// Drain stale datagrams so inquiry reply is current.
     async fn drain_rx(&self) {
         let mut buf = [0u8; 256];
-        loop {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(5),
-                self.socket.recv(&mut buf),
-            )
-            .await
-            {
-                Ok(Ok(_)) => continue,
-                _ => break,
-            }
-        }
+        while let Ok(Ok(_)) = tokio::time::timeout(
+            std::time::Duration::from_millis(5),
+            self.socket.recv(&mut buf),
+        )
+        .await
+        {}
     }
 }
 

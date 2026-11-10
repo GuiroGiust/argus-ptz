@@ -109,13 +109,15 @@ struct NdiPtzApi {
     zoom_speed: FnRecvPtzZoomSpeed,
     pan_tilt: FnRecvPtzPanTilt,
     zoom: FnRecvPtzZoom,
-    recall_preset: FnRecvPtzRecallPreset,
+    // Resolved so the PTZ API loads exactly as before; no caller yet.
+    _recall_preset: FnRecvPtzRecallPreset,
 }
 
 struct NdiApi {
     _lib: Library,
     initialize: FnInitialize,
-    destroy: FnDestroy,
+    // Required export (load still fails without it); never called.
+    _destroy: FnDestroy,
     find_create_v2: FnFindCreateV2,
     find_destroy: FnFindDestroy,
     find_wait: FnFindWait,
@@ -219,14 +221,14 @@ unsafe fn load_from_path(path: &Path) -> Result<NdiApi, String> {
             zoom_speed: *zoom_speed,
             pan_tilt: *pan_tilt,
             zoom: *zoom,
-            recall_preset: *recall_preset,
+            _recall_preset: *recall_preset,
         })
     })();
 
     // Copy function pointers out of Symbol (valid while Library lives).
     let api = NdiApi {
         initialize: *initialize,
-        destroy: *destroy,
+        _destroy: *destroy,
         find_create_v2: *find_create_v2,
         find_destroy: *find_destroy,
         find_wait: *find_wait,
@@ -414,18 +416,6 @@ impl NdiReceiver {
             Ok(())
         } else {
             Err(AppError::Internal("NDI PTZ absolute zoom rejected".into()))
-        }
-    }
-
-    pub fn ptz_recall_preset(&self, preset_no: i32, speed: f32) -> Result<(), AppError> {
-        let ptz = self.api.ptz.as_ref().ok_or_else(|| {
-            AppError::Internal("NDI Runtime has no PTZ exports".into())
-        })?;
-        let ok = unsafe { (ptz.recall_preset)(self.recv, preset_no, speed) };
-        if ok {
-            Ok(())
-        } else {
-            Err(AppError::Internal("NDI PTZ preset recall rejected".into()))
         }
     }
 }

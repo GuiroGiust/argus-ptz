@@ -4,6 +4,8 @@ use crate::models::AppError;
 
 pub type TransportResult<T> = Result<T, AppError>;
 
+// False positive: async_trait adds a bare #[must_use] to the boxed-future methods it generates.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait CameraTransport: Send + Sync + std::fmt::Debug {
     async fn send_async(&self, command: Vec<u8>, delay_ms: u64) -> TransportResult<()>;

@@ -756,7 +756,7 @@ impl CameraTransport for ObsbotOscTransport {
         // If focus encodes a Tiny preset slot (1–8), use hardware TriggerPreset.
         // UI/controller "Preset Load N" prefers this path via apply_controller_action;
         // this branch supports callers that pack slot into focus.
-        if focus >= 1.0 && focus <= 8.0 && focus.fract().abs() < f64::EPSILON {
+        if (1.0..=8.0).contains(&focus) && focus.fract().abs() < f64::EPSILON {
             let slot = (focus as i32) - 1;
             return self.trigger_preset_slot(slot).await;
         }
