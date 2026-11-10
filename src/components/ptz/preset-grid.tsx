@@ -191,15 +191,15 @@ export function PresetGrid({ compact = false, fillHeight = false }: PresetGridPr
         }`}
     >
       {/* Header */}
-      <div className="shrink-0 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1 min-w-0">
+      <div className="shrink-0 flex flex-wrap items-center gap-1 min-w-0">
         <h3
-          className={`font-semibold text-content-primary justify-self-start truncate ${compact ? "text-[11px]" : "text-sm"
+          className={`font-semibold text-content-primary truncate min-w-0 ${compact ? "text-[11px]" : "text-sm"
             }`}
         >
           Presets
         </h3>
 
-        <div className="justify-self-center flex flex-wrap items-center justify-center gap-1 max-w-full">
+        <div className="flex flex-wrap items-center gap-1 min-w-0 flex-1">
           {canControl && (
             <>
               <span
@@ -230,7 +230,7 @@ export function PresetGrid({ compact = false, fillHeight = false }: PresetGridPr
           )}
         </div>
 
-        <div className="justify-self-end flex rounded border border-border overflow-hidden text-[9px] shrink-0">
+        <div className="flex rounded border border-border overflow-hidden text-[9px] shrink-0">
           <button
             type="button"
             className={`px-2 py-0.5 ${mode === "recall"
