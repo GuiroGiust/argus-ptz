@@ -6,6 +6,7 @@ pub mod ndi_registry;
 pub mod ndi_source;
 pub mod rtmp_stub;
 pub mod scale;
+pub mod shared_buffer;
 pub mod traits;
 pub mod uvc_device_gate;
 pub mod uvc_resolve;

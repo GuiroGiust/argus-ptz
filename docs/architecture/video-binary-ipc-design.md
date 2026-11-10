@@ -1,9 +1,9 @@
 # Video Frame Binary IPC — Design (TODO-Tauri-IPC-binary)
 
-**Status:** **Option B implemented** (packed `Channel<Vec<u8>>`, 2026-07-17)  
+**Status:** **Option B implemented** (packed AFPk). **L3a (2026-10-28):** Windows posts that same AFPk blob through WebView2 SharedBuffer; `Channel<Vec<u8>>` stays the fallback. Not WebCodecs.  
 **Epic:** EPIC-004 residual / post-MVP  
 **Created:** 2026-07-16  
-**Last Updated:** 2026-07-17  
+**Last Updated:** 2026-10-28  
 **Skills:** Real-time Video Engineer · Tauri Rust Architect  
 **Related:** `design-decisions-epic-004.md` §1 · `SPECIFICATION-TAURI.md` §5.1 · residual `004-4.6` (base64 interim shipped)
 

@@ -337,14 +337,14 @@ impl TransportRegistry {
 
 ### 5.1 Preferred Transport (Priority Order)
 
-1. **Tauri IPC Channel (`tauri::ipc::Channel<Vec<u8>>`)** — **Primary recommended approach for multi-camera support.** Rust pushes raw `Vec<u8>` (NV12/YUV) or pre-compressed JPEG via `tauri::ipc::Channel`. Zero base64 overhead, no JSON bloat. Start here — it handles multiple cameras with minimal overhead and is the easiest path to production quality.
-2. **WebCodecs API + shared memory** — progressive upgrade. Rust feeds raw frames via named pipe/shared memory. React decodes with `VideoDecoder`, renders to `<canvas>`. Hardware-accelerated.
+1. **WebView2 SharedBuffer AFPk (Windows, L3a) with Channel fallback.** Packed AFPk (`FramePacket::to_binary_wire`, magic `AFPk`) is the live frame. On Windows, when WebView2 Runtime is **111+** (SDK **1.0.1661.34+**), the forwarder runs on the UI thread via `WebviewWindow::with_webview`: `environment()` QI `ICoreWebView2Environment12::CreateSharedBuffer`, copy the AFPk bytes, `controller().CoreWebView2()` QI `ICoreWebView2_17::PostSharedBufferToScript(READ_ONLY, {"cam","seq"})`, then host `Close()`. wry has no SharedBuffer API; this is the controller QI path. The page listens for `chrome.webview` `sharedbufferreceived`, `getBuffer()` feeds the existing `parseBinaryFrame` / ImageBitmap path (one JPEG decode in flight), and **`releaseBuffer` runs after that decode settles**. One-shot post-then-Close per frame (script holds at most the in-flight decode; dropped frames release immediately). QI failure, a missing main window, non-Windows, or `ARGUS_SHARED_BUFFER=0|off|false|no|channel` keeps **`Channel<Vec<u8>>` raw AFPk**. ImageBitmap still decodes its own copy — this removes the IPC byte copy only.
+2. **WebCodecs API + shared memory** — progressive upgrade, not this slice. Rust would feed raw frames via named pipe/shared memory. React would decode with `VideoDecoder`.
 3. **getUserMedia** — single-camera preview only. Browser's native API. Useful for testing without Rust video pipeline.
-4. **JPEG base64 over Tauri Channel DTO** — **as-built interim** (`FramePacketDto.data_b64`, residual 004-4.6). Acceptable until multi-cam budgets fail; then follow [video-binary-ipc-design.md](./docs/architecture/video-binary-ipc-design.md) (TODO-Tauri-IPC-binary). Thumbnails may remain low-rate JPEG.
+4. **JPEG base64 over Tauri Channel DTO** — legacy (`FramePacketDto.data_b64`). Not the live hot path. See [video-binary-ipc-design.md](./docs/architecture/video-binary-ipc-design.md).
 
 ### 5.2 Frame Handling Rules
 
-- Exactly **one pending frame** per camera (ring buffer of size 1). New frame overwrites old.
+- Exactly **one pending frame** per camera (ring buffer of size 1). New frame overwrites old. The Windows shared-buffer path is one-shot (create, post, host `Close()`), not a second queued ring; the script releases any frame it does not decode.
 - Frontend `requestAnimationFrame` loop reads latest frame data, draws to `<canvas>` via `CanvasRenderingContext2D.putImageData()`. No per-frame React re-renders.
 - **Active camera:** full configured resolution (max 1920×1080).
 - **Grid cameras:** resolution proportional to cell size, clamped to [320×180, 960×540]. Rust downscales before IPC send.

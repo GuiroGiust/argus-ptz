@@ -2,6 +2,14 @@
 
 **Updated:** 2026-10-28
 
+## L3a WebView2 SharedBuffer AFPk
+
+Windows live frames (and the settings preview) post one packed AFPk buffer via `ICoreWebView2Environment12::CreateSharedBuffer` + `ICoreWebView2_17::PostSharedBufferToScript(READ_ONLY)`, then the host `Close()`s. The page handles `sharedbufferreceived`, keeps the L0a one-in-flight ImageBitmap cap, and calls `releaseBuffer` after that decode settles. QI failure, non-Windows, or `ARGUS_SHARED_BUFFER=0|off|false|no|channel` keeps `Channel<Vec<u8>>` raw AFPk. ImageBitmap still copies; this is not a WebCodecs path.
+
+### Remeasure (operator, release build)
+
+This agent cannot sample WebView2 private bytes. On the same machine as the ~89 MiB/cam private baseline, restart between runs and stamp **idle → 1 live → 2 live** (tree WS and main private). Pass if private bytes do not climb while a camera stays live and the per-camera main-private delta drops versus ~89 MiB. Compare with `ARGUS_SHARED_BUFFER=channel` if the shared-buffer path is on. A miss does not block the Channel fallback.
+
 ## B-035 second UVC camera (1080p60)
 
 On the GD-NITRO5, OBSBOT at **1080p60** plus a second camera fails with `0xC00D3704`. The same pair at **1080p30** works. Additional UVC captures now cap at 30 fps and the high-rate camera is asked to reopen at 30. A lone camera can still open at 60. See `docs/bugs/bug_B-035.md`.
@@ -16,7 +24,7 @@ On the GD-NITRO5, OBSBOT at **1080p60** plus a second camera fails with `0xC00D3
 | Memory tooling | Tree WS includes WebView2 children |
 | **004-4.8 samples** | Idle 443 / 1-cam 503 / 2-cam 610 MiB tree — **FAIL** vs &lt;250 |
 | Grid multi-tile res | **≤640×360 Live** |
-| Binary frame IPC | **AFPk packed Channel&lt;Vec&lt;u8&gt;&gt;** (no base64 hot path) |
+| Binary frame IPC | **L3a SharedBuffer AFPk** (Windows) + **Channel raw AFPk** fallback |
 | HidPoller empty spam | **trace** (no more 2s info spam) |
 
 ## Memory samples (operator)

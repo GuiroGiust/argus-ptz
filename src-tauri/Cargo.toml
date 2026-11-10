@@ -55,6 +55,8 @@ gilrs = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 hidapi = "2"
+# Same crate Tauri 2.11 / wry 0.55 link, so SharedBuffer QI matches their COM types.
+webview2-com = "=0.38.2"
 winapi = { version = "0.3", features = ["playsoundapi"] }
 windows = { version = "0.61", features = [
     "Foundation_Collections",
