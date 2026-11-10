@@ -1,5 +1,6 @@
 // UI-driven smoke (WIN-E2E-2): every step goes through real DOM clicks/typing/pointer drags via WebDriver.
 // Steps: launch -> discover+add (Settings form) -> select/connect (Cameras tile) -> video (Live dot + canvas frames)
+//        (PR8-LIT) preset_recall: save preset at pan A via grid, move to B, recall via tile, UVC readback back at A (tol 1).
 //        -> ptz (joystick drag -> mock VISCA drive + stop) -> real_ptz (control=UVC on the real cam, small pan + return).
 // Exit: 0 PASS, 1 FAIL, 3 BLOCKED. No __TAURI_INTERNALS__.invoke calls.
 import fs from "node:fs";
@@ -112,11 +113,34 @@ const hexOf = (l) => JSON.parse(l).hex;
 const isDrive = (h) => h.startsWith("81 01 06 01") && !h.endsWith("03 03 ff");
 const isStop = (h) => h.startsWith("81 01 06 01") && h.endsWith("03 03 ff");
 // App stdout (attach mode) carries uvc_control debug lines: "UVC pan adjusted cur=X next=Y".
+// Lazy \W*? so "next=-1" parses as -1 (greedy \W+ ate the minus sign and read it as +1).
 const appLines = () => (process.env.E2E_APP_LOG && fs.existsSync(process.env.E2E_APP_LOG)
   ? fs.readFileSync(process.env.E2E_APP_LOG, "utf8").replace(/\x1b\[[0-9;]*m/g, "").split("\n") : []);
-const uvcPan = (from) => appLines().slice(from).map((l) => { const m = l.match(/UVC pan adjusted.*?cur\W+(-?\d+).*?next\W+(-?\d+)/) || l.match(/cur\W+(-?\d+).*?next\W+(-?\d+).*UVC pan adjusted/);
+const uvcPan = (from) => appLines().slice(from).map((l) => { const m = l.match(/UVC pan adjusted.*?cur\W*?(-?\d+).*?next\W*?(-?\d+)/) || l.match(/cur\W*?(-?\d+).*?next\W*?(-?\d+).*UVC pan adjusted/);
   return m && { cur: Number(m[1]), next: Number(m[2]), t: Date.parse(l.trim().split(/\s+/)[0]) }; })
   .filter(Boolean);
+// Generic UVC axis readback ("UVC pan|tilt adjusted cur=X next=Y") and xy joystick tap (tilt = vertical drag).
+const uvcAxis = (axis, from) => appLines().slice(from).map((l) => { const m = l.match(new RegExp(`UVC ${axis} adjusted.*?cur\\W*?(-?\\d+).*?next\\W*?(-?\\d+)`));
+  return m && { cur: Number(m[1]), next: Number(m[2]) }; }).filter(Boolean);
+async function tap(fx, fy, ms) {
+  const j = await waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick");
+  const dx = Math.round(j.size * fx), dy = Math.round(j.size * fy);
+  await wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [
+    { type: "pointerMove", origin: "viewport", x: j.x, y: j.y, duration: 0 }, { type: "pointerDown", button: 0 },
+    { type: "pointerMove", origin: "viewport", x: j.x + dx, y: j.y + dy, duration: 100 }, { type: "pause", duration: 120 },
+    { type: "pointerMove", origin: "viewport", x: j.x + dx + Math.sign(dx), y: j.y + dy + Math.sign(dy), duration: 0 }] }]);
+  await sleep(ms); await stickUp(); await sleep(1500);
+}
+// Closed-loop return of one axis to target on the app's own readback (tapDir(+1) raises the value).
+async function restoreAxis(axis, from, target, tapDir) {
+  let ev = uvcAxis(axis, from), taps = 0;
+  while (ev.length && target !== null && ev.at(-1).next !== target && taps < 15) {
+    const cur = ev.at(-1).next, dist = Math.abs(cur - target);
+    await tapDir(cur > target ? -1 : 1, dist > 2 ? Math.min(2000, 120 * dist) : 60); taps++;
+    ev = uvcAxis(axis, from);
+  }
+  return { final: ev.length ? ev.at(-1).next : null, taps };
+}
 const statusOk = () => wd.execute(`return [...document.querySelectorAll('span')].some(s=>/· (Connected|Streaming)/.test(s.innerText));`);
 
 try {
@@ -264,6 +288,53 @@ try {
       else if (qFinal !== qStart) log("quick_drag_uvc", "FAIL", `not returned exactly; ${qd}`);
       else log("quick_drag_uvc", "PASS", qd);
     } catch (e) { log("quick_drag_uvc", "FAIL", e.message); }
+
+    // ── PR8-LIT: preset recall via UI on the real OBSBOT (UVC). Path: preset-grid -> recall_preset ->
+    // recall_preset_with_offset. Save at pan A, move to pan B, recall, app UVC readback must return to A (tol 1).
+    // Recall is absolute (pan AND tilt), so tilt is read first and both axes are restored to start afterwards.
+    try {
+      const PN = "E2E Preset A";
+      const mk = appLines().length;
+      const evAll = () => uvcAxis("pan", 0), evT = (f) => uvcAxis("tilt", f);
+      // read tilt start with one tilt tap, then put it back
+      const tm = appLines().length; await tap(0, -0.25, 60);
+      const tiltEv0 = evT(tm); const tilt0 = tiltEv0.length ? tiltEv0[0].cur : null;
+      const tiltR = await restoreAxis("tilt", tm, tilt0, (s, ms) => tap(0, -0.25 * s, ms));
+      const pan0 = startPos; // real_ptz start pan (app readback); restored at the end
+      // A must be well away from the start/centre, so a recall to centre can't pass by coincidence.
+      const ma = appLines().length; await hold(0.25, Number(process.env.E2E_PRESET_A_HOLD_MS || 1500));
+      const evA = uvcAxis("pan", ma); const panA = evA.length ? evA.at(-1).next : null;
+      if (panA !== null && pan0 !== null && Math.abs(panA - pan0) < 5) throw new Error(`pan A too close to start: start=${pan0} A=${panA}`);
+      if (panA === null || tilt0 === null) { log("preset_recall", "BLOCKED", `no UVC readback: panA=${panA} tilt0=${tilt0}`); throw null; }
+      // save at A through the preset grid add form
+      await typeInto(`return document.querySelector('input[aria-label="New preset name"]');`, PN, "preset name input");
+      await click(...byText("button", "+ Add"), "+ Add preset");
+      await waitFor(() => wd.execute(`return !!document.querySelector('button[title="Recall ${PN}"]');`), cfg.timeouts.uiMs, 200, "preset tile (Go mode)");
+      const saveErr = await ptzError();
+      // move to B
+      const mb = appLines().length; await hold(0.25, 400);
+      const evB = uvcAxis("pan", mb); const panB = evB.length ? evB.at(-1).next : null;
+      if (panB === null || Math.abs(panB - panA) <= 1) throw new Error(`move to B too small: A=${panA} B=${panB}`);
+      // recall via UI tile
+      const mr = appLines().length;
+      await click(`return document.querySelector('button[title="Recall ${PN}"]:not([disabled])');`, [], "recall tile");
+      await sleep(2500);
+      const recallErr = await ptzError();
+      // app readback after recall: one small tap; its first cur is the post-recall pan
+      const mt = appLines().length; await hold(0.25, 60);
+      const evR = uvcAxis("pan", mt); const panRecalled = evR.length ? evR[0].cur : null;
+      const pl = appLines().slice(mk).filter((l) => /save_preset|preset recall|recall_preset|Preset \d+ not found|TransportError/i.test(l)).map((l) => l.trim().replace(/^\S+\s+/, "")).slice(0, 6);
+      // restore pan to the real_ptz start, tilt to tilt0
+      const panR = await restoreAxis("pan", mt, pan0, (s, ms) => hold(0.25 * s, ms));
+      const tm2 = appLines().length; await tap(0, -0.25, 60);
+      const tiltNow = evT(tm2).length ? evT(tm2)[0].cur : null;
+      const tiltR2 = await restoreAxis("tilt", tm2, tilt0, (s, ms) => tap(0, -0.25 * s, ms));
+      const d = `start=${pan0} A=${panA} B=${panB} recalled=${panRecalled} tol=1 | tilt start=${tilt0} afterRecall=${tiltNow} | restore pan->${panR.final} (${panR.taps} taps) tilt->${tiltR2.final} (${tiltR.taps}+${tiltR2.taps} taps)${saveErr ? " saveErr=" + saveErr : ""}${recallErr ? " recallErr=" + recallErr : ""} | app.log: ${pl.join(" || ")}`;
+      fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/preset-recall.json`, JSON.stringify({ pan0, panA, panB, panRecalled, tilt0, tiltNow, panR, tiltR2, log: appLines().slice(mk).filter((l) => /preset|recall/i.test(l)) }));
+      const ok = panRecalled !== null && Math.abs(panRecalled - panA) <= 1 && !recallErr;
+      log("preset_recall", ok ? "PASS" : "FAIL", d);
+      if (panR.final !== pan0 || tiltR2.final !== tilt0) log("restore_pose", "FAIL", `camera not restored: pan ${panR.final}/${pan0} tilt ${tiltR2.final}/${tilt0}`);
+    } catch (e) { if (e) log("preset_recall", "FAIL", e.message); }
   } catch (e) { if (e) log("real_ptz", "FAIL", e.message); }
 } catch (e) {
   log("error", "FAIL", e.message);

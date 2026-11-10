@@ -6,7 +6,7 @@ param([Parameter(Mandatory)][string]$App, [Parameter(Mandatory)][string]$NativeD
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot; New-Item -ItemType Directory -Force $LogDir | Out-Null
 # UVC pan/tilt debug lines (cur/next) are the real-camera position evidence.
-if (-not $env:RUST_LOG) { $env:RUST_LOG = 'info,argus_ptz_lib::transports::uvc_control=debug,argus_ptz_lib::services::hid_report_parser=warn' }
+if (-not $env:RUST_LOG) { $env:RUST_LOG = 'info,argus_ptz_lib::transports::uvc_control=debug,argus_ptz_lib::commands::preset_commands=debug,argus_ptz_lib::services::hid_report_parser=warn' }
 $env:E2E_APP = $App; $env:E2E_LOGDIR = $LogDir; $env:E2E_VISCA_LOG = "$LogDir\visca.jsonl"
 $port = if ($env:E2E_VISCA_PORT) { $env:E2E_VISCA_PORT } else { '52381' }
 $mock = Start-Process node -ArgumentList "`"$dir\mock-visca.mjs`"",$port,"`"$env:E2E_VISCA_LOG`"" -PassThru -WindowStyle Hidden `
