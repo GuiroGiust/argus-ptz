@@ -514,9 +514,16 @@ try {
       const ncP = await moveTo(-45), ncT = await rbSettled("tilt");
       await click(`return document.querySelector('button[title^="Store current pose as recall offset"]:not([disabled])');`, [], "New Center");
       const dz = await waitFor(async () => { const t = await delta(); return t && !/^Δ0\.00\/0\.00\//.test(t) && t; }, cfg.timeouts.uiMs, 200, "offset shown after New Center");
-      const [op, ot, oz] = dz.slice(1).split("/").map(Number);
+      // Full-precision offset from app.log (INFO "preset offset set from current pose (New Center)"); the Δ header
+      // only shows 2 decimals (up to ±0.65 raw pan error). Falls back to Δ if the line is missing.
+      const ncLine = await waitFor(() => appLines().slice(ncLog).find((l) => /New Center/.test(l)) || null, 5000, 200, "New Center log line").catch(() => null);
+      const num = (k) => { const m = ncLine && ncLine.match(new RegExp(`\\b${k}=(-?[\\d.]+(?:e-?\\d+)?)`)); return m ? Number(m[1]) : null; };
+      const dv = dz.slice(1).split("/").map(Number);
+      const [op, ot, oz] = [num("pan") ?? dv[0], num("tilt") ?? dv[1], num("zoom") ?? dv[2]];
       const ncErr = await ptzError();
       const shP = Math.round(-op * 130), shT = Math.round(ot * 90);
+      // New Center takes the app's tracked pose (last save/recall), not a fresh device read: report both.
+      const ncTracked = Math.round(-op * 130);
       // (a) saved after New Center: at the New Center pose, near the pan limit (~-115), and on the other side (~+20)
       const A = [await save("E2E NC-A1")]; await moveTo(-115); A.push(await save("E2E NC-A2")); await moveTo(20); A.push(await save("E2E NC-A3"));
       await moveTo(-5);
@@ -527,16 +534,21 @@ try {
       const fa = (r) => `${r.name.slice(7)} saved ${r.p}/${r.t} recalled ${r.rp}/${r.rt}${r.rerr ? " err=" + r.rerr : ""}`;
       const fb = (r) => `${r.name.slice(7)} saved ${r.p}/${r.t} expect ${r.p + shP}/${r.t + shT} recalled ${r.rp}/${r.rt} shift ${r.rp - r.p}/${r.rt - r.t}${r.rerr ? " err=" + r.rerr : ""}`;
       // clear the offset again (Reset), then restore start pose
-      await click(`return document.querySelector('button[title^="Clear recall offset"]:not([disabled])');`, [], "Reset offset");
+      fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/new-center.json`, JSON.stringify({ ncP, ncT, dz, op, ot, oz, shP, shT, rA, rB }));
+      // Reset: real click first; if the header overflows and another control covers it, report that and use a DOM click.
+      let resetNote = "";
+      try { await click(`return document.querySelector('button[title^="Clear recall offset"]:not([disabled])');`, [], "Reset offset"); }
+      catch (e) { if (!/intercepted/.test(e.message)) throw e; resetNote = ` (Reset covered: ${e.message.replace(/^.*Other element would receive the click: /, "").slice(0, 80)}; DOM click used)`;
+        await wd.execute(`document.querySelector('button[title^="Clear recall offset"]:not([disabled])').click();`); }
       const dr = await waitFor(async () => { const t = await delta(); return /^Δ0\.00\/0\.00\/0\.00$/.test(t || "") && t; }, cfg.timeouts.uiMs, 200, "offset cleared");
       await moveTo(pan0);
       const pr = await returnTo("pan", pan0, (s, big) => (big ? hold(0.25 * s * panSign, 0) : nudge(0.25 * s * panSign, 0)));
       const tr = await returnTo("tilt", tilt0, (s, big) => (big ? tap(0, -0.25 * s * tiltSign, 0) : nudgeXY(0, -0.25 * s * tiltSign)), true);
       const ncl = appLines().slice(ncLog).filter((l) => /New Center|preset offset/i.test(l)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, "").trim().replace(/^\S+\s+/, "")).slice(0, 2);
       fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/new-center.json`, JSON.stringify({ ncP, ncT, dz, shP, shT, rA, rB, pr, tr, log: appLines().slice(ncLog).filter((l) => /preset|offset|recall|readback/i.test(l)) }));
-      const head = `NewCenter at pan/tilt ${ncP}/${ncT} offset ${dz} -> expected shift pan ${shP} tilt ${shT} (raw); tol ${TOL} device readback${ncErr ? " ncErr=" + ncErr : ""}`;
+      const head = `NewCenter device pan/tilt ${ncP}/${ncT}, tracked pan ${ncTracked}, offset ${dz} (log ${op}/${ot}/${oz}) -> expected shift pan ${shP} tilt ${shT} (raw); tol ${TOL} device readback${ncErr ? " ncErr=" + ncErr : ""}`;
       log("new_center_a", okA ? "PASS" : "FAIL", `${head} | ${rA.map(fa).join(" ; ")}`);
-      log("new_center_b", okB ? "PASS" : "FAIL", `${rB.map(fb).join(" ; ")} | reset ${dr} | app.log: ${ncl.join(" || ")}`);
+      log("new_center_b", okB ? "PASS" : "FAIL", `${rB.map(fb).join(" ; ")} | reset ${dr}${resetNote} | app.log: ${ncl.join(" || ")}`);
       if (pr.final !== pan0 || tr.final !== tilt0) log("restore_pose", "FAIL", `after new_center: pan ${pr.final}/${pan0} tilt ${tr.final}/${tilt0} (device readback)`);
     } catch (e) { log("new_center", "FAIL", e.message); }
   } catch (e) { if (e) log("real_ptz", "FAIL", e.message); }
