@@ -29,7 +29,12 @@ try {
     const m = cfg.uvcMatch.toLowerCase();
     const pick = devs.find((d) => d.name.toLowerCase().includes(m)) || (m ? null : devs[0]);
     if (pick) uvcDev = pick;
-    log("discover", pick ? "PASS" : "BLOCKED", pick ? `uvc=${pick.index}:${pick.name}` : `no UVC match '${cfg.uvcMatch}' in ${JSON.stringify(devs.map((d) => d.name))}${l.ok ? "" : " " + l.e}`);
+    // Linux box: no UVC backend (nokhwa input-msmf is Windows-only); with an http:// video url the
+    // e2e-mock-video build streams from the MJPEG source instead, so UVC discovery is not applicable there.
+    // Reported as N/A (not counted); the video step still has to see live frames.
+    const mockUrl = !cfg.isWin && /^http:\/\//i.test(cfg.fakeCameraUrl);
+    if (!pick && mockUrl) console.log(`STEP discover N/A uvc enumeration unsupported on this platform; video via MJPEG url ${cfg.fakeCameraUrl}${l.ok ? "" : " (" + l.e + ")"}`);
+    else log("discover", pick ? "PASS" : "BLOCKED", pick ? `uvc=${pick.index}:${pick.name}` : `no UVC match '${cfg.uvcMatch}' in ${JSON.stringify(devs.map((d) => d.name))}${l.ok ? "" : " " + l.e}`);
   }
   const added = await invoke("add_camera", { source: {
     id: "00000000-0000-0000-0000-000000000000", source_name: NAME,
