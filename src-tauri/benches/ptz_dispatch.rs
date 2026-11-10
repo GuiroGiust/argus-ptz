@@ -2,10 +2,10 @@
 //! Real-camera numbers come from the `argus::ptz_lat` logs (docs/verification/ptz-latency.md).
 
 #[path = "../src/services/latency_window.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)] // bench has no test harness, so the modules' unit-test imports go unused
 mod latency_window;
 #[path = "../src/transports/visca_commands.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)] // bench has no test harness, so the modules' unit-test imports go unused
 mod visca_commands;
 
 use std::net::{SocketAddr, UdpSocket};
