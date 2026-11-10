@@ -174,6 +174,7 @@ export function CameraFeed({
       if (packet.camera_id && packet.camera_id !== cameraId) return;
 
       if (frameCount === 0) {
+        performance.mark(`cold_open:first_msg:${cameraId}`);
         setHealth("live");
       }
       frameCount++;

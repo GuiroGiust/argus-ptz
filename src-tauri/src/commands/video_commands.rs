@@ -228,6 +228,7 @@ pub async fn start_video(
 
     // ── UVC path ──
     // Resolve UVC identity before open: name first, then index.
+    let t_resolve = std::time::Instant::now();
     let (resolved_index, resolved_name) = crate::video::resolve_uvc_device(
         &camera.uvc.device_name,
         camera.uvc.device_index,
@@ -238,6 +239,13 @@ pub async fn start_video(
         emit_video_error(&app, &camera_id, msg.clone());
         to_dto(e)
     })?;
+    tracing::info!(
+        target: "argus_ptz_lat",
+        stage = "cold_open_resolve",
+        camera_id = %camera_id,
+        t_resolve_ms = t_resolve.elapsed().as_millis() as u64,
+        "UVC resolve before open"
+    );
 
     // Persist resolved name/index so next boot still finds the right device.
     let mut camera = camera;

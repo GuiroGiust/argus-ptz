@@ -205,39 +205,56 @@ fn emit_capture_failure(app_handle: &Option<tauri::AppHandle>, camera_id: &str, 
     );
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct OpenTiming {
+    source_ms: u64,
+    type_ms: u64,
+    attempts: u32,
+}
+
 /// Try to open the device at Closest to each candidate size until one works.
-fn open_camera_resilient(
+fn open_camera_resilient_timed(
     device_index: u32,
     prefer_w: u32,
     prefer_h: u32,
     fps: u32,
-) -> Result<(Camera, u32, u32), AppError> {
+) -> Result<(Camera, u32, u32, OpenTiming), AppError> {
     let candidates = open_candidates(prefer_w, prefer_h);
+    let mut timing = OpenTiming::default();
 
     let mut last_err = String::new();
     for (w, h) in candidates {
+        timing.attempts += 1;
         let camera_format = CameraFormat::new(Resolution::new(w, h), FrameFormat::MJPEG, fps);
         let requested = RequestedFormat::with_formats(
             RequestedFormatType::Closest(camera_format),
             &[FrameFormat::MJPEG],
         );
+        let t_source = Instant::now();
         match Camera::new(CameraIndex::Index(device_index), requested) {
-            Ok(mut cam) => match cam.open_stream() {
-                Ok(()) => {
-                    // Read back actual negotiated size if available after first frame later;
-                    // for now store requested snap as baseline.
-                    tracing::info!("UVC open ok device={device_index} requested={w}x{h}@{fps}");
-                    return Ok((cam, w, h));
-                }
-                Err(e) => {
-                    last_err = format!("open_stream {w}x{h}: {e}");
-                    tracing::debug!("UVC open_stream failed {w}x{h}: {e}");
-                    if is_hardware_mft_exhausted(&last_err) {
-                        break;
+            Ok(mut cam) => {
+                timing.source_ms += t_source.elapsed().as_millis() as u64;
+                let t_type = Instant::now();
+                match cam.open_stream() {
+                    Ok(()) => {
+                        timing.type_ms += t_type.elapsed().as_millis() as u64;
+                        // Read back actual negotiated size if available after first frame later;
+                        // for now store requested snap as baseline.
+                        tracing::info!("UVC open ok device={device_index} requested={w}x{h}@{fps}");
+                        return Ok((cam, w, h, timing));
+                    }
+                    Err(e) => {
+                        timing.type_ms += t_type.elapsed().as_millis() as u64;
+                        last_err = format!("open_stream {w}x{h}: {e}");
+                        tracing::debug!("UVC open_stream failed {w}x{h}: {e}");
+                        if is_hardware_mft_exhausted(&last_err) {
+                            break;
+                        }
                     }
                 }
-            },
+            }
             Err(e) => {
+                timing.source_ms += t_source.elapsed().as_millis() as u64;
                 last_err = format!("Camera::new {w}x{h}: {e}");
                 tracing::debug!("UVC Camera::new failed {w}x{h}: {e}");
                 if is_hardware_mft_exhausted(&last_err) {
@@ -249,6 +266,15 @@ fn open_camera_resilient(
     Err(AppError::VideoError(format!(
         "Failed to open camera index {device_index}: {last_err}"
     )))
+}
+
+fn open_camera_resilient(
+    device_index: u32,
+    prefer_w: u32,
+    prefer_h: u32,
+    fps: u32,
+) -> Result<(Camera, u32, u32), AppError> {
+    open_camera_resilient_timed(device_index, prefer_w, prefer_h, fps).map(|(c, w, h, _)| (c, w, h))
 }
 
 pub struct UvcVideoSource {
@@ -303,10 +329,12 @@ impl VideoSource for UvcVideoSource {
         if self.running.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let t_open = Instant::now();
 
         // Resolve by device_name first (stable); index is only a fallback/hint.
         let (resolved_index, resolved_name) =
             super::uvc_resolve::resolve_uvc_device(&self.device_name, self.device_index)?;
+        let t_enum_ms = t_open.elapsed().as_millis() as u64;
         self.device_index = resolved_index;
         if self.device_name.trim().is_empty() {
             self.device_name = resolved_name.clone();
@@ -360,9 +388,9 @@ impl VideoSource for UvcVideoSource {
                 // device unusable. Cell sizing is handled via software scale below.
                 // May temporarily release for UVC PTZ control (dual-open gate).
                 let open_fps = plan.fps;
-                let (cam0, open_w, open_h, mut opened_fps) =
-                    match open_camera_resilient(device_index, width, height, open_fps) {
-                        Ok((cam, w, h)) => (cam, w, h, open_fps),
+                let (cam0, open_w, open_h, mut opened_fps, open_timing) =
+                    match open_camera_resilient_timed(device_index, width, height, open_fps) {
+                        Ok((cam, w, h, timing)) => (cam, w, h, open_fps, timing),
                         Err(e) if is_hardware_mft_exhausted(&e.to_string()) => {
                             UVC_FPS_CAP.store(MULTI_CAM_FPS, Ordering::SeqCst);
                             let retry_fps = open_fps.min(MULTI_CAM_FPS);
@@ -370,8 +398,13 @@ impl VideoSource for UvcVideoSource {
                                 "[{thread_name}] open hit 0xC00D3704 at {open_fps} fps ({e}); retrying at {retry_fps} fps"
                             );
                             thread::sleep(PEER_DOWNSHIFT_WAIT);
-                            match open_camera_resilient(device_index, width, height, retry_fps) {
-                                Ok((cam, w, h)) => (cam, w, h, retry_fps),
+                            match open_camera_resilient_timed(
+                                device_index,
+                                width,
+                                height,
+                                retry_fps,
+                            ) {
+                                Ok((cam, w, h, timing)) => (cam, w, h, retry_fps, timing),
                                 Err(e2) => {
                                     tracing::error!(
                                         "[{thread_name}] {} detail={e2}",
@@ -402,7 +435,7 @@ impl VideoSource for UvcVideoSource {
                 let mut hw_retried = false;
                 let mut downshift_failures = 0u32;
                 const MAX_ERRORS: u32 = 30;
-                let _ = (open_w, open_h); // negotiated open size for logs only
+                let mut cold_open_logged = false;
 
                 // Capture stays at the mode opened above for the whole session.
                 // ResizeObserver / thumbnail desired sizes are applied via software
@@ -514,6 +547,26 @@ impl VideoSource for UvcVideoSource {
                             hw_retried = false;
                             let fw = buf.resolution().width();
                             let fh = buf.resolution().height();
+                            if !cold_open_logged {
+                                cold_open_logged = true;
+                                tracing::info!(
+                                    target: "argus_ptz_lat",
+                                    stage = "cold_open",
+                                    camera_id = %cam_id,
+                                    device_index,
+                                    t_enum_ms,
+                                    t_source_ms = open_timing.source_ms,
+                                    t_type_ms = open_timing.type_ms,
+                                    t_first_frame_ms = t_open.elapsed().as_millis() as u64,
+                                    attempts = open_timing.attempts,
+                                    open_w,
+                                    open_h,
+                                    frame_w = fw,
+                                    frame_h = fh,
+                                    fps = opened_fps,
+                                    "UVC cold open phases"
+                                );
+                            }
                             let dw = desired_w.load(Ordering::Relaxed);
                             let dh = desired_h.load(Ordering::Relaxed);
                             let jpeg = buf.buffer().to_vec();
