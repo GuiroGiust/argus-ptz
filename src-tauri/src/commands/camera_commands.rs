@@ -6,6 +6,8 @@ use crate::models::{
     ControlConnectionSettings, UvcSettings,
 };
 use crate::state::AppState;
+use crate::models::PtzPose;
+use crate::transports::traits::CameraTransport;
 
 fn to_dto(e: AppError) -> AppErrorDto {
     e.to_dto()
@@ -539,6 +541,47 @@ pub async fn disconnect_camera(
     Ok(())
 }
 
+/// Ask the camera's transport for its hardware pose (any protocol that implements
+/// `query_pose`). On success the pose also becomes the camera's software truth.
+pub(crate) async fn capture_live_pose(state: &AppState, uuid: &Uuid) -> Option<PtzPose> {
+    let mut control = {
+        let mgr = state.camera_manager.read().ok()?;
+        mgr.get_camera(uuid).map(|c| c.control.clone())?
+    };
+    if control.port == 0 && matches!(control.protocol, CameraProtocol::ViscaUdp) {
+        control.port = 52381;
+    }
+    let factory = {
+        let registry = state.transport_registry.read().ok()?;
+        registry.get_factory(&control.protocol)?
+    };
+    let transport = match factory(control).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(camera = %uuid, error = %e, "pose readback: could not open transport");
+            return None;
+        }
+    };
+    let pose = read_transport_pose(transport.as_ref(), uuid).await?;
+    state.set_last_pose(*uuid, pose);
+    Some(pose)
+}
+
+/// `query_pose` with errors logged and folded into `None` (caller falls back to software pose).
+pub(crate) async fn read_transport_pose(
+    transport: &dyn CameraTransport,
+    uuid: &Uuid,
+) -> Option<PtzPose> {
+    match transport.query_pose().await {
+        Ok(Some((pan, tilt, zoom))) => Some(PtzPose { pan, tilt, zoom }),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(camera = %uuid, error = %e, "pose readback failed — using software pose");
+            None
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn save_preset(
     app: AppHandle,
@@ -557,75 +600,20 @@ pub async fn save_preset(
         preset.name = format!("Preset {}", preset.number);
     }
 
-    // Prefer live VISCA inquiry when control is ViscaUdp/Serial; else software pose.
-    // "Save" should mean current camera position for day-to-day VISCA + UVC workflows.
-    let mut captured_live = false;
-    {
-        let control = {
-            let mgr = state
-                .camera_manager
-                .read()
-                .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-            mgr.get_camera(&uuid).map(|c| c.control.clone())
-        };
-        if let Some(mut control) = control {
-            if matches!(
-                control.protocol,
-                CameraProtocol::ViscaUdp | CameraProtocol::ViscaSerial
-            ) {
-                if control.port == 0 && matches!(control.protocol, CameraProtocol::ViscaUdp) {
-                    control.port = 52381;
-                }
-                let factory = {
-                    let registry = state
-                        .transport_registry
-                        .read()
-                        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-                    registry.get_factory(&control.protocol)
-                };
-                if let Some(factory) = factory {
-                    match factory(control).await {
-                        Ok(transport) => match transport.query_pose().await {
-                            Ok(Some((pan, tilt, zoom))) => {
-                                let pose = crate::models::PtzPose { pan, tilt, zoom };
-                                state.set_last_pose(uuid, pose);
-                                preset.pan = pan;
-                                preset.tilt = tilt;
-                                preset.zoom = zoom;
-                                captured_live = true;
-                                tracing::info!(
-                                    camera = %camera_id,
-                                    pan,
-                                    tilt,
-                                    zoom,
-                                    "save_preset: VISCA live pose inquiry"
-                                );
-                            }
-                            Ok(None) => {
-                                tracing::debug!(
-                                    camera = %camera_id,
-                                    "save_preset: VISCA inquiry returned no pose"
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    camera = %camera_id,
-                                    error = %e,
-                                    "save_preset: VISCA inquiry failed — fall back to software pose"
-                                );
-                            }
-                        },
-                        Err(e) => {
-                            tracing::warn!(
-                                camera = %camera_id,
-                                error = %e,
-                                "save_preset: could not open VISCA transport for inquiry"
-                            );
-                        }
-                    }
-                }
-            }
-        }
+    // Prefer a live hardware readback (VISCA inquiry, UVC GET_CUR); else software pose.
+    let live = capture_live_pose(&state, &uuid).await;
+    let captured_live = live.is_some();
+    if let Some(pose) = live {
+        preset.pan = pose.pan;
+        preset.tilt = pose.tilt;
+        preset.zoom = pose.zoom;
+        tracing::info!(
+            camera = %camera_id,
+            pan = pose.pan,
+            tilt = pose.tilt,
+            zoom = pose.zoom,
+            "save_preset: live pose readback"
+        );
     }
 
     if !captured_live {
@@ -725,4 +713,89 @@ pub async fn test_control_connection(
     probe_control_connection_with_uvc(&settings, uvc.as_ref())
         .await
         .map_err(|e| e.to_dto())
+}
+
+#[cfg(test)]
+mod live_pose_tests {
+    use super::*;
+    use crate::services::CameraManager;
+    use crate::transports::traits::TransportResult;
+    use async_trait::async_trait;
+    use std::sync::{Arc, RwLock};
+
+    /// Hardware that reports a fixed pose, like a UVC head after the user jogged it.
+    #[derive(Debug)]
+    struct PosedTransport((f64, f64, f64));
+
+    #[async_trait]
+    impl CameraTransport for PosedTransport {
+        async fn send_async(&self, _c: Vec<u8>, _d: u64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_pan_tilt_relative(&self, _p: f64, _t: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_zoom_relative(&self, _z: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_pan_tilt_absolute(&self, _p: f64, _t: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_zoom_absolute(&self, _z: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn recall_preset(&self, _p: f64, _t: f64, _z: f64, _f: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_command(&self, _c: Vec<u8>) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn query_pose(&self) -> TransportResult<Option<(f64, f64, f64)>> {
+            Ok(Some(self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn uvc_save_captures_transport_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState {
+            camera_manager: Arc::new(RwLock::new(CameraManager::new(dir.path().to_path_buf()))),
+            ..Default::default()
+        };
+        let cam = CameraSource {
+            id: Uuid::new_v4(),
+            control: ControlConnectionSettings {
+                protocol: CameraProtocol::Uvc,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let uuid = cam.id;
+        state.camera_manager.write().unwrap().add_camera(cam).unwrap();
+
+        let readback = (0.25, -0.5, 0.75);
+        state.transport_registry.write().unwrap().register(
+            CameraProtocol::Uvc,
+            Arc::new(move |_s| {
+                Box::pin(async move {
+                    Ok(Box::new(PosedTransport(readback)) as Box<dyn CameraTransport>)
+                })
+            }),
+        );
+
+        let pose = capture_live_pose(&state, &uuid).await.expect("live pose");
+        assert_eq!((pose.pan, pose.tilt, pose.zoom), readback);
+        let tracked = state.get_last_pose(&uuid).expect("software pose updated");
+        assert_eq!((tracked.pan, tracked.tilt, tracked.zoom), readback);
+    }
+
+    #[tokio::test]
+    async fn no_factory_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState {
+            camera_manager: Arc::new(RwLock::new(CameraManager::new(dir.path().to_path_buf()))),
+            ..Default::default()
+        };
+        assert!(capture_live_pose(&state, &Uuid::new_v4()).await.is_none());
+    }
 }

@@ -9,6 +9,39 @@ use tracing::info;
 use crate::models::{AppError, ControlConnectionSettings, UvcSettings};
 use crate::transports::traits::{CameraTransport, TransportResult};
 
+/// Integer UVC control range; maps normalized `[-1, 1]` to device units and back.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+struct PropRange {
+    min: i32,
+    max: i32,
+    step: i32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl PropRange {
+    fn span(&self) -> i32 {
+        (self.max - self.min).max(1)
+    }
+
+    fn clamp(&self, v: i32) -> i32 {
+        v.clamp(self.min, self.max)
+    }
+
+    fn denorm(&self, norm: f64) -> i32 {
+        let n = norm.clamp(-1.0, 1.0);
+        let t = (n + 1.0) * 0.5;
+        let v = self.min as f64 + t * self.span() as f64;
+        self.clamp(v.round() as i32)
+    }
+
+    /// Inverse of [`denorm`](Self::denorm): device units -> `[-1, 1]`.
+    fn norm(&self, raw: i32) -> f64 {
+        let t = (self.clamp(raw) - self.min) as f64 / self.span() as f64;
+        (t * 2.0 - 1.0).clamp(-1.0, 1.0)
+    }
+}
+
 /// Fraction of full range moved per tick at full stick + full speed.
 const RELATIVE_RANGE_FRACTION: f64 = 0.04;
 
@@ -150,9 +183,25 @@ impl CameraTransport for UvcControlTransport {
     async fn send_command(&self, command: Vec<u8>) -> TransportResult<()> {
         self.send_async(command, 0).await
     }
+
+    /// Hardware readback via `IAMCameraControl::Get`, normalized like the absolute set path.
+    /// Axes the device does not expose read as 0.
+    async fn query_pose(&self) -> TransportResult<Option<(f64, f64, f64)>> {
+        let (pan, tilt, zoom) = self
+            .run_blocking(backend::get_pose)
+            .await?;
+        Ok(Some((
+            pan.unwrap_or(0.0),
+            tilt.unwrap_or(0.0),
+            zoom.unwrap_or(0.0),
+        )))
+    }
 }
 
 // ── Platform backends ────────────────────────────────────────────────────────
+
+/// Normalized `(pan, tilt, zoom)` readback; `None` for axes the device lacks.
+type NormPose = (Option<f64>, Option<f64>, Option<f64>);
 
 #[cfg(windows)]
 mod backend {
@@ -208,30 +257,6 @@ mod backend {
         zoom: Option<PropRange>,
         #[allow(dead_code)]
         focus: Option<PropRange>,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct PropRange {
-        min: i32,
-        max: i32,
-        step: i32,
-    }
-
-    impl PropRange {
-        fn span(&self) -> i32 {
-            (self.max - self.min).max(1)
-        }
-
-        fn clamp(&self, v: i32) -> i32 {
-            v.clamp(self.min, self.max)
-        }
-
-        fn denorm(&self, norm: f64) -> i32 {
-            let n = norm.clamp(-1.0, 1.0);
-            let t = (n + 1.0) * 0.5;
-            let v = self.min as f64 + t * self.span() as f64;
-            self.clamp(v.round() as i32)
-        }
     }
 
     fn open_camera_control(
@@ -500,6 +525,22 @@ mod backend {
         })
     }
 
+    pub fn get_pose(device_name: &str, device_index: u32) -> TransportResult<NormPose> {
+        with_control(device_name, device_index, |ctrl, caps, _| unsafe {
+            let read = |r: Option<PropRange>, prop: i32| -> TransportResult<Option<f64>> {
+                match r {
+                    Some(r) => Ok(Some(r.norm(get_value(ctrl, prop)?))),
+                    None => Ok(None),
+                }
+            };
+            Ok((
+                read(caps.pan, CameraControl_Pan.0)?,
+                read(caps.tilt, CameraControl_Tilt.0)?,
+                read(caps.zoom, CameraControl_Zoom.0)?,
+            ))
+        })
+    }
+
     pub fn set_pan_tilt_absolute(
         device_name: &str,
         device_index: u32,
@@ -571,6 +612,12 @@ mod backend {
         ))
     }
 
+    pub fn get_pose(_device_name: &str, _device_index: u32) -> TransportResult<NormPose> {
+        Err(AppError::Internal(
+            "UVC PTZ control is only supported on Windows in this build".into(),
+        ))
+    }
+
     pub fn set_pan_tilt_absolute(
         _device_name: &str,
         _device_index: u32,
@@ -603,6 +650,34 @@ mod tests {
         let t = UvcControlTransport::new("none", 0);
         let err = t.send_async(vec![1, 2, 3], 0).await.unwrap_err();
         assert!(err.to_string().contains("raw byte"));
+    }
+
+    #[test]
+    fn norm_round_trip_within_one_step() {
+        let ranges = [
+            PropRange { min: -170, max: 170, step: 1 },
+            PropRange { min: -30, max: 90, step: 1 },
+            PropRange { min: 0, max: 100, step: 1 },
+            PropRange { min: -468_000, max: 468_000, step: 3600 },
+        ];
+        for r in ranges {
+            for i in 0..=200 {
+                let n = -1.0 + i as f64 * 0.01;
+                let back = r.norm(r.denorm(n));
+                let one_step = r.step as f64 * 2.0 / r.span() as f64;
+                assert!((back - n).abs() <= one_step, "{r:?} n={n} back={back}");
+            }
+            for raw in [r.min, r.max, (r.min + r.max) / 2, r.min + r.step] {
+                assert_eq!(r.denorm(r.norm(raw)), raw, "{r:?} raw={raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn to_norm_clamps_out_of_range() {
+        let r = PropRange { min: 0, max: 10, step: 1 };
+        assert_eq!(r.norm(-5), -1.0);
+        assert_eq!(r.norm(50), 1.0);
     }
 
     #[test]

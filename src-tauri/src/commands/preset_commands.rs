@@ -217,7 +217,8 @@ pub async fn save_preset_v2(
         preset.name = format!("Preset {}", preset.number);
     }
 
-    if let Some(pose) = state.get_last_pose(&uuid) {
+    let live = crate::commands::camera_commands::capture_live_pose(&state, &uuid).await;
+    if let Some(pose) = live.or_else(|| state.get_last_pose(&uuid)) {
         preset.pan = pose.pan;
         preset.tilt = pose.tilt;
         preset.zoom = pose.zoom;
