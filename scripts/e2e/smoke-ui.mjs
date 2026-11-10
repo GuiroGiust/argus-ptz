@@ -57,7 +57,28 @@ async function settled(n = 3) { const s = []; for (let i = 0; i < n; i++) { s.pu
 // joystick svg, not in a [data-zone] (zoom rail), and the joystick isn't disabled. Otherwise null, so
 // waitFor() keeps polling; the last hit-test is kept in aimDiag for failure reports.
 let aimDiag = "";
-const aim = () => waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick press target").catch((e) => { throw new Error(`${e.message}; aim(${aimDiag})`); });
+const aimTarget = () => waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick press target").catch((e) => { throw new Error(`${e.message}; aim(${aimDiag})`); });
+// Focus guard (Windows attach runs, E2E_APP_PID from run.ps1): a press only counts if the webview has OS
+// focus. run2 of round 4 lost a drag with focus=false while another app was in front. If not focused, bring
+// the app window to the front once and re-verify; still unfocused -> "UI focus lost" with evidence. No retries.
+function focusProbe(activate) {
+  try {
+    const out = execFileSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(here, "focus.ps1"), "-AppPid", process.env.E2E_APP_PID, ...(activate ? ["-Activate"] : [])],
+      { encoding: "utf8", timeout: 20000, windowsHide: true });
+    return JSON.parse(out.trim().split(/\r?\n/).at(-1));
+  } catch (e) { return { error: String(e.message || e).split("\n")[0] }; }
+}
+async function ensureFocus() {
+  if (!process.env.E2E_APP_PID) return;
+  if (await wd.execute("return document.hasFocus();")) return;
+  const before = focusProbe(false), after = focusProbe(true);
+  await sleep(200);
+  if (await wd.execute("return document.hasFocus();")) { focusRestores.push(before); return; }
+  const ev = (f) => (f.error ? `error=${f.error}` : `fg=${f.fgProc}#${f.fgPid} "${f.fgTitle}" appFg=${f.appFg} lastInput=${f.idleMs}ms ago`);
+  throw new Error(`UI focus lost: document.hasFocus()=false; before(${ev(before)}) after bring-to-front(${ev(after)})`);
+}
+const focusRestores = [];
+const aim = async () => { const j = await aimTarget(); await ensureFocus(); return j; };
 async function joystick() {
   const j = await wd.execute(`const s=document.querySelector('svg[aria-label^="Joystick control"]'); if(!s) return {miss:'no joystick svg'};
     const r=s.getBoundingClientRect(); const size=Number(s.getAttribute('height'))||r.height;
@@ -422,5 +443,6 @@ try {
   await wd.deleteSession();
 }
 const verdict = results.includes("FAIL") ? "FAIL" : results.includes("BLOCKED") ? "BLOCKED" : "PASS";
+if (process.env.E2E_APP_PID) console.log(`NOTE focus_guard bring-to-front=${focusRestores.length}${focusRestores.length ? " first=" + JSON.stringify(focusRestores[0]) : ""}`);
 console.log(`SMOKE RESULT: ${verdict}`);
 process.exitCode = verdict === "PASS" ? 0 : verdict === "FAIL" ? 1 : 3;

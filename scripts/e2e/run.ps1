@@ -18,6 +18,7 @@ if ($Attach) {
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
   $env:E2E_ATTACH = '127.0.0.1:9222'; $env:E2E_APP_LOG = "$LogDir\app.log"
   $appProc = Start-Process $App -PassThru -RedirectStandardOutput "$LogDir\app.log" -RedirectStandardError "$LogDir\app.err"
+  $env:E2E_APP_PID = "$($appProc.Id)"
   for ($i = 0; $i -lt 100; $i++) { try { Invoke-RestMethod http://127.0.0.1:9222/json/version -TimeoutSec 1 | Out-Null; break } catch { Start-Sleep -Milliseconds 200 } }
   $drv = Start-Process $NativeDriver -ArgumentList '--port=4444' -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput "$LogDir\msedgedriver.log" -RedirectStandardError "$LogDir\msedgedriver.err"
