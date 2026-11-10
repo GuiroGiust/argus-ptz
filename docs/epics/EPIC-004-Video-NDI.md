@@ -4,13 +4,13 @@
 **Priority:** High  
 **Estimated Effort:** 3 weeks (MVP) + residual hardening  
 **Dependencies:** EPIC-001, EPIC-002, EPIC-003 (discovery/UVC enum)  
-**Last Updated:** 2026-07-16  
+**Last Updated:** 2026-11-10  
 **Skills:** Real-time Video Engineer · NDI Integration Specialist · Tauri Rust Architect · React + Zustand UI Engineer · Testing & QA Specialist  
 **As-built decisions:** [design-decisions-epic-004.md](../architecture/design-decisions-epic-004.md)
 
 ## Description
 
-Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ring buffer size 1**, Tauri IPC **Channel** (MVP: JSON-serialized `FramePacket`, JPEG payload), and canvas **`CameraFeed`** (`requestAnimationFrame`, no per-frame React state). Per-cell resolution via ResizeObserver + camera re-open; idle thumbnail pacing (≤2 FPS); NDI/RTMP stubs + Coming Soon UI.
+Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ring buffer size 1**, Tauri IPC **Channel** (afpk binary hot path; `FramePacketDto` leftover only), and canvas **`CameraFeed`** (`requestAnimationFrame`, no per-frame React state). Per-cell resolution via ResizeObserver + camera re-open; idle thumbnail pacing (≤2 FPS); NDI video receive MVP is live; only RTMP is Coming Soon.
 
 ## MVP delivered (US-004-1 … US-004-3)
 
@@ -28,7 +28,7 @@ Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ri
 **US-004-1**
 - [x] `VideoSource` + `VideoManager` sessions  
 - [x] UVC capture on dedicated thread, ring size 1  
-- [x] Frames over Channel (JSON MVP; binary deferred → **US-004-4 / 4.6**)  
+- [x] Frames over Channel (afpk binary hot path; dto leftover → **US-004-4 / 4.6**)  
 - [x] Canvas rAF `CameraFeed`  
 - [x] Grid in AppShell  
 - [ ] First frame &lt;1s verified on hardware (**004-4.8-HW**)  
@@ -37,10 +37,10 @@ Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ri
 - [x] ResizeObserver → `set_camera_desired_resolution` (fix W×H → **004-4.2**)  
 - [x] Resolution path via re-open (software fallback → **004-4.5**)  
 - [x] Idle → Thumbnail pacing; active stays Live  
-- [ ] 4-cam &lt;250 MB verified (**004-4.8-HW**; base64 interim from **004-4.6**; binary only if budgets fail — [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md))  
+- [ ] 4-cam &lt;250 MB verified (**004-4.8-HW**; afpk binary is the hot path, dto leftover — [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md))  
 
 **US-004-3**
-- [x] NDI/RTMP stubs + architecture note + Coming Soon UI  
+- [x] NDI video receive MVP is live; only RTMP is Coming Soon + architecture note  
 
 ---
 
@@ -80,11 +80,11 @@ Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ri
 - [x] Stopping video cancels the Channel forwarder promptly (no orphan tasks)  
 - [x] Camera status reflects Streaming/Error; `video-error` emitted on fatal capture failure  
 - [x] When device Closest res still exceeds desired by threshold, software scale (or equivalent) reduces payload  
-- [x] Live frames no longer use JSON integer arrays for pixel bytes (base64 interim)  
+- [x] Live frames use afpk binary on the hot path (`FramePacketDto` leftover only)  
 - [x] `get_webcam_resolutions` returns device-backed formats when available  
 - [x] Manual verification **scaffold** recorded (`docs/verification/epic-004-residual.md`)
 - [ ] **Hardware** measurements recorded (**004-4.8-HW**) — first frame, 1/4-cam memory, idle thumbnail
-- [x] Binary IPC design documented (TODO-Tauri-IPC-binary → [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md)); **implement only if HW fails budgets**
+- [x] Binary IPC design documented (TODO-Tauri-IPC-binary → [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md)); afpk binary is the hot path, dto leftover
 
 ### Residual tasks (execution order)
 

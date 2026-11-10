@@ -1,9 +1,9 @@
 {
   "bugId": "B-030",
   "title": "HeroOverlay zero-size when using aspect-ratio without size constraints",
-  "status": "open",
+  "status": "resolved",
   "priority": "medium",
   "component": "hero-overlay.tsx",
   "createdAt": "2026-07-18T00:00:00Z",
-  "updatedAt": "2026-07-18T00:00:00Z"
+  "updatedAt": "2026-11-10T00:00:00Z"
 }

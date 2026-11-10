@@ -1,8 +1,8 @@
 # Manual Verification — EPIC-004 Residual
 
 **Created:** 2026-07-12  
-**Updated:** 2026-07-16  
-**Status:** Implementation closed for 004-4.1–4.7; **hardware budget measurements open** as task **004-4.8-HW**. Binary IPC design: [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md) (implement gated).
+**Updated:** 2026-11-10  
+**Status:** Implementation closed for 004-4.1–4.7; **hardware budget measurements open** as task **004-4.8-HW**. afpk binary is the hot path; `FramePacketDto` is leftover only. Design: [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md).
 
 ## Summary
 
@@ -12,7 +12,7 @@ EPIC-004-Video-NDI is MVP-complete. User stories US-004-1..3 are implemented and
 
 **Key constraints / environment:**
 - nikhwa `0.10.11` with `input-msmf` (Windows)  
-- Tauri `2` with `Channel<FramePacketDto>` (base64 payload)  
+- Tauri `2` with `Channel<Vec<u8>>` (afpk binary hot path; `FramePacketDto` leftover only)  
 - rust-image crate (jpeg-only) for decode fallback  
 - tokio for forwarder cancellation  
 - no real webcam hardware in this environment — results for UVC discovery are stubbed / unavailable  
@@ -25,7 +25,7 @@ EPIC-004-Video-NDI is MVP-complete. User stories US-004-1..3 are implemented and
 - [x] Form-saved UVC cameras now show the CameraFeed, not "No UVC video source"
 - [x] `start_video` accepts protocol via normalized version (`Uvc` / case-insensitive)
 - [x] Legacy JSON configs (`"UVC"`) still work via case-insensitive gate
-- [x] NDI/RTMP remain disabled "Coming Soon"
+- [x] NDI video receive MVP is live; only RTMP remains "Coming Soon"
 
 **Verification notes:**
 - Create a new camera via Settings → Cameras (protocol UVC) → save.
@@ -80,17 +80,17 @@ EPIC-004-Video-NDI is MVP-complete. User stories US-004-1..3 are implemented and
 - No direct verification without real hardware. In CI after 4.6 moves to base64 transport.
 - Look ahead to 4.8; once hardware is present, manual testing will verify sizes.
 
-## 004-4.6 Base64 Frame Transport
+## 004-4.6 Frame Transport (afpk binary hot path)
 
-- [x] `FramePacket` → `FramePacketDto` (base64 `data_b64`).
-- [x] `start_video` sends `on_frame` Channels typed `Channel<FramePacketDto>`.
-- [x] Rust `to_dto()` (base64) + TS `parseFramePacket()` (`atob` → `Uint8Array`).
-- [x] CameraFeed decode path fixes (`packet.data` is `Uint8Array`, Blob from array buffer).
-- [x] `frame::mod.rs` re-exports both `FramePacket` + `FramePacketDto`.
+- [x] Hot path packs `FramePacket::to_binary_wire()` (magic `AFPk`) over `Channel<Vec<u8>>`.
+- [x] `start_video` / the frame forwarder send binary buffers, not JSON DTOs.
+- [x] Frontend parses the packed buffer (`parseBinaryFrame`); no base64 on the hot path.
+- [x] `FramePacketDto` (base64 `data_b64`) is leftover only (tests / optional fallback, not wired).
+- [x] `frame::mod.rs` still re-exports both `FramePacket` + leftover `FramePacketDto`.
 
 **Verification notes:**
-- Visualize an active stream (Chrome Network tab shows each frame as base64-URL-encoded blob).
-- JSON integer array overhead is now ~1.33× (base64 vs raw) instead of 3-4×.
+- Historical 004-4.6 landing was the base64 DTO interim (not JSON int arrays).
+- As-built now: afpk binary is the hot path; dto is leftover only.
 
 ## 004-4.7 Real `get_webcam_resolutions`
 
@@ -111,7 +111,7 @@ Scaffold / CI-without-webcam notes: complete for implementation review.
 **Operator hardware run:** see **004-4.8-HW** below and `docs/active-tasks/task_004_4.8_hw.md`.
 
 - [x] Scaffold checklist for 4.1–4.7 exists (above).
-- [x] 4.6 base64 path documented (not JSON int arrays).
+- [x] 4.6 afpk binary hot path documented (dto leftover; not JSON int arrays).
 - [ ] **HW run** recorded (004-4.8-HW).
 
 ---
@@ -133,7 +133,7 @@ Scaffold / CI-without-webcam notes: complete for implementation review.
 | UVC enumerate (nokhwa) | **PASS** | 2 devices listed |
 | 4.1 Live feed from form-saved UVC (full UI) | **SKIP** | Capture path verified via smoke tool; full AppShell UI not timed this run |
 | 4.2–4.5 UI residual | **SKIP** | Needs interactive AppShell |
-| 4.6 Not `number[]` payload | **PASS** (code) | base64 DTO as-built; not re-proven in UI |
+| 4.6 Not `number[]` payload | **PASS** (code) | afpk binary hot path; dto leftover; not re-proven in UI |
 | 4.7 Resolutions list | **SKIP** | Smoke did not call `get_webcam_resolutions` |
 | Idle 30s thumbnail | **SKIP** | Needs full UI |
 
@@ -182,7 +182,7 @@ Scaffold / CI-without-webcam notes: complete for implementation review.
 
 ## Open Items
 
-1. ~~Need to decide on binary wire format~~ → **Design captured** in [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md) (TODO-Tauri-IPC-binary). Runtime switch binary vs base64 still not implemented (by design until gate).
+1. ~~Need to decide on binary wire format~~ → **Design captured** in [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md) (TODO-Tauri-IPC-binary). afpk binary is the hot path; `FramePacketDto` is leftover only.
 2. **004-4.8-HW** measurements not yet filled.
 3. `constants.ts` / events payload typing polish (optional): shared `ServerEventPayload` type.
 
