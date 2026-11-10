@@ -76,6 +76,10 @@ windows = { version = "0.61", features = [
     "Win32_System_Variant",
 ] }
 
+[features]
+# e2e only: MJPEG-over-HTTP video source for cameras whose video.url is http:// (scripts/e2e/fake-camera.sh)
+e2e-mock-video = []
+
 [[bench]]
 name = "ptz_dispatch"
 harness = false

@@ -1,5 +1,9 @@
 pub mod frame;
 pub mod manager;
+#[cfg(feature = "e2e-mock-video")]
+pub mod mjpeg_parse;
+#[cfg(feature = "e2e-mock-video")]
+pub mod mjpeg_source;
 #[cfg(windows)]
 pub mod ndi_ffi;
 #[cfg(windows)]

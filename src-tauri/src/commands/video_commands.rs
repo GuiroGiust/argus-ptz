@@ -168,6 +168,36 @@ pub async fn start_video(
     let cancel = Arc::new(AtomicBool::new(false));
     let ring: Arc<RingBuffer1<FramePacket>> = Arc::new(RingBuffer1::new());
 
+    // e2e only (feature e2e-mock-video): a UVC camera whose video.url is http://
+    // streams MJPEG over HTTP instead of opening a device.
+    #[cfg(feature = "e2e-mock-video")]
+    if is_uvc && crate::video::mjpeg_source::is_mock_url(&camera.video.url) {
+        let source = crate::video::mjpeg_source::MjpegHttpSource::new(
+            camera_id.clone(),
+            camera.video.url.trim().to_string(),
+            ring.clone(),
+        );
+        let mut session = VideoSession::new(Box::new(source), ring.clone(), cancel.clone());
+        if let Err(e) = session.source.start() {
+            drop(vm);
+            let msg = e.to_string();
+            if let Ok(mut cm) = state.camera_manager.write() {
+                cm.update_camera_status(&uuid, crate::models::CameraConnectionStatus::Error);
+            }
+            emit_status(&app, &camera_id, "Error");
+            emit_video_error(&app, &camera_id, msg.clone());
+            return Err(to_dto(e));
+        }
+        spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
+        vm.insert(camera_id.clone(), session);
+        drop(vm);
+        if let Ok(mut cm) = state.camera_manager.write() {
+            cm.update_camera_status(&uuid, crate::models::CameraConnectionStatus::Streaming);
+        }
+        emit_status(&app, &camera_id, "Streaming");
+        return Ok(());
+    }
+
     if is_ndi {
         let ndi_name = if !camera.video.source_name.trim().is_empty() {
             camera.video.source_name.clone()
