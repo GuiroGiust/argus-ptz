@@ -53,12 +53,24 @@ async function canvasSample() {
 const diff = (a, b) => a.reduce((s, v, i) => s + Math.abs(v - b[i]), 0) / a.length;
 async function settled(n = 3) { const s = []; for (let i = 0; i < n; i++) { s.push(await canvasSample()); await sleep(150); } return s[0].map((_, i) => s.reduce((t, x) => t + x[i], 0) / n); }
 
+// Stick centre, returned only when a press there would start stick mode: the hit element is inside the
+// joystick svg, not in a [data-zone] (zoom rail), and the joystick isn't disabled. Otherwise null, so
+// waitFor() keeps polling; the last hit-test is kept in aimDiag for failure reports.
+let aimDiag = "";
+const aim = () => waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick press target").catch((e) => { throw new Error(`${e.message}; aim(${aimDiag})`); });
 async function joystick() {
-  return wd.execute(`const s=document.querySelector('svg[aria-label^="Joystick control"]'); if(!s) return null; const r=s.getBoundingClientRect();
-    const size=Number(s.getAttribute('height'))||r.height; return {x:Math.round(r.left+size/2), y:Math.round(r.top+r.height/2), size};`);
+  const j = await wd.execute(`const s=document.querySelector('svg[aria-label^="Joystick control"]'); if(!s) return {miss:'no joystick svg'};
+    const r=s.getBoundingClientRect(); const size=Number(s.getAttribute('height'))||r.height;
+    const x=Math.round(r.left+size/2), y=Math.round(r.top+r.height/2); const e=document.elementFromPoint(x,y);
+    const z=e&&e.closest('[data-zone]'); const t=(s.querySelector('title')||{}).textContent||'';
+    const info='rect='+[r.left,r.top,r.width,r.height].map(Math.round)+' hit='+(e?e.tagName+(z?'[zone='+z.getAttribute('data-zone')+']':''):'none')+' inSvg='+!!(e&&s.contains(e))+' title='+JSON.stringify(t)+' focus='+document.hasFocus()+' vis='+document.visibilityState;
+    if(!e||!s.contains(e)||z||/disabled/i.test(t)) return {miss:info};
+    return {x,y,size,info};`);
+  aimDiag = j.info || j.miss;
+  return j.miss ? null : j;
 }
 async function stickDown(dxFrac) {
-  const j = await waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick");
+  const j = await aim();
   const dx = Math.round(j.size * dxFrac);
   await wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [
     { type: "pointerMove", origin: "viewport", x: j.x, y: j.y, duration: 0 }, { type: "pointerDown", button: 0 },
@@ -76,7 +88,7 @@ async function dragProbe() {
     document.addEventListener(ty,(e)=>{ if(e.target&&e.target.closest&&e.target.closest('svg[aria-label^="Joystick control"]')) (window.__e2ePtr||[]).push({ty,t:performance.now()}); },true);} return true;`);
 }
 async function dragDown(dxFrac, moveMs) {
-  const j = await waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick");
+  const j = await aim();
   await dragProbe();
   await wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [
     { type: "pointerMove", origin: "viewport", x: j.x, y: j.y, duration: 0 }, { type: "pointerDown", button: 0 },
@@ -89,7 +101,10 @@ async function dragDown(dxFrac, moveMs) {
   const down = ev.find((e) => e.ty === "pointerdown"), moves = ev.filter((e) => e.ty === "pointermove");
   const windowMs = down && moves.length ? Math.round(moves.at(-1).t - down.t) : null;
   const label = await wd.execute(`return document.querySelector('svg[aria-label^="Joystick control"]').getAttribute('aria-label');`);
-  return { windowMs, moves: moves.length, label: label.replace("Joystick control, ", "") };
+  const lab = label.replace("Joystick control, ", "");
+  // Exact "pan 0.00, tilt 0.00" after a drag = stick values never computed (press not taken as stick mode).
+  const diag = /pan 0\.00, tilt 0\.00/.test(lab) ? `UI did not register drag; aim(${aimDiag}) after(${(await joystick(), aimDiag)})` : "";
+  return { windowMs, moves: moves.length, label: lab, diag };
 }
 const dirOf = (h) => h.split(" ")[6]; // VISCA pan direction byte: 01 left, 02 right, 03 stop
 async function mockDragStep(name, moveMs, needWindowLt50) {
@@ -129,7 +144,7 @@ const uvcPan = (from) => appLines().slice(from).map((l) => { const m = l.match(/
 const uvcAxis = (axis, from) => appLines().slice(from).map((l) => { const m = l.match(new RegExp(`UVC (?:${axis} adjusted|relative step prop=${axis === "pan" ? 0 : 1})\\b.*?cur\\W*?(-?\\d+).*?next\\W*?(-?\\d+)`));
   return m && { cur: Number(m[1]), next: Number(m[2]) }; }).filter(Boolean);
 async function tap(fx, fy, ms) {
-  const j = await waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick");
+  const j = await aim();
   const dx = Math.round(j.size * fx), dy = Math.round(j.size * fy);
   await wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [
     { type: "pointerMove", origin: "viewport", x: j.x, y: j.y, duration: 0 }, { type: "pointerDown", button: 0 },
@@ -160,7 +175,7 @@ async function rbSettled(axis) {
 }
 // Short move: down, one move, 80 ms (past the 50 ms throttle window so the value is sent), up -> ~1-2 ticks.
 async function nudgeXY(fx, fy) {
-  const j = await waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick");
+  const j = await aim();
   await wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [
     { type: "pointerMove", origin: "viewport", x: j.x, y: j.y, duration: 0 }, { type: "pointerDown", button: 0 },
     { type: "pointerMove", origin: "viewport", x: j.x + Math.round(j.size * fx), y: j.y + Math.round(j.size * fy), duration: 0 },
@@ -326,7 +341,7 @@ try {
       const qFinal = qr.final;
       const dirOk = (d) => Math.sign(d) === Math.sign(slowD[0] || panSign);
       const qd = `${q.label} window=${q.windowMs}ms moves=${q.moves} pan ${qStart}->${qPeak}->${qFinal} (device readback) ticksHeld=${held.length} steps=[${[...new Set(qD)]}] slowSteps=[${[...new Set(slowD)]}] ticksAfterRelease=${late.length} returnSteps=${qr.taps}${q.diag ? " diag=" + q.diag : ""}`;
-      if (!held.length) log("quick_drag_uvc", "FAIL", `no UVC move: final axes never sent; ${qd}`);
+      if (!held.length) log("quick_drag_uvc", "FAIL", `no UVC move: ${q.diag ? "UI did not register drag (harness/UI, before transport)" : "final axes never sent"}; ${qd}`);
       else if (!qD.every(dirOk) || (slowD.length && !qD.every((d) => slowD.includes(d)))) log("quick_drag_uvc", "FAIL", `step != final-value step; ${qd}`);
       else if (late.length) log("quick_drag_uvc", "FAIL", `moved after release; ${qd}`);
       else if (qFinal !== qStart) log("quick_drag_uvc", "FAIL", `not returned exactly; ${qd}`);
