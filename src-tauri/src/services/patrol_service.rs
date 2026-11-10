@@ -196,6 +196,13 @@ async fn recall_preset_for_patrol(
     let (pan, tilt, zoom) =
         apply_preset_offset(preset.pan, preset.tilt, preset.zoom, offset);
 
+    // OSC-SLOT-OFFSET: an OBSBOT hw slot (focus 1..8) would skip the New Center offset.
+    let focus = if matches!(control.protocol, crate::models::CameraProtocol::ObsbotOsc) {
+        crate::transports::obsbot_osc::recall_focus(preset.focus, offset)
+    } else {
+        preset.focus
+    };
+
     let factory = {
         let registry = state
             .transport_registry
@@ -214,7 +221,7 @@ async fn recall_preset_for_patrol(
         })?;
 
     transport
-        .recall_preset(pan, tilt, zoom, preset.focus)
+        .recall_preset(pan, tilt, zoom, focus)
         .await
         .map_err(|e| AppError::TransportError {
             camera: name,

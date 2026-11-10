@@ -277,6 +277,17 @@ impl Default for OscMotionState {
     }
 }
 
+/// OSC-SLOT-OFFSET: `recall_preset` treats focus 1..8 as a Tiny hw slot, which ignores
+/// the New Center offset. With a non-zero offset, drop the slot so the absolute
+/// `stored + offset` pose is sent; offset 0 keeps the hardware TriggerPreset.
+pub fn recall_focus(focus: f64, offset: (f64, f64, f64)) -> f64 {
+    if offset == (0.0, 0.0, 0.0) {
+        focus
+    } else {
+        0.0
+    }
+}
+
 /// OBSBOT OSC transport (UDP port 16284).
 #[derive(Debug)]
 pub struct ObsbotOscTransport {
@@ -922,5 +933,54 @@ mod tests {
         };
         let result = ObsbotOscTransport::from_settings(&settings).await;
         assert!(result.is_ok());
+    }
+
+    /// Recall through a local UDP "camera" and return the OSC addresses it received.
+    async fn recall_via_mock(
+        stored: (f64, f64, f64),
+        focus: f64,
+        offset: (f64, f64, f64),
+    ) -> (Vec<String>, Option<(f64, f64, f64)>) {
+        let cam = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let t = ObsbotOscTransport::new(
+            "127.0.0.1:0".parse().unwrap(),
+            cam.local_addr().unwrap(),
+        )
+        .await
+        .unwrap();
+        let (p, tl, z) =
+            crate::services::preset_math::apply_preset_offset(stored.0, stored.1, stored.2, offset);
+        t.recall_preset(p, tl, z, recall_focus(focus, offset))
+            .await
+            .unwrap();
+        let mut addrs = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(std::time::Duration::from_millis(50), cam.recv(&mut buf)).await
+        {
+            if let Ok(OscPacket::Message(m)) = rosc::decoder::decode(&buf[..n]) {
+                addrs.push(m.addr);
+            }
+        }
+        (addrs, t.current_pose())
+    }
+
+    #[tokio::test]
+    async fn hw_slot_recall_zero_offset_uses_trigger_preset() {
+        let (addrs, _) = recall_via_mock((0.5, 0.2, 0.3), 3.0, (0.0, 0.0, 0.0)).await;
+        assert!(addrs.iter().any(|a| a.ends_with("TriggerPreset")), "{addrs:?}");
+        assert!(!addrs.iter().any(|a| a.ends_with("SetGimMotorDegree")), "{addrs:?}");
+    }
+
+    #[tokio::test]
+    async fn hw_slot_recall_with_offset_lands_on_stored_plus_offset() {
+        let (addrs, pose) = recall_via_mock((0.5, 0.2, 0.3), 3.0, (-0.2, 0.1, 0.1)).await;
+        assert!(!addrs.iter().any(|a| a.ends_with("TriggerPreset")), "{addrs:?}");
+        assert!(addrs.iter().any(|a| a.ends_with("SetGimMotorDegree")), "{addrs:?}");
+        let (p, t, z) = pose.unwrap();
+        // OSC degrees round to 1/140 pan, 1/90 tilt, 1/100 zoom.
+        assert!((p - 0.3).abs() < 0.01, "pan {p}");
+        assert!((t - 0.3).abs() < 0.012, "tilt {t}");
+        assert!((z - 0.4).abs() < 0.011, "zoom {z}");
     }
 }
