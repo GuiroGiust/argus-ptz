@@ -4,9 +4,13 @@
 //        -> ptz (joystick drag -> mock VISCA drive + stop) -> real_ptz (control=UVC on the real cam, small pan + return).
 // Exit: 0 PASS, 1 FAIL, 3 BLOCKED. No __TAURI_INTERNALS__.invoke calls.
 import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { cfg } from "./config.mjs";
 import { WebDriver, waitFor } from "./webdriver.mjs";
 
+const here = path.dirname(fileURLToPath(import.meta.url));
 const results = [];
 const log = (step, status, detail = "") => { results.push(status); console.log(`STEP ${step} ${status}${detail ? " " + detail : ""}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -118,7 +122,8 @@ const isStop = (h) => h.startsWith("81 01 06 01") && h.endsWith("03 03 ff");
 const appLines = () => (process.env.E2E_APP_LOG && fs.existsSync(process.env.E2E_APP_LOG)
   ? fs.readFileSync(process.env.E2E_APP_LOG, "utf8").replace(/\x1b\[[0-9;]*m/g, "").split("\n") : []);
 const uvcPan = (from) => appLines().slice(from).map((l) => { const m = l.match(/UVC (?:pan adjusted|relative step prop=0)\b.*?cur\W*?(-?\d+).*?next\W*?(-?\d+)/) || l.match(/cur\W*?(-?\d+).*?next\W*?(-?\d+).*UVC pan adjusted/);
-  return m && { cur: Number(m[1]), next: Number(m[2]), t: Date.parse(l.trim().split(/\s+/)[0]) }; })
+  const lm = m && l.match(/last=Some\(\(?(-?\d+)/);
+  return m && { cur: Number(m[1]), next: Number(m[2]), last: lm ? Number(lm[1]) : null, t: Date.parse(l.trim().split(/\s+/)[0]) }; })
   .filter(Boolean);
 // Generic UVC axis readback ("UVC pan|tilt adjusted cur=X next=Y") and xy joystick tap (tilt = vertical drag).
 const uvcAxis = (axis, from) => appLines().slice(from).map((l) => { const m = l.match(new RegExp(`UVC (?:${axis} adjusted|relative step prop=${axis === "pan" ? 0 : 1})\\b.*?cur\\W*?(-?\\d+).*?next\\W*?(-?\\d+)`));
@@ -132,16 +137,53 @@ async function tap(fx, fy, ms) {
     { type: "pointerMove", origin: "viewport", x: j.x + dx + Math.sign(dx), y: j.y + dy + Math.sign(dy), duration: 0 }] }]);
   await sleep(ms); await stickUp(); await sleep(1500);
 }
-// Closed-loop return of one axis to target on the app's own readback (tapDir(+1) raises the value).
-async function restoreAxis(axis, from, target, tapDir) {
-  let ev = uvcAxis(axis, from), taps = 0;
-  while (ev.length && target !== null && ev.at(-1).next !== target && taps < 15) {
-    const cur = ev.at(-1).next, dist = Math.abs(cur - target);
-    await tapDir(cur > target ? -1 : 1, dist > 2 ? Math.min(2000, 120 * dist) : 60); taps++;
-    ev = uvcAxis(axis, from);
-  }
-  return { final: ev.length ? ev.at(-1).next : null, taps };
+// ── Device readback (read-only): scripts/e2e/uvc-read.ps1 -> {"pan","tilt","zoom"} raw units, Windows only.
+// Used for every real-camera position decision and pass check, so a commanded value running ahead of
+// the camera (358ce31: up to ~5 steps) can't cause overshoot or a false return.
+let rbErr = "";
+function rbNow() {
+  try {
+    const out = execFileSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(here, "uvc-read.ps1"), "-Match", cfg.uvcMatch || "OBSBOT"],
+      { encoding: "utf8", timeout: 20000, windowsHide: true });
+    const j = JSON.parse(out.trim().split(/\r?\n/).at(-1)); rbErr = ""; return j;
+  } catch (e) { rbErr = String(e.message || e).split("\n")[0]; return null; }
 }
+// Settled readback: two equal reads >=400 ms apart (camera stopped), up to ~6 s.
+async function rbSettled(axis) {
+  let prev = null;
+  for (let i = 0; i < 8; i++) {
+    const r = rbNow(); if (!r) return null;
+    if (prev && prev[axis] === r[axis]) return r[axis];
+    prev = r; await sleep(400);
+  }
+  return prev ? prev[axis] : null;
+}
+// Short move: down, one move, 80 ms (past the 50 ms throttle window so the value is sent), up -> ~1-2 ticks.
+async function nudgeXY(fx, fy) {
+  const j = await waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick");
+  await wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [
+    { type: "pointerMove", origin: "viewport", x: j.x, y: j.y, duration: 0 }, { type: "pointerDown", button: 0 },
+    { type: "pointerMove", origin: "viewport", x: j.x + Math.round(j.size * fx), y: j.y + Math.round(j.size * fy), duration: 0 },
+    { type: "pause", duration: 80 }, { type: "pointerUp", button: 0 }] }]);
+  await sleep(300);
+}
+const nudge = (fx) => nudgeXY(fx, 0);
+// Closed-loop return of one axis to target, deciding every step from the settled device readback.
+// moveDir(s, big): s=+1 raises the value; big=true for a short hold (several ticks) when far away.
+let tiltSign = 1;
+async function returnTo(axis, target, moveDir, learnTilt = false) {
+  let r = await rbSettled(axis), taps = 0, learned = !learnTilt;
+  while (r !== null && target !== null && r !== target && taps < 20) {
+    const want = r > target ? -1 : 1, big = Math.abs(r - target) >= 8;
+    await moveDir(want, big); taps++;
+    const n = await rbSettled(axis);
+    if (!learned && n !== null && n !== r) { learned = true; if (Math.sign(n - r) !== want) tiltSign = -tiltSign; }
+    r = n;
+  }
+  return { final: r, taps };
+}
+const stepOf = (e) => e.next - (e.last ?? e.cur);
+const maxLead = (ev) => (ev.length ? Math.max(...ev.map((e) => Math.abs(e.next - e.cur))) : null);
 const statusOk = () => wd.execute(`return [...document.querySelectorAll('span')].some(s=>/· (Connected|Streaming)/.test(s.innerText));`);
 
 try {
@@ -238,103 +280,92 @@ try {
     const holdMs = Number(process.env.E2E_REAL_PTZ_HOLD_MS || 400);
     const mark = appLines().length;
     const hold = async (frac, ms) => { const l = await stickDown(frac); await sleep(ms); await stickUp(); await sleep(1500); return l; };
+    // Readback = the device's own position (read-only probe, uvc-read.ps1), taken after the camera settles.
+    // Never the app's commanded `next`: since 358ce31 commands run up to ~5 steps ahead of the camera.
+    const startPos = await rbSettled("pan");
+    if (startPos === null) { log("real_ptz", "BLOCKED", `no device readback (uvc-read.ps1): ${rbErr}`); throw null; }
     const lr = await hold(0.25, holdMs); const b = await settled(); const evR = uvcPan(mark);
-    const ll = await hold(-0.25, holdMs);
-    // Closed-loop return on the app's own UVC pan readback (debug log cur/next), taps toward the start.
-    let ev = uvcPan(mark), taps = 0;
-    const startPos = ev.length ? ev[0].cur : null;
-    const tol = ev.length ? Math.max(...ev.map((e) => Math.abs(e.next - e.cur))) : null;
-    const afterRight = evR.length ? evR.at(-1).next : null;
-    // Aim for the exact start (or E2E_REAL_PTZ_RETURN_TO, used only to restore a known pan); pass needs |final-target| <= tol.
+    const afterRight = await rbSettled("pan");
+    // Value direction of +stick (c0ab0a4 inverts UVC pan to match OSC): learned from the right hold.
+    const panSign = afterRight !== null && afterRight !== startPos ? Math.sign(afterRight - startPos) : 1;
+    const ll = await hold(-0.25, holdMs); const bl = await settled();
     const target = process.env.E2E_REAL_PTZ_RETURN_TO ? Number(process.env.E2E_REAL_PTZ_RETURN_TO) : startPos;
-    while (ev.length && ev.at(-1).next !== target && taps < 10) {
-      await hold(ev.at(-1).next > target ? -0.25 : 0.25, 60); taps++; ev = uvcPan(mark);
-    }
+    const ret = await returnTo("pan", target, (s, big) => (big ? hold(0.25 * s * panSign, 0) : nudge(0.25 * s * panSign, 0)));
+    const ev = uvcPan(mark);
     const c = await settled();
     const moved = diff(a1, b), back = diff(a1, c);
     const err = await ptzError();
     const viscaDuring = lines().length - viscaBefore;
-    const finalPos = ev.length ? ev.at(-1).next : null;
-    const pose = ev.length ? `pan start=${startPos} target=${target} afterRight=${afterRight} final=${finalPos} tol=${tol} ticks=${ev.length} taps=${taps}` : "pan readback unavailable (no app log)";
+    const finalPos = ret.final;
+    // Pass: real readback within 1 of the target (fixed; no longer derived from the max tick, which a
+    // commanded lead of up to 5 would have widened to 5).
+    const TOL = 1;
+    const pose = `pan start=${startPos} target=${target} afterRight=${afterRight} final=${finalPos} tol=${TOL} (device readback) ticks=${ev.length} returnSteps=${ret.taps} maxLead=${maxLead(ev)}`;
     const detail = `probe="${probe}" right(${lr}) left(${ll}) hold=${holdMs}ms ${pose} imgDiff noise=${noise.toFixed(1)} moved=${moved.toFixed(1)} back=${back.toFixed(1)} mockPackets=${viscaDuring}${err ? " uiError=" + err : ""}`;
-    fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/real-ptz.json`, JSON.stringify({ a1, a2, b, c, noise, moved, back, probe, ev }));
+    fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/real-ptz.json`, JSON.stringify({ a1, a2, b, bl, c, noise, moved, back, probe, ev, startPos, afterRight, ret }));
+    const didMove = afterRight !== null && afterRight !== startPos;
+    const returned = finalPos !== null && Math.abs(finalPos - target) <= TOL;
     if (err || viscaDuring) log("real_ptz", "FAIL", detail);
-    else if (ev.length) {
-      const didMove = afterRight !== null && afterRight !== startPos;
-      const returned = Math.abs(finalPos - target) <= tol;
-      log("real_ptz", didMove && returned ? "PASS" : "FAIL", `${detail} moved=${didMove} return=${returned ? "within " + tol + " (app UVC readback)" : "NOT returned"}`);
-    } else if (moved <= Math.max(3 * noise, 2)) log("real_ptz", "FAIL", `no visible move; ${detail}`);
-    else log("real_ptz", "PASS", `${detail} return=unverified (no pose readback)`);
+    else log("real_ptz", didMove && returned ? "PASS" : "FAIL", `${detail} moved=${didMove} return=${returned ? "within " + TOL : "NOT returned"}`);
 
     // ── JOY-THROTTLE quick drag on the real OBSBOT (UVC), then exact return ──
     try {
-      const slowD = (evR.length ? evR : ev).map((e) => e.next - e.cur).filter((d) => d > 0);
+      // Per-tick commanded step = next - last (fall back to next - cur on builds without last=).
+      const slowD = evR.map(stepOf).filter((d) => d !== 0);
+      const qStart = await rbSettled("pan");
       const mark2 = appLines().length;
       const q = await dragDown(0.25, 0);
       if (!(q.windowMs !== null && q.windowMs < 50)) throw new Error(`drag not inside one 50 ms window: ${JSON.stringify(q)}`);
       await sleep(Number(process.env.E2E_QUICK_HOLD_MS || 300));
       const tRel = Date.now(); await stickUp(); await sleep(1500);
-      let evQ = uvcPan(mark2);
+      const evQ = uvcPan(mark2);
       const held = evQ.filter((e) => e.t <= tRel + 200), late = evQ.filter((e) => e.t > tRel + 200);
-      const qStart = evQ.length ? evQ[0].cur : null, qPeak = held.length ? held.at(-1).next : null;
-      const qD = held.map((e) => e.next - e.cur);
-      // return to the quick drag's own start
-      let qt = 0;
-      while (evQ.length && evQ.at(-1).next !== qStart && qt < 10) { await hold(evQ.at(-1).next > qStart ? -0.25 : 0.25, 60); qt++; evQ = uvcPan(mark2); }
-      const qFinal = evQ.length ? evQ.at(-1).next : null;
-      const qd = `${q.label} window=${q.windowMs}ms moves=${q.moves} pan ${qStart}->${qPeak}->${qFinal} ticksHeld=${held.length} deltas=[${[...new Set(qD)]}] slowDeltas=[${[...new Set(slowD)]}] ticksAfterRelease=${late.length} returnTaps=${qt}`;
+      const qPeak = await rbSettled("pan");
+      const qD = held.map(stepOf);
+      const qr = await returnTo("pan", qStart, (s, big) => (big ? hold(0.25 * s * panSign, 0) : nudge(0.25 * s * panSign, 0)));
+      const qFinal = qr.final;
+      const dirOk = (d) => Math.sign(d) === Math.sign(slowD[0] || panSign);
+      const qd = `${q.label} window=${q.windowMs}ms moves=${q.moves} pan ${qStart}->${qPeak}->${qFinal} (device readback) ticksHeld=${held.length} steps=[${[...new Set(qD)]}] slowSteps=[${[...new Set(slowD)]}] ticksAfterRelease=${late.length} returnSteps=${qr.taps}${q.diag ? " diag=" + q.diag : ""}`;
       if (!held.length) log("quick_drag_uvc", "FAIL", `no UVC move: final axes never sent; ${qd}`);
-      else if (!qD.every((d) => d > 0) || (slowD.length && !qD.every((d) => slowD.includes(d)))) log("quick_drag_uvc", "FAIL", `delta != final-value delta; ${qd}`);
+      else if (!qD.every(dirOk) || (slowD.length && !qD.every((d) => slowD.includes(d)))) log("quick_drag_uvc", "FAIL", `step != final-value step; ${qd}`);
       else if (late.length) log("quick_drag_uvc", "FAIL", `moved after release; ${qd}`);
       else if (qFinal !== qStart) log("quick_drag_uvc", "FAIL", `not returned exactly; ${qd}`);
       else log("quick_drag_uvc", "PASS", qd);
     } catch (e) { log("quick_drag_uvc", "FAIL", e.message); }
 
     // ── PR8-LIT: preset recall via UI on the real OBSBOT (UVC). Path: preset-grid -> recall_preset ->
-    // recall_preset_with_offset. Save at pan A, move to pan B, recall, app UVC readback must return to A (tol 1).
-    // Recall is absolute (pan AND tilt), so tilt is read first and both axes are restored to start afterwards.
+    // recall_preset_with_offset. Save at pan A, move to pan B, recall, device readback must return to A (tol 1).
+    // Recall is absolute (pan AND tilt), so both axes are read first (no move needed) and restored afterwards.
     try {
       const PN = "E2E Preset A";
       const mk = appLines().length;
-      const evAll = () => uvcAxis("pan", 0), evT = (f) => uvcAxis("tilt", f);
-      // read tilt start with one tilt tap, then put it back
-      const tm = appLines().length; await tap(0, -0.25, 60);
-      const tiltEv0 = evT(tm); const tilt0 = tiltEv0.length ? tiltEv0[0].cur : null;
-      const tiltR = await restoreAxis("tilt", tm, tilt0, (s, ms) => tap(0, -0.25 * s, ms));
-      const pan0 = startPos; // real_ptz start pan (app readback); restored at the end
+      const pan0 = startPos; // real_ptz start pan; restored at the end
+      const tilt0 = await rbSettled("tilt");
       // A must be well away from the start/centre, so a recall to centre can't pass by coincidence.
-      const ma = appLines().length; await hold(0.25, Number(process.env.E2E_PRESET_A_HOLD_MS || 1500));
-      const evA = uvcAxis("pan", ma); const panA = evA.length ? evA.at(-1).next : null;
-      if (panA !== null && pan0 !== null && Math.abs(panA - pan0) < 5) throw new Error(`pan A too close to start: start=${pan0} A=${panA}`);
-      if (panA === null || tilt0 === null) { log("preset_recall", "BLOCKED", `no UVC readback: panA=${panA} tilt0=${tilt0}`); throw null; }
-      // save at A through the preset grid add form
+      await hold(0.25, Number(process.env.E2E_PRESET_A_HOLD_MS || 1500));
+      const panA = await rbSettled("pan");
+      if (panA === null || tilt0 === null) { log("preset_recall", "BLOCKED", `no device readback: panA=${panA} tilt0=${tilt0} ${rbErr}`); throw null; }
+      if (pan0 !== null && Math.abs(panA - pan0) < 5) throw new Error(`pan A too close to start: start=${pan0} A=${panA}`);
       await typeInto(`return document.querySelector('input[aria-label="New preset name"]');`, PN, "preset name input");
       await click(...byText("button", "+ Add"), "+ Add preset");
       await waitFor(() => wd.execute(`return !!document.querySelector('button[title="Recall ${PN}"]');`), cfg.timeouts.uiMs, 200, "preset tile (Go mode)");
       const saveErr = await ptzError();
-      // move to B
-      const mb = appLines().length; await hold(0.25, 400);
-      const evB = uvcAxis("pan", mb); const panB = evB.length ? evB.at(-1).next : null;
+      await hold(0.25, 400);
+      const panB = await rbSettled("pan");
       if (panB === null || Math.abs(panB - panA) <= 1) throw new Error(`move to B too small: A=${panA} B=${panB}`);
-      // recall via UI tile
-      const mr = appLines().length;
       await click(`return document.querySelector('button[title="Recall ${PN}"]:not([disabled])');`, [], "recall tile");
       await sleep(2500);
       const recallErr = await ptzError();
-      // app readback after recall: one small tap; its first cur is the post-recall pan
-      const mt = appLines().length; await hold(0.25, 60);
-      const evR = uvcAxis("pan", mt); const panRecalled = evR.length ? evR[0].cur : null;
-      const pl = appLines().slice(mk).filter((l) => /save_preset|preset recall|recall_preset|Preset \d+ not found|TransportError/i.test(l)).map((l) => l.trim().replace(/^\S+\s+/, "")).slice(0, 6);
-      // restore pan to the real_ptz start, tilt to tilt0
-      const panR = await restoreAxis("pan", mt, pan0, (s, ms) => hold(0.25 * s, ms));
-      const tm2 = appLines().length; await tap(0, -0.25, 60);
-      const tiltNow = evT(tm2).length ? evT(tm2)[0].cur : null;
-      const tiltR2 = await restoreAxis("tilt", tm2, tilt0, (s, ms) => tap(0, -0.25 * s, ms));
-      const d = `start=${pan0} A=${panA} B=${panB} recalled=${panRecalled} tol=1 | tilt start=${tilt0} afterRecall=${tiltNow} | restore pan->${panR.final} (${panR.taps} taps) tilt->${tiltR2.final} (${tiltR.taps}+${tiltR2.taps} taps)${saveErr ? " saveErr=" + saveErr : ""}${recallErr ? " recallErr=" + recallErr : ""} | app.log: ${pl.join(" || ")}`;
-      fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/preset-recall.json`, JSON.stringify({ pan0, panA, panB, panRecalled, tilt0, tiltNow, panR, tiltR2, log: appLines().slice(mk).filter((l) => /preset|recall/i.test(l)) }));
+      const panRecalled = await rbSettled("pan"), tiltRecalled = await rbSettled("tilt");
+      const pl = appLines().slice(mk).filter((l) => /save_preset|preset recall|recall_preset|pose readback|Preset \d+ not found|TransportError/i.test(l)).map((l) => l.trim().replace(/^\S+\s+/, "")).slice(0, 6);
+      const panR = await returnTo("pan", pan0, (s, big) => (big ? hold(0.25 * s * panSign, 0) : nudge(0.25 * s * panSign, 0)));
+      // tilt +stick direction is learned by returnTo on its first move (tiltSign); only moves if recall changed tilt.
+      const tiltR2 = await returnTo("tilt", tilt0, (s, big) => (big ? tap(0, -0.25 * s * tiltSign, 0) : nudgeXY(0, -0.25 * s * tiltSign)), true);
+      const d = `start=${pan0} A=${panA} B=${panB} recalled=${panRecalled} tol=1 (device readback) | tilt start=${tilt0} afterRecall=${tiltRecalled} | restore pan->${panR.final} (${panR.taps} steps) tilt->${tiltR2.final} (${tiltR2.taps} steps)${saveErr ? " saveErr=" + saveErr : ""}${recallErr ? " recallErr=" + recallErr : ""} | app.log: ${pl.join(" || ")}`;
+      fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/preset-recall.json`, JSON.stringify({ pan0, panA, panB, panRecalled, tilt0, tiltRecalled, panR, tiltR2, log: appLines().slice(mk).filter((l) => /preset|recall|readback/i.test(l)) }));
       const ok = panRecalled !== null && Math.abs(panRecalled - panA) <= 1 && !recallErr;
       log("preset_recall", ok ? "PASS" : "FAIL", d);
-      if (panR.final !== pan0 || tiltR2.final !== tilt0) log("restore_pose", "FAIL", `camera not restored: pan ${panR.final}/${pan0} tilt ${tiltR2.final}/${tilt0}`);
+      if (panR.final !== pan0 || tiltR2.final !== tilt0) log("restore_pose", "FAIL", `camera not restored: pan ${panR.final}/${pan0} tilt ${tiltR2.final}/${tilt0} (device readback)`);
     } catch (e) { if (e) log("preset_recall", "FAIL", e.message); }
   } catch (e) { if (e) log("real_ptz", "FAIL", e.message); }
 } catch (e) {
