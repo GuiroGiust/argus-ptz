@@ -3,6 +3,8 @@
 //! Windows: DirectShow `IAMCameraControl` (pan/tilt/zoom).
 //! Other OS: compile-time stub returning a clear error.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use tracing::info;
 
@@ -56,22 +58,30 @@ fn relative_delta(range: &PropRange, axis: f64, speed: f64) -> i32 {
     d
 }
 
+/// How long after our last command the readback is allowed to lag it. The PTZ loop ticks
+/// every 50 ms and the OBSBOT readback trails a held move by 2-3 ticks.
+const READBACK_SETTLE: Duration = Duration::from_millis(500);
+
 /// Raw value to send for one relative tick, or `None` when it would not move.
 ///
-/// Steps from `last_cmd` (what we last sent this axis) while the readback is within one
-/// step of it: the OBSBOT reads back 1 above a negative value just set, so stepping from
-/// the readback resent the same value forever. A readback further away means the camera
-/// moved externally (or this is the first tick), so trust the readback.
+/// `last` is what we last sent this axis and how long ago. Step from it while a move is
+/// in flight (sent within [`READBACK_SETTLE`]) whatever the readback says: the OBSBOT
+/// readback lags a held move and also reads 1 above a negative value just set, and
+/// stepping from the readback resent or reversed values. Once settled, keep `last` if
+/// the readback is within one step of it; otherwise the camera moved externally (or this
+/// is the first tick), so trust the readback.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn relative_target(
     range: &PropRange,
     readback: i32,
-    last_cmd: Option<i32>,
+    last: Option<(i32, Duration)>,
     axis: f64,
     speed: f64,
 ) -> Option<i32> {
-    let base = match last_cmd {
-        Some(c) if (readback - c).abs() <= range.step => range.clamp(c),
+    let base = match last {
+        Some((c, age)) if age < READBACK_SETTLE || (readback - c).abs() <= range.step => {
+            range.clamp(c)
+        }
         _ => readback,
     };
     let next = range.clamp(base + relative_delta(range, axis, speed));
@@ -84,22 +94,25 @@ fn relative_target(
 mod last_commanded {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     type Key = (String, u32, i32);
 
-    fn map() -> &'static Mutex<HashMap<Key, i32>> {
-        static MAP: OnceLock<Mutex<HashMap<Key, i32>>> = OnceLock::new();
+    fn map() -> &'static Mutex<HashMap<Key, (i32, Instant)>> {
+        static MAP: OnceLock<Mutex<HashMap<Key, (i32, Instant)>>> = OnceLock::new();
         MAP.get_or_init(Default::default)
     }
 
-    pub fn get(device: &str, index: u32, prop: i32) -> Option<i32> {
+    /// Last commanded value and its age.
+    pub fn get(device: &str, index: u32, prop: i32) -> Option<(i32, Duration)> {
         let m = map().lock().unwrap_or_else(|e| e.into_inner());
-        m.get(&(device.to_string(), index, prop)).copied()
+        m.get(&(device.to_string(), index, prop))
+            .map(|&(v, at)| (v, at.elapsed()))
     }
 
     pub fn set(device: &str, index: u32, prop: i32, value: i32) {
         let mut m = map().lock().unwrap_or_else(|e| e.into_inner());
-        m.insert((device.to_string(), index, prop), value);
+        m.insert((device.to_string(), index, prop), (value, Instant::now()));
     }
 }
 
@@ -744,77 +757,129 @@ mod tests {
         assert_eq!(r.norm(50), 1.0);
     }
 
-    /// OBSBOT quirk: a negative value just set reads back one higher.
+    const R: PropRange = PropRange { min: -170, max: 170, step: 1 };
+    const TICK: Duration = Duration::from_millis(50);
+    const SETTLED: Duration = Duration::from_secs(2);
+
+    /// Fake OBSBOT axis: readback trails the commands by `lag` ticks and reads one
+    /// above a negative value.
     struct ObsbotLikeAxis {
-        set: i32,
+        sent: Vec<i32>,
+        lag: usize,
     }
 
     impl ObsbotLikeAxis {
+        fn new(start: i32, lag: usize) -> Self {
+            Self { sent: vec![start], lag }
+        }
+
         fn readback(&self) -> i32 {
-            if self.set < 0 {
-                self.set + 1
+            let i = self.sent.len().saturating_sub(1 + self.lag);
+            let v = self.sent[i];
+            if v < 0 {
+                v + 1
             } else {
-                self.set
+                v
             }
+        }
+
+        /// Let the camera catch up (readback = last commanded, quirk included).
+        fn settle(&mut self) {
+            let v = *self.sent.last().unwrap();
+            self.sent.extend(std::iter::repeat(v).take(self.lag));
         }
     }
 
-    /// Drive `ticks` relative steps the way backend::step_axis does; return values sent.
-    fn drive(axis: &mut ObsbotLikeAxis, last: &mut Option<i32>, dir: f64, ticks: usize) -> Vec<i32> {
-        let r = PropRange { min: -170, max: 170, step: 1 };
-        let mut sent = Vec::new();
+    /// Drive `ticks` held relative steps 50 ms apart, the way backend::step_axis does.
+    /// `last` starts as the caller's (value, age); returns the values sent.
+    fn drive(
+        axis: &mut ObsbotLikeAxis,
+        last: &mut Option<(i32, Duration)>,
+        dir: f64,
+        ticks: usize,
+    ) -> Vec<i32> {
+        let mut out = Vec::new();
         for _ in 0..ticks {
-            if let Some(next) = relative_target(&r, axis.readback(), *last, dir, 0.05) {
-                axis.set = next;
-                *last = Some(next);
-                sent.push(next);
+            match relative_target(&R, axis.readback(), *last, dir, 0.05) {
+                Some(next) => {
+                    axis.sent.push(next);
+                    *last = Some((next, TICK));
+                    out.push(next);
+                }
+                None => axis.sent.push(*axis.sent.last().unwrap()),
             }
         }
-        sent
+        out
+    }
+
+    fn strictly(sent: &[i32], dir: i32) -> bool {
+        sent.windows(2).all(|w| (w[1] - w[0]).signum() == dir)
     }
 
     #[test]
     fn negative_steps_keep_moving_on_obsbot_readback() {
-        let mut axis = ObsbotLikeAxis { set: 0 };
+        let mut axis = ObsbotLikeAxis::new(0, 0);
         let mut last = None;
         let sent = drive(&mut axis, &mut last, -1.0, 20);
         assert_eq!(sent.len(), 20);
-        assert!(sent.windows(2).all(|w| w[1] < w[0]), "{sent:?}");
-        assert!(axis.set <= -20);
+        assert!(strictly(&sent, -1), "{sent:?}");
+    }
+
+    #[test]
+    fn lagging_readback_never_reverses_a_held_move() {
+        for lag in [2, 3] {
+            for (start, dir) in [(-10, -1.0), (-10, 1.0), (20, -1.0), (20, 1.0)] {
+                let mut axis = ObsbotLikeAxis::new(start, lag);
+                let mut last = Some((start, SETTLED));
+                let sent = drive(&mut axis, &mut last, dir, 30);
+                assert_eq!(sent.len(), 30, "lag={lag} start={start} dir={dir}");
+                assert!(strictly(&sent, dir as i32), "lag={lag} {sent:?}");
+                assert_eq!(*sent.last().unwrap(), start + 30 * dir as i32);
+            }
+        }
+    }
+
+    #[test]
+    fn taps_return_exactly_with_lag() {
+        // Left tap, settle, right tap of the same length lands on the start value.
+        let mut axis = ObsbotLikeAxis::new(-12, 3);
+        let mut last = Some((-12, SETTLED));
+        drive(&mut axis, &mut last, -1.0, 5);
+        axis.settle();
+        last = last.map(|(v, _)| (v, SETTLED));
+        let back = drive(&mut axis, &mut last, 1.0, 5);
+        assert_eq!(*back.last().unwrap(), -12, "{back:?}");
     }
 
     #[test]
     fn negative_steps_continue_after_absolute_set() {
         // Absolute set of -12 recorded as last commanded; device reads -11.
-        let mut axis = ObsbotLikeAxis { set: -12 };
-        let mut last = Some(-12);
-        let sent = drive(&mut axis, &mut last, -1.0, 3);
-        assert_eq!(sent, vec![-13, -14, -15]);
+        let mut axis = ObsbotLikeAxis::new(-12, 0);
+        let mut last = Some((-12, SETTLED));
+        assert_eq!(drive(&mut axis, &mut last, -1.0, 3), vec![-13, -14, -15]);
     }
 
     #[test]
     fn positive_steps_unchanged() {
-        let r = PropRange { min: -170, max: 170, step: 1 };
-        // With or without a matching last command, positive ticks step from the same base.
-        assert_eq!(relative_target(&r, 10, None, 1.0, 0.05), Some(11));
-        assert_eq!(relative_target(&r, 10, Some(10), 1.0, 0.05), Some(11));
-        let mut axis = ObsbotLikeAxis { set: 0 };
+        assert_eq!(relative_target(&R, 10, None, 1.0, 0.05), Some(11));
+        assert_eq!(relative_target(&R, 10, Some((10, SETTLED)), 1.0, 0.05), Some(11));
+        let mut axis = ObsbotLikeAxis::new(0, 0);
         let mut last = None;
         assert_eq!(drive(&mut axis, &mut last, 1.0, 3), vec![1, 2, 3]);
     }
 
     #[test]
-    fn external_move_trusts_readback() {
-        let r = PropRange { min: -170, max: 170, step: 1 };
-        assert_eq!(relative_target(&r, 50, Some(-5), -1.0, 0.05), Some(49));
+    fn external_move_after_settle_trusts_readback() {
+        assert_eq!(relative_target(&R, 50, Some((-5, SETTLED)), -1.0, 0.05), Some(49));
+        // Mid-move the readback is ignored, even when far off.
+        assert_eq!(relative_target(&R, 50, Some((-5, TICK)), -1.0, 0.05), Some(-6));
     }
 
     #[test]
     fn stops_at_range_limit() {
-        let r = PropRange { min: -170, max: 170, step: 1 };
-        // At min: device reads -169, last commanded -170 -> nothing to send.
-        assert_eq!(relative_target(&r, -169, Some(-170), -1.0, 0.05), None);
-        assert_eq!(relative_target(&r, 170, Some(170), 1.0, 0.05), None);
+        assert_eq!(relative_target(&R, -169, Some((-170, TICK)), -1.0, 0.05), None);
+        assert_eq!(relative_target(&R, -169, Some((-170, SETTLED)), -1.0, 0.05), None);
+        assert_eq!(relative_target(&R, 170, Some((170, SETTLED)), 1.0, 0.05), None);
     }
 
     #[test]
