@@ -185,7 +185,26 @@ pub(crate) fn hardware_mft_user_message() -> &'static str {
     "Hardware video ran out of resources (0xC00D3704). A 1080p60 stream can block a second camera; 1080p30 can share. Argus asked other cameras to drop to 30 fps and retried. Set the other camera to 30 fps, or close apps using a webcam, then try again."
 }
 
-fn emit_capture_failure(app_handle: &Option<tauri::AppHandle>, camera_id: &str, message: &str) {
+/// Fatal-capture callback, run on the capture `std::thread`. start_video installs one that
+/// checks session ownership and updates backend status; without one (preview) the old
+/// direct FE emit is kept.
+pub type CaptureFailureSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn emit_capture_failure(
+    app_handle: &Option<tauri::AppHandle>,
+    on_failure: &Option<CaptureFailureSink>,
+    running: &AtomicBool,
+    camera_id: &str,
+    message: &str,
+) {
+    // A deliberately stopped source (stop()/drop cleared `running`) reports nothing.
+    if !running.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(sink) = on_failure {
+        sink(message);
+        return;
+    }
     let Some(ah) = app_handle else {
         return;
     };
@@ -254,6 +273,7 @@ fn open_camera_resilient(
 pub struct UvcVideoSource {
     camera_id: String,
     app_handle: Option<tauri::AppHandle>,
+    on_failure: Option<CaptureFailureSink>,
     device_index: u32,
     device_name: String,
     width: u32,
@@ -280,6 +300,7 @@ impl UvcVideoSource {
         Self {
             camera_id,
             app_handle,
+            on_failure: None,
             device_index: uvc.device_index,
             device_name: uvc.device_name,
             width: uvc.width,
@@ -295,6 +316,11 @@ impl UvcVideoSource {
             join: None,
             ring,
         }
+    }
+
+    pub fn with_failure_sink(mut self, sink: CaptureFailureSink) -> Self {
+        self.on_failure = Some(sink);
+        self
     }
 }
 
@@ -318,6 +344,7 @@ impl VideoSource for UvcVideoSource {
         let ring = self.ring.clone();
         let cam_id = self.camera_id.clone();
         let app_handle = self.app_handle.clone();
+        let on_failure = self.on_failure.clone();
         let thread_name = format!("uvc-{cam_id}");
         let device_index = resolved_index;
         let device_name = resolved_name;
@@ -438,6 +465,8 @@ impl VideoSource for UvcVideoSource {
                                 if downshift_failures >= 5 {
                                     emit_capture_failure(
                                         &app_handle,
+                                        &on_failure,
+                                        &running,
                                         &cam_id,
                                         hardware_mft_user_message(),
                                     );
@@ -608,7 +637,7 @@ impl VideoSource for UvcVideoSource {
                                 }
                                 let message = hardware_mft_user_message();
                                 tracing::error!("[{thread_name}] {message} detail={err_s}");
-                                emit_capture_failure(&app_handle, &cam_id, message);
+                                emit_capture_failure(&app_handle, &on_failure, &running, &cam_id, message);
                                 break;
                             }
                             consecutive_errors += 1;
@@ -621,6 +650,8 @@ impl VideoSource for UvcVideoSource {
                                 );
                                 emit_capture_failure(
                                     &app_handle,
+                                    &on_failure,
+                                    &running,
                                     &cam_id,
                                     &format!("{MAX_ERRORS} consecutive frame errors"),
                                 );

@@ -189,6 +189,26 @@ impl CameraManager {
         }
     }
 
+    /// Control connect starting: Connecting, but never over a CURRENT Streaming
+    /// (start_video may have committed after connect_camera's snapshot).
+    pub fn mark_control_connecting(&mut self, id: &Uuid) {
+        if let Some(cam) = self.cameras.get_mut(id) {
+            if !matches!(cam.status, CameraConnectionStatus::Streaming) {
+                cam.status = CameraConnectionStatus::Connecting;
+            }
+        }
+    }
+
+    /// Control connect/probe succeeded: Connected, but keep a CURRENT Streaming (read under
+    /// this write lock, not a pre-probe snapshot). Returns the status now set.
+    pub fn mark_control_connected(&mut self, id: &Uuid) -> Option<CameraConnectionStatus> {
+        let cam = self.cameras.get_mut(id)?;
+        if !matches!(cam.status, CameraConnectionStatus::Streaming) {
+            cam.status = CameraConnectionStatus::Connected;
+        }
+        Some(cam.status.clone())
+    }
+
     pub fn camera_count(&self) -> usize {
         self.cameras.len()
     }
@@ -211,6 +231,22 @@ impl CameraManager {
         C: Fn(Uuid, CameraConnectionStatus) + Send + Sync + 'static,
     {
         tauri::async_runtime::spawn(run_reconnect_loop(manager, gate, probe, on_change))
+    }
+
+    /// The loop future itself, so other modules' tests can drive it on paused tokio time.
+    #[cfg(test)]
+    pub(crate) fn reconnect_loop<P, Fut, C>(
+        manager: Arc<RwLock<Self>>,
+        gate: Arc<ReconnectGate>,
+        probe: P,
+        on_change: C,
+    ) -> impl Future<Output = ()>
+    where
+        P: Fn(ControlConnectionSettings) -> Fut,
+        Fut: Future<Output = Result<String, AppError>>,
+        C: Fn(Uuid, CameraConnectionStatus),
+    {
+        run_reconnect_loop(manager, gate, probe, on_change)
     }
 }
 

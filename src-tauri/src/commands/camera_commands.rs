@@ -454,48 +454,41 @@ pub async fn connect_camera(
             .camera_manager
             .write()
             .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-        mgr.update_camera_status(&uuid, CameraConnectionStatus::Connecting);
+        mgr.mark_control_connecting(&uuid);
     }
     emit_camera_status(&app, &id, "Connecting");
 
     // Protocol None: control-ready without a transport (video-only).
     if matches!(control.protocol, CameraProtocol::None) {
-        let status = if was_streaming {
-            CameraConnectionStatus::Streaming
-        } else {
-            CameraConnectionStatus::Connected
-        };
-        let status_str = if was_streaming { "Streaming" } else { "Connected" };
-        {
+        let status = {
             let mut mgr = state
                 .camera_manager
                 .write()
                 .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-            mgr.update_camera_status(&uuid, status);
-        }
+            mgr.mark_control_connected(&uuid)
+        };
         state.reconnect_gate.set_auto_reconnect(uuid, true);
-        emit_camera_status(&app, &id, status_str);
+        if let Some(status) = status {
+            emit_camera_status(&app, &id, &format!("{status:?}"));
+        }
         tracing::info!(id = %id, "connect_camera: protocol None — Connected (no transport)");
         return Ok(());
     }
 
     match probe_control_connection(&control).await {
         Ok(msg) => {
-            let status = if was_streaming {
-                CameraConnectionStatus::Streaming
-            } else {
-                CameraConnectionStatus::Connected
-            };
-            let status_str = if was_streaming { "Streaming" } else { "Connected" };
-            {
+            // Preserve a CURRENT Streaming (start_video may finish during the probe).
+            let status = {
                 let mut mgr = state
                     .camera_manager
                     .write()
                     .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-                mgr.update_camera_status(&uuid, status);
-            }
+                mgr.mark_control_connected(&uuid)
+            };
             state.reconnect_gate.set_auto_reconnect(uuid, true);
-            emit_camera_status(&app, &id, status_str);
+            if let Some(status) = status {
+                emit_camera_status(&app, &id, &format!("{status:?}"));
+            }
             tracing::info!(id = %id, %msg, "connect_camera: ok");
             Ok(())
         }
