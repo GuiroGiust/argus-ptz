@@ -116,14 +116,16 @@ mod last_commanded {
     }
 }
 
-/// App pan/tilt sign -> UVC device sign. The OBSBOT turns the opposite way to the app's
-/// convention on UVC CT pan/tilt; OSC already inverts both (obsbot_osc.rs, C# parity).
-/// Applied once at the transport boundary (relative, absolute, recall, readback), so
-/// stored poses and presets stay in app convention. Self-inverse.
-const PAN_TILT_SIGN: f64 = -1.0;
+/// App pan sign -> UVC device sign. On UVC CT the OBSBOT pans opposite to the app's
+/// convention (matches OSC's yaw inversion); UVC tilt already matches, so it is untouched
+/// (verified on hardware, UVC-NEG r3). Applied to every UVC camera at the transport
+/// boundary (relative, absolute, recall, readback), so stored poses and presets stay in
+/// app convention. Self-inverse.
+const PAN_SIGN: f64 = -1.0;
+const TILT_SIGN: f64 = 1.0;
 
 fn flip_pan_tilt(pan: f64, tilt: f64) -> (f64, f64) {
-    (pan * PAN_TILT_SIGN, tilt * PAN_TILT_SIGN)
+    (pan * PAN_SIGN, tilt * TILT_SIGN)
 }
 
 /// UVC Camera Terminal control transport.
@@ -888,11 +890,10 @@ mod tests {
     }
 
     #[test]
-    fn pan_tilt_sign_matches_osc() {
-        // OSC: right stick (pan > 0) -> yaw delta < 0. UVC must send the same sign.
-        let (p, t) = flip_pan_tilt(1.0, 1.0);
-        assert!(p < 0.0 && t < 0.0);
-        assert_eq!(flip_pan_tilt(0.0, 0.0), (0.0, 0.0));
+    fn pan_flipped_tilt_kept() {
+        // Hardware (UVC-NEG r3): pan must invert to move right; tilt already moves up.
+        assert_eq!(flip_pan_tilt(1.0, 1.0), (-1.0, 1.0));
+        assert_eq!(flip_pan_tilt(-0.5, -0.25), (0.5, -0.25));
     }
 
     #[test]
@@ -904,7 +905,7 @@ mod tests {
             let (app_p, app_t) = flip_pan_tilt(R.norm(raw_p), R.norm(raw_t));
             let one_step = 2.0 / R.span() as f64;
             assert!((app_p - n).abs() <= one_step, "pan n={n} back={app_p}");
-            assert!((app_t + n).abs() <= one_step, "tilt n={n} back={app_t}");
+            assert!((app_t - -n).abs() <= one_step, "tilt n={n} back={app_t}");
         }
     }
 
