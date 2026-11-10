@@ -116,6 +116,16 @@ mod last_commanded {
     }
 }
 
+/// App pan/tilt sign -> UVC device sign. The OBSBOT turns the opposite way to the app's
+/// convention on UVC CT pan/tilt; OSC already inverts both (obsbot_osc.rs, C# parity).
+/// Applied once at the transport boundary (relative, absolute, recall, readback), so
+/// stored poses and presets stay in app convention. Self-inverse.
+const PAN_TILT_SIGN: f64 = -1.0;
+
+fn flip_pan_tilt(pan: f64, tilt: f64) -> (f64, f64) {
+    (pan * PAN_TILT_SIGN, tilt * PAN_TILT_SIGN)
+}
+
 /// UVC Camera Terminal control transport.
 #[derive(Debug)]
 pub struct UvcControlTransport {
@@ -200,8 +210,7 @@ impl CameraTransport for UvcControlTransport {
             // Absolute UVC CT has no continuous "stop" — holding position is a no-op.
             return Ok(());
         }
-        let pan = pan.clamp(-1.0, 1.0);
-        let tilt = tilt.clamp(-1.0, 1.0);
+        let (pan, tilt) = flip_pan_tilt(pan.clamp(-1.0, 1.0), tilt.clamp(-1.0, 1.0));
         let speed = speed.clamp(0.0, 1.0).max(0.05);
         self.run_blocking(move |name, index| {
             backend::adjust_pan_tilt(name, index, pan, tilt, speed)
@@ -225,8 +234,7 @@ impl CameraTransport for UvcControlTransport {
         tilt: f64,
         _speed: f64,
     ) -> TransportResult<()> {
-        let pan = pan.clamp(-1.0, 1.0);
-        let tilt = tilt.clamp(-1.0, 1.0);
+        let (pan, tilt) = flip_pan_tilt(pan.clamp(-1.0, 1.0), tilt.clamp(-1.0, 1.0));
         self.run_blocking(move |name, index| backend::set_pan_tilt_absolute(name, index, pan, tilt))
             .await
     }
@@ -261,11 +269,8 @@ impl CameraTransport for UvcControlTransport {
         let (pan, tilt, zoom) = self
             .run_blocking(backend::get_pose)
             .await?;
-        Ok(Some((
-            pan.unwrap_or(0.0),
-            tilt.unwrap_or(0.0),
-            zoom.unwrap_or(0.0),
-        )))
+        let (pan, tilt) = flip_pan_tilt(pan.unwrap_or(0.0), tilt.unwrap_or(0.0));
+        Ok(Some((pan, tilt, zoom.unwrap_or(0.0))))
     }
 }
 
@@ -880,6 +885,27 @@ mod tests {
         assert_eq!(relative_target(&R, -169, Some((-170, TICK)), -1.0, 0.05), None);
         assert_eq!(relative_target(&R, -169, Some((-170, SETTLED)), -1.0, 0.05), None);
         assert_eq!(relative_target(&R, 170, Some((170, SETTLED)), 1.0, 0.05), None);
+    }
+
+    #[test]
+    fn pan_tilt_sign_matches_osc() {
+        // OSC: right stick (pan > 0) -> yaw delta < 0. UVC must send the same sign.
+        let (p, t) = flip_pan_tilt(1.0, 1.0);
+        assert!(p < 0.0 && t < 0.0);
+        assert_eq!(flip_pan_tilt(0.0, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn pan_tilt_flip_round_trips_through_device_units() {
+        // absolute set: app -> flip -> denorm; readback: norm -> flip -> app.
+        for n in [-1.0, -0.37, 0.0, 0.25, 1.0] {
+            let (dev_p, dev_t) = flip_pan_tilt(n, -n);
+            let (raw_p, raw_t) = (R.denorm(dev_p), R.denorm(dev_t));
+            let (app_p, app_t) = flip_pan_tilt(R.norm(raw_p), R.norm(raw_t));
+            let one_step = 2.0 / R.span() as f64;
+            assert!((app_p - n).abs() <= one_step, "pan n={n} back={app_p}");
+            assert!((app_t + n).abs() <= one_step, "tilt n={n} back={app_t}");
+        }
     }
 
     #[test]
