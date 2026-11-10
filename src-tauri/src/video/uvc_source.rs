@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,52 @@ fn open_candidates(prefer_w: u32, prefer_h: u32) -> Vec<(u32, u32)> {
         }
     });
     candidates
+}
+
+/// Last mode that opened per (device, snapped request), in memory only. Lets the
+/// next open skip candidates the device already rejected (e.g. OBSBOT 640×360).
+type OpenModeMap = HashMap<(String, (u32, u32)), (u32, u32)>;
+static OPEN_MODE_CACHE: OnceLock<Mutex<OpenModeMap>> = OnceLock::new();
+
+/// Stable cache key: normalized device name, else the index.
+fn open_mode_key(device_name: &str, device_index: u32) -> String {
+    let n = super::uvc_resolve::normalize_device_label(device_name).to_lowercase();
+    if n.is_empty() {
+        format!("#{device_index}")
+    } else {
+        n
+    }
+}
+
+fn cached_open_mode(key: &str, prefer_w: u32, prefer_h: u32) -> Option<(u32, u32)> {
+    let snapped = snap_capture_mode(prefer_w, prefer_h);
+    OPEN_MODE_CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .ok()?
+        .get(&(key.to_string(), snapped))
+        .copied()
+}
+
+fn remember_open_mode(key: &str, prefer_w: u32, prefer_h: u32, mode: (u32, u32)) {
+    let snapped = snap_capture_mode(prefer_w, prefer_h);
+    if let Ok(mut m) = OPEN_MODE_CACHE.get_or_init(Default::default).lock() {
+        m.insert((key.to_string(), snapped), mode);
+    }
+}
+
+/// `open_candidates` with a previously working mode moved to the front.
+fn open_candidates_cached(
+    prefer_w: u32,
+    prefer_h: u32,
+    cached: Option<(u32, u32)>,
+) -> Vec<(u32, u32)> {
+    let mut c = open_candidates(prefer_w, prefer_h);
+    if let Some(m) = cached {
+        c.retain(|&x| x != m);
+        c.insert(0, m);
+    }
+    c
 }
 
 /// Two 1080p30 streams fit on the GD-NITRO5 hardware decoder. 1080p60 plus
@@ -214,12 +261,14 @@ struct OpenTiming {
 
 /// Try to open the device at Closest to each candidate size until one works.
 fn open_camera_resilient_timed(
+    mode_key: &str,
     device_index: u32,
     prefer_w: u32,
     prefer_h: u32,
     fps: u32,
 ) -> Result<(Camera, u32, u32, OpenTiming), AppError> {
-    let candidates = open_candidates(prefer_w, prefer_h);
+    let candidates =
+        open_candidates_cached(prefer_w, prefer_h, cached_open_mode(mode_key, prefer_w, prefer_h));
     let mut timing = OpenTiming::default();
 
     let mut last_err = String::new();
@@ -241,6 +290,7 @@ fn open_camera_resilient_timed(
                         // Read back actual negotiated size if available after first frame later;
                         // for now store requested snap as baseline.
                         tracing::info!("UVC open ok device={device_index} requested={w}x{h}@{fps}");
+                        remember_open_mode(mode_key, prefer_w, prefer_h, (w, h));
                         return Ok((cam, w, h, timing));
                     }
                     Err(e) => {
@@ -269,12 +319,13 @@ fn open_camera_resilient_timed(
 }
 
 fn open_camera_resilient(
+    mode_key: &str,
     device_index: u32,
     prefer_w: u32,
     prefer_h: u32,
     fps: u32,
 ) -> Result<(Camera, u32, u32), AppError> {
-    open_camera_resilient_timed(device_index, prefer_w, prefer_h, fps).map(|(c, w, h, _)| (c, w, h))
+    open_camera_resilient_timed(mode_key, device_index, prefer_w, prefer_h, fps).map(|(c, w, h, _)| (c, w, h))
 }
 
 pub struct UvcVideoSource {
@@ -294,6 +345,8 @@ pub struct UvcVideoSource {
     running: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     ring: Arc<RingBuffer1<FramePacket>>,
+    /// Caller already resolved name/index (start_video); skip the next query once.
+    pre_resolved: bool,
 }
 
 impl UvcVideoSource {
@@ -320,7 +373,15 @@ impl UvcVideoSource {
             running: Arc::new(AtomicBool::new(false)),
             join: None,
             ring,
+            pre_resolved: false,
         }
+    }
+
+    /// `uvc` index/name came from `resolve_uvc_device` just now; the first
+    /// `start` reuses them instead of enumerating devices a second time.
+    pub fn with_resolved_device(mut self) -> Self {
+        self.pre_resolved = true;
+        self
     }
 }
 
@@ -332,8 +393,11 @@ impl VideoSource for UvcVideoSource {
         let t_open = Instant::now();
 
         // Resolve by device_name first (stable); index is only a fallback/hint.
-        let (resolved_index, resolved_name) =
-            super::uvc_resolve::resolve_uvc_device(&self.device_name, self.device_index)?;
+        let (resolved_index, resolved_name) = if std::mem::take(&mut self.pre_resolved) {
+            (self.device_index, self.device_name.clone())
+        } else {
+            super::uvc_resolve::resolve_uvc_device(&self.device_name, self.device_index)?
+        };
         let t_enum_ms = t_open.elapsed().as_millis() as u64;
         self.device_index = resolved_index;
         if self.device_name.trim().is_empty() {
@@ -356,6 +420,7 @@ impl VideoSource for UvcVideoSource {
         let desired_h = self.desired_h.clone();
         let thumbnail_active = self.thumbnail_active.clone();
         let device_gate = super::uvc_device_gate::gate_for(&device_name, device_index);
+        let mode_key = open_mode_key(&device_name, device_index);
 
         let (tx, rx) = mpsc::channel();
 
@@ -389,7 +454,7 @@ impl VideoSource for UvcVideoSource {
                 // May temporarily release for UVC PTZ control (dual-open gate).
                 let open_fps = plan.fps;
                 let (cam0, open_w, open_h, mut opened_fps, open_timing) =
-                    match open_camera_resilient_timed(device_index, width, height, open_fps) {
+                    match open_camera_resilient_timed(&mode_key, device_index, width, height, open_fps) {
                         Ok((cam, w, h, timing)) => (cam, w, h, open_fps, timing),
                         Err(e) if is_hardware_mft_exhausted(&e.to_string()) => {
                             UVC_FPS_CAP.store(MULTI_CAM_FPS, Ordering::SeqCst);
@@ -399,6 +464,7 @@ impl VideoSource for UvcVideoSource {
                             );
                             thread::sleep(PEER_DOWNSHIFT_WAIT);
                             match open_camera_resilient_timed(
+                                &mode_key,
                                 device_index,
                                 width,
                                 height,
@@ -452,7 +518,7 @@ impl VideoSource for UvcVideoSource {
                         camera = None;
                         device_gate.set_video_holding(false);
                         set_slot_fps(&mut slot, 0);
-                        match open_camera_resilient(device_index, width, height, cap) {
+                        match open_camera_resilient(&mode_key, device_index, width, height, cap) {
                             Ok((c, ow, oh)) => {
                                 camera = Some(c);
                                 opened_fps = cap;
@@ -495,7 +561,7 @@ impl VideoSource for UvcVideoSource {
                             break;
                         }
                         let resume_fps = capped_fps(fps);
-                        match open_camera_resilient(device_index, width, height, resume_fps) {
+                        match open_camera_resilient(&mode_key, device_index, width, height, resume_fps) {
                             Ok((c, _, _)) => {
                                 camera = Some(c);
                                 opened_fps = resume_fps;
@@ -514,6 +580,7 @@ impl VideoSource for UvcVideoSource {
                                     }
                                     let resume_fps = capped_fps(fps);
                                     if let Ok((c, _, _)) = open_camera_resilient(
+                                        &mode_key,
                                         device_index,
                                         width,
                                         height,
@@ -638,6 +705,7 @@ impl VideoSource for UvcVideoSource {
                                     thread::sleep(PEER_DOWNSHIFT_WAIT);
                                     let retry_fps = capped_fps(opened_fps.min(MULTI_CAM_FPS));
                                     match open_camera_resilient(
+                                        &mode_key,
                                         device_index,
                                         width,
                                         height,
@@ -821,6 +889,48 @@ mod tests {
     fn open_candidates_keeps_preferred_first() {
         let c = open_candidates(1280, 720);
         assert_eq!(c[0], (1280, 720));
+    }
+
+    #[test]
+    fn cached_mode_goes_first_without_duplicates() {
+        let base = open_candidates(640, 360);
+        let c = open_candidates_cached(640, 360, Some((1280, 720)));
+        assert_eq!(c[0], (1280, 720));
+        assert_eq!(c.len(), base.len());
+        assert!(base.iter().all(|m| c.contains(m)));
+        assert_eq!(open_candidates_cached(640, 360, None), base);
+    }
+
+    #[test]
+    fn open_mode_cache_is_per_device_and_request() {
+        let obsbot = open_mode_key("Webcam (OBSBOT Tiny 2 COLD-OPEN-test)", 3);
+        let other = open_mode_key("", 3);
+        assert_eq!(obsbot, "obsbot tiny 2 cold-open-test");
+        assert_eq!(other, "#3");
+        assert_eq!(cached_open_mode(&obsbot, 640, 360), None);
+        remember_open_mode(&obsbot, 640, 360, (1280, 720));
+        // Same snapped request (448×252 cell snaps to 640×360) hits the cache.
+        assert_eq!(cached_open_mode(&obsbot, 448, 252), Some((1280, 720)));
+        // Other request size and other device stay uncached.
+        assert_eq!(cached_open_mode(&obsbot, 1920, 1080), None);
+        assert_eq!(cached_open_mode(&other, 640, 360), None);
+    }
+
+    #[test]
+    fn pre_resolved_is_consumed_by_first_start() {
+        let ring = Arc::new(RingBuffer1::new());
+        let uvc = UvcSettings {
+            device_index: 9999,
+            device_name: "___no_such_device___".into(),
+            width: 640,
+            height: 480,
+            frame_rate: 30,
+        };
+        let mut source = UvcVideoSource::new("test-cam".into(), None, uvc, ring).with_resolved_device();
+        assert!(source.pre_resolved);
+        // No such device: open fails either way, but the flag is spent.
+        assert!(source.start().is_err());
+        assert!(!source.pre_resolved);
     }
 
     #[test]

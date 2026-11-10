@@ -300,7 +300,8 @@ pub async fn start_video(
         Some(app.clone()),
         camera.uvc,
         ring.clone(),
-    );
+    )
+    .with_resolved_device();
 
     let mut session = VideoSession::new(Box::new(source), ring.clone(), cancel.clone());
     if let Err(e) = session.source.start() {
