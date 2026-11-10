@@ -481,6 +481,64 @@ try {
         log("lat_restore", pr.final === p0 && tr.final === t0 ? "PASS" : "FAIL", `pan ${p0}->${pr.final} (${pr.taps} steps) tilt ${t0}->${tr.final} (${tr.taps} steps) zoom ${z0}->${z1} (device readback; zoom restored outside the app if changed)`);
       } catch (e) { log("lat_drive_uvc", "FAIL", e.message); }
     }
+
+    // ── B-032: New Center (preset offset) on the real OBSBOT (UVC), UI only, device readback, tol 1 as preset_recall.
+    // (b) presets saved BEFORE New Center: after New Center each recall lands at saved + offset (same shift for all).
+    // (a) presets saved AFTER New Center (one near a pan limit): each recall lands where it was saved.
+    // Offset is read from the preset header (Δpan/tilt/zoom, app units); expected device shift: pan -Δp*130
+    // (app pan sign is inverted vs raw UVC since c0ab0a4/e6b87bd), tilt +Δt*90. UVC path only: obsbot_osc.rs
+    // hardware-slot recall is not exercised here.
+    try {
+      const TOL = 1, ncLog = appLines().length;
+      const pan0 = startPos, tilt0 = await rbSettled("tilt");
+      const moveTo = async (target) => { const r = await rbSettled("pan"); const d = target - r;
+        if (Math.abs(d) > 3) await hold(0.25 * Math.sign(d) * panSign, Math.min(4000, Math.max(0, 50 * (Math.abs(d) - 4)))); return rbSettled("pan"); };
+      const delta = () => wd.execute(`const s=[...document.querySelectorAll('span[title^="Offset added on recall"]')][0]; return s?s.textContent:null;`);
+      const save = async (name) => {
+        const p = await rbSettled("pan"), t = await rbSettled("tilt");
+        await typeInto(`return document.querySelector('input[aria-label="New preset name"]');`, name, "preset name input");
+        await click(...byText("button", "+ Add"), "+ Add preset");
+        await waitFor(() => wd.execute(`return !!document.querySelector('button[title="Recall ${name}"]');`), cfg.timeouts.uiMs, 200, `tile ${name}`);
+        return { name, p, t, err: await ptzError() };
+      };
+      const recall = async (s) => {
+        await click(`return document.querySelector('button[title="Recall ${s.name}"]:not([disabled])');`, [], `recall ${s.name}`);
+        await sleep(2500); const err = await ptzError();
+        return { ...s, rp: await rbSettled("pan"), rt: await rbSettled("tilt"), rerr: err };
+      };
+      const d0 = await delta();
+      if (!/^Δ0\.00\/0\.00\/0\.00$/.test(d0 || "")) throw new Error(`offset not zero before test: ${d0}`);
+      // (b) saved before New Center: here (start), ~-30, plus E2E Preset A from preset_recall (offset 0 then).
+      const B = [await save("E2E NC-B1")]; await moveTo(-30); B.push(await save("E2E NC-B2"));
+      // New Center at ~-45
+      const ncP = await moveTo(-45), ncT = await rbSettled("tilt");
+      await click(`return document.querySelector('button[title^="Store current pose as recall offset"]:not([disabled])');`, [], "New Center");
+      const dz = await waitFor(async () => { const t = await delta(); return t && !/^Δ0\.00\/0\.00\//.test(t) && t; }, cfg.timeouts.uiMs, 200, "offset shown after New Center");
+      const [op, ot, oz] = dz.slice(1).split("/").map(Number);
+      const ncErr = await ptzError();
+      const shP = Math.round(-op * 130), shT = Math.round(ot * 90);
+      // (a) saved after New Center: at the New Center pose, near the pan limit (~-115), and on the other side (~+20)
+      const A = [await save("E2E NC-A1")]; await moveTo(-115); A.push(await save("E2E NC-A2")); await moveTo(20); A.push(await save("E2E NC-A3"));
+      await moveTo(-5);
+      const rA = []; for (const s of A) rA.push(await recall(s));
+      const rB = []; for (const s of B) rB.push(await recall(s));
+      const okA = rA.every((r) => r.rp !== null && Math.abs(r.rp - r.p) <= TOL && Math.abs(r.rt - r.t) <= TOL && !r.rerr);
+      const okB = rB.every((r) => r.rp !== null && Math.abs(r.rp - (r.p + shP)) <= TOL && Math.abs(r.rt - (r.t + shT)) <= TOL && !r.rerr);
+      const fa = (r) => `${r.name.slice(7)} saved ${r.p}/${r.t} recalled ${r.rp}/${r.rt}${r.rerr ? " err=" + r.rerr : ""}`;
+      const fb = (r) => `${r.name.slice(7)} saved ${r.p}/${r.t} expect ${r.p + shP}/${r.t + shT} recalled ${r.rp}/${r.rt} shift ${r.rp - r.p}/${r.rt - r.t}${r.rerr ? " err=" + r.rerr : ""}`;
+      // clear the offset again (Reset), then restore start pose
+      await click(`return document.querySelector('button[title^="Clear recall offset"]:not([disabled])');`, [], "Reset offset");
+      const dr = await waitFor(async () => { const t = await delta(); return /^Δ0\.00\/0\.00\/0\.00$/.test(t || "") && t; }, cfg.timeouts.uiMs, 200, "offset cleared");
+      await moveTo(pan0);
+      const pr = await returnTo("pan", pan0, (s, big) => (big ? hold(0.25 * s * panSign, 0) : nudge(0.25 * s * panSign, 0)));
+      const tr = await returnTo("tilt", tilt0, (s, big) => (big ? tap(0, -0.25 * s * tiltSign, 0) : nudgeXY(0, -0.25 * s * tiltSign)), true);
+      const ncl = appLines().slice(ncLog).filter((l) => /New Center|preset offset/i.test(l)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, "").trim().replace(/^\S+\s+/, "")).slice(0, 2);
+      fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/new-center.json`, JSON.stringify({ ncP, ncT, dz, shP, shT, rA, rB, pr, tr, log: appLines().slice(ncLog).filter((l) => /preset|offset|recall|readback/i.test(l)) }));
+      const head = `NewCenter at pan/tilt ${ncP}/${ncT} offset ${dz} -> expected shift pan ${shP} tilt ${shT} (raw); tol ${TOL} device readback${ncErr ? " ncErr=" + ncErr : ""}`;
+      log("new_center_a", okA ? "PASS" : "FAIL", `${head} | ${rA.map(fa).join(" ; ")}`);
+      log("new_center_b", okB ? "PASS" : "FAIL", `${rB.map(fb).join(" ; ")} | reset ${dr} | app.log: ${ncl.join(" || ")}`);
+      if (pr.final !== pan0 || tr.final !== tilt0) log("restore_pose", "FAIL", `after new_center: pan ${pr.final}/${pan0} tilt ${tr.final}/${tilt0} (device readback)`);
+    } catch (e) { log("new_center", "FAIL", e.message); }
   } catch (e) { if (e) log("real_ptz", "FAIL", e.message); }
 } catch (e) {
   log("error", "FAIL", e.message);
