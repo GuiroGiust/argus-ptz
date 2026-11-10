@@ -45,6 +45,64 @@ impl PropRange {
 /// Fraction of full range moved per tick at full stick + full speed.
 const RELATIVE_RANGE_FRACTION: f64 = 0.04;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn relative_delta(range: &PropRange, axis: f64, speed: f64) -> i32 {
+    let span = range.span() as f64;
+    let raw = axis * speed * span * RELATIVE_RANGE_FRACTION;
+    let mut d = raw.round() as i32;
+    if d == 0 && axis.abs() > 0.01 {
+        d = range.step * if axis > 0.0 { 1 } else { -1 };
+    }
+    d
+}
+
+/// Raw value to send for one relative tick, or `None` when it would not move.
+///
+/// Steps from `last_cmd` (what we last sent this axis) while the readback is within one
+/// step of it: the OBSBOT reads back 1 above a negative value just set, so stepping from
+/// the readback resent the same value forever. A readback further away means the camera
+/// moved externally (or this is the first tick), so trust the readback.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn relative_target(
+    range: &PropRange,
+    readback: i32,
+    last_cmd: Option<i32>,
+    axis: f64,
+    speed: f64,
+) -> Option<i32> {
+    let base = match last_cmd {
+        Some(c) if (readback - c).abs() <= range.step => range.clamp(c),
+        _ => readback,
+    };
+    let next = range.clamp(base + relative_delta(range, axis, speed));
+    (next != base).then_some(next)
+}
+
+/// Last raw value commanded per (device name, device index, control property).
+/// Process-wide because UVC transports are short-lived (one per command or loop owner).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod last_commanded {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type Key = (String, u32, i32);
+
+    fn map() -> &'static Mutex<HashMap<Key, i32>> {
+        static MAP: OnceLock<Mutex<HashMap<Key, i32>>> = OnceLock::new();
+        MAP.get_or_init(Default::default)
+    }
+
+    pub fn get(device: &str, index: u32, prop: i32) -> Option<i32> {
+        let m = map().lock().unwrap_or_else(|e| e.into_inner());
+        m.get(&(device.to_string(), index, prop)).copied()
+    }
+
+    pub fn set(device: &str, index: u32, prop: i32, value: i32) {
+        let mut m = map().lock().unwrap_or_else(|e| e.into_inner());
+        m.insert((device.to_string(), index, prop), value);
+    }
+}
+
 /// UVC Camera Terminal control transport.
 #[derive(Debug)]
 pub struct UvcControlTransport {
@@ -458,14 +516,24 @@ mod backend {
         })
     }
 
-    fn relative_delta(range: &PropRange, axis: f64, speed: f64) -> i32 {
-        let span = range.span() as f64;
-        let raw = axis * speed * span * RELATIVE_RANGE_FRACTION;
-        let mut d = raw.round() as i32;
-        if d == 0 && axis.abs() > 0.01 {
-            d = range.step * if axis > 0.0 { 1 } else { -1 };
+    /// One relative tick on one axis; see [`relative_target`](super::relative_target).
+    unsafe fn step_axis(
+        ctrl: &IAMCameraControl,
+        device_name: &str,
+        device_index: u32,
+        r: PropRange,
+        prop: i32,
+        axis: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        let cur = get_value(ctrl, prop)?;
+        let last = last_commanded::get(device_name, device_index, prop);
+        if let Some(next) = relative_target(&r, cur, last, axis, speed) {
+            set_value(ctrl, prop, next)?;
+            last_commanded::set(device_name, device_index, prop, next);
+            tracing::debug!(prop, cur, ?last, next, "UVC relative step");
         }
-        d
+        Ok(())
     }
 
     pub fn adjust_pan_tilt(
@@ -478,25 +546,15 @@ mod backend {
         with_control(device_name, device_index, |ctrl, caps, _| unsafe {
             if pan.abs() >= 0.01 {
                 if let Some(r) = caps.pan {
-                    let cur = get_value(ctrl, CameraControl_Pan.0)?;
-                    let next = r.clamp(cur + relative_delta(&r, pan, speed));
-                    if next != cur {
-                        set_value(ctrl, CameraControl_Pan.0, next)?;
-                        tracing::debug!(cur, next, "UVC pan adjusted");
-                    }
+                    step_axis(ctrl, device_name, device_index, r, CameraControl_Pan.0, pan, speed)?;
                 } else {
                     tracing::warn!("UVC pan not supported on this device");
                 }
             }
             if tilt.abs() >= 0.01 {
                 if let Some(r) = caps.tilt {
-                    let cur = get_value(ctrl, CameraControl_Tilt.0)?;
                     // Screen-up is usually positive tilt stick; many UVC devices invert — leave raw.
-                    let next = r.clamp(cur + relative_delta(&r, tilt, speed));
-                    if next != cur {
-                        set_value(ctrl, CameraControl_Tilt.0, next)?;
-                        tracing::debug!(cur, next, "UVC tilt adjusted");
-                    }
+                    step_axis(ctrl, device_name, device_index, r, CameraControl_Tilt.0, tilt, speed)?;
                 } else {
                     tracing::warn!("UVC tilt not supported on this device");
                 }
@@ -515,13 +573,7 @@ mod backend {
             let r = caps.zoom.ok_or_else(|| {
                 AppError::Internal("UVC zoom not supported on this device".into())
             })?;
-            let cur = get_value(ctrl, CameraControl_Zoom.0)?;
-            let next = r.clamp(cur + relative_delta(&r, zoom, speed));
-            if next != cur {
-                set_value(ctrl, CameraControl_Zoom.0, next)?;
-                tracing::debug!(cur, next, "UVC zoom adjusted");
-            }
-            Ok(())
+            step_axis(ctrl, device_name, device_index, r, CameraControl_Zoom.0, zoom, speed)
         })
     }
 
@@ -541,6 +593,19 @@ mod backend {
         })
     }
 
+    /// Absolute set that also becomes the base for the next relative tick.
+    unsafe fn set_absolute(
+        ctrl: &IAMCameraControl,
+        device_name: &str,
+        device_index: u32,
+        prop: i32,
+        value: i32,
+    ) -> TransportResult<()> {
+        set_value(ctrl, prop, value)?;
+        last_commanded::set(device_name, device_index, prop, value);
+        Ok(())
+    }
+
     pub fn set_pan_tilt_absolute(
         device_name: &str,
         device_index: u32,
@@ -549,10 +614,10 @@ mod backend {
     ) -> TransportResult<()> {
         with_control(device_name, device_index, |ctrl, caps, _| unsafe {
             if let Some(r) = caps.pan {
-                set_value(ctrl, CameraControl_Pan.0, r.denorm(pan))?;
+                set_absolute(ctrl, device_name, device_index, CameraControl_Pan.0, r.denorm(pan))?;
             }
             if let Some(r) = caps.tilt {
-                set_value(ctrl, CameraControl_Tilt.0, r.denorm(tilt))?;
+                set_absolute(ctrl, device_name, device_index, CameraControl_Tilt.0, r.denorm(tilt))?;
             }
             if caps.pan.is_none() && caps.tilt.is_none() {
                 return Err(AppError::Internal(
@@ -572,8 +637,7 @@ mod backend {
             let r = caps.zoom.ok_or_else(|| {
                 AppError::Internal("UVC zoom absolute not supported".into())
             })?;
-            set_value(ctrl, CameraControl_Zoom.0, r.denorm(zoom))?;
-            Ok(())
+            set_absolute(ctrl, device_name, device_index, CameraControl_Zoom.0, r.denorm(zoom))
         })
     }
 
@@ -678,6 +742,79 @@ mod tests {
         let r = PropRange { min: 0, max: 10, step: 1 };
         assert_eq!(r.norm(-5), -1.0);
         assert_eq!(r.norm(50), 1.0);
+    }
+
+    /// OBSBOT quirk: a negative value just set reads back one higher.
+    struct ObsbotLikeAxis {
+        set: i32,
+    }
+
+    impl ObsbotLikeAxis {
+        fn readback(&self) -> i32 {
+            if self.set < 0 {
+                self.set + 1
+            } else {
+                self.set
+            }
+        }
+    }
+
+    /// Drive `ticks` relative steps the way backend::step_axis does; return values sent.
+    fn drive(axis: &mut ObsbotLikeAxis, last: &mut Option<i32>, dir: f64, ticks: usize) -> Vec<i32> {
+        let r = PropRange { min: -170, max: 170, step: 1 };
+        let mut sent = Vec::new();
+        for _ in 0..ticks {
+            if let Some(next) = relative_target(&r, axis.readback(), *last, dir, 0.05) {
+                axis.set = next;
+                *last = Some(next);
+                sent.push(next);
+            }
+        }
+        sent
+    }
+
+    #[test]
+    fn negative_steps_keep_moving_on_obsbot_readback() {
+        let mut axis = ObsbotLikeAxis { set: 0 };
+        let mut last = None;
+        let sent = drive(&mut axis, &mut last, -1.0, 20);
+        assert_eq!(sent.len(), 20);
+        assert!(sent.windows(2).all(|w| w[1] < w[0]), "{sent:?}");
+        assert!(axis.set <= -20);
+    }
+
+    #[test]
+    fn negative_steps_continue_after_absolute_set() {
+        // Absolute set of -12 recorded as last commanded; device reads -11.
+        let mut axis = ObsbotLikeAxis { set: -12 };
+        let mut last = Some(-12);
+        let sent = drive(&mut axis, &mut last, -1.0, 3);
+        assert_eq!(sent, vec![-13, -14, -15]);
+    }
+
+    #[test]
+    fn positive_steps_unchanged() {
+        let r = PropRange { min: -170, max: 170, step: 1 };
+        // With or without a matching last command, positive ticks step from the same base.
+        assert_eq!(relative_target(&r, 10, None, 1.0, 0.05), Some(11));
+        assert_eq!(relative_target(&r, 10, Some(10), 1.0, 0.05), Some(11));
+        let mut axis = ObsbotLikeAxis { set: 0 };
+        let mut last = None;
+        assert_eq!(drive(&mut axis, &mut last, 1.0, 3), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn external_move_trusts_readback() {
+        let r = PropRange { min: -170, max: 170, step: 1 };
+        assert_eq!(relative_target(&r, 50, Some(-5), -1.0, 0.05), Some(49));
+    }
+
+    #[test]
+    fn stops_at_range_limit() {
+        let r = PropRange { min: -170, max: 170, step: 1 };
+        // At min: device reads -169, last commanded -170 -> nothing to send.
+        assert_eq!(relative_target(&r, -169, Some(-170), -1.0, 0.05), None);
+        assert_eq!(relative_target(&r, 170, Some(170), 1.0, 0.05), None);
     }
 
     #[test]
