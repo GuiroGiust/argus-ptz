@@ -199,6 +199,26 @@ pub async fn recall_preset_with_offset(
     Ok(())
 }
 
+/// Live absolute pose → stored preset coords in the camera's New Center frame
+/// (B-032: recall adds the offset back, so storing the raw pose counted it twice).
+pub(crate) fn stored_from_pose(
+    state: &AppState,
+    uuid: &Uuid,
+    camera_id: &str,
+    pose: PtzPose,
+) -> CmdResult<(f64, f64, f64)> {
+    let offset = state
+        .camera_manager
+        .read()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?
+        .get_camera(uuid)
+        .map(|c| c.preset_offset)
+        .ok_or_else(|| AppError::CameraNotFound(camera_id.to_string()).to_dto())?;
+    Ok(crate::services::preset_math::preset_from_pose(
+        pose.pan, pose.tilt, pose.zoom, offset,
+    ))
+}
+
 /// Save preset ensuring a non-nil id and auto-assign next number when number == 0 and empty list slot.
 #[tauri::command]
 pub async fn save_preset_v2(
@@ -219,9 +239,8 @@ pub async fn save_preset_v2(
 
     let live = crate::commands::camera_commands::capture_live_pose(&state, &uuid).await;
     if let Some(pose) = live.or_else(|| state.get_last_pose(&uuid)) {
-        preset.pan = pose.pan;
-        preset.tilt = pose.tilt;
-        preset.zoom = pose.zoom;
+        (preset.pan, preset.tilt, preset.zoom) =
+            stored_from_pose(&state, &uuid, &camera_id, pose)?;
     }
 
     let mut mgr = state

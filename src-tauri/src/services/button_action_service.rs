@@ -224,7 +224,15 @@ pub async fn execute_action(
             // Prefer last software pose when available (OBSBOT tracking).
             let (pan, tilt, zoom) = state
                 .get_last_pose(&camera.id)
-                .map(|p| (p.pan, p.tilt, p.zoom))
+                .map(|p| {
+                    // B-032: store in the New Center frame; recall adds the offset back.
+                    crate::services::preset_math::preset_from_pose(
+                        p.pan,
+                        p.tilt,
+                        p.zoom,
+                        camera.preset_offset,
+                    )
+                })
                 .unwrap_or((0.0, 0.0, 0.0));
             let preset = crate::models::CameraPreset {
                 id: uuid::Uuid::new_v4(),

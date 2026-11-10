@@ -604,9 +604,8 @@ pub async fn save_preset(
     let live = capture_live_pose(&state, &uuid).await;
     let captured_live = live.is_some();
     if let Some(pose) = live {
-        preset.pan = pose.pan;
-        preset.tilt = pose.tilt;
-        preset.zoom = pose.zoom;
+        (preset.pan, preset.tilt, preset.zoom) =
+            crate::commands::preset_commands::stored_from_pose(&state, &uuid, &camera_id, pose)?;
         tracing::info!(
             camera = %camera_id,
             pan = pose.pan,
@@ -618,9 +617,8 @@ pub async fn save_preset(
 
     if !captured_live {
         if let Some(pose) = state.get_last_pose(&uuid) {
-            preset.pan = pose.pan;
-            preset.tilt = pose.tilt;
-            preset.zoom = pose.zoom;
+            (preset.pan, preset.tilt, preset.zoom) =
+                crate::commands::preset_commands::stored_from_pose(&state, &uuid, &camera_id, pose)?;
             tracing::info!(
                 camera = %camera_id,
                 pan = pose.pan,
