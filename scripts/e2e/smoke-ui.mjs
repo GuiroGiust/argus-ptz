@@ -113,14 +113,15 @@ const hexOf = (l) => JSON.parse(l).hex;
 const isDrive = (h) => h.startsWith("81 01 06 01") && !h.endsWith("03 03 ff");
 const isStop = (h) => h.startsWith("81 01 06 01") && h.endsWith("03 03 ff");
 // App stdout (attach mode) carries uvc_control debug lines: "UVC pan adjusted cur=X next=Y".
+// UVC-NEG (b5439e1) logs "UVC relative step prop=0|1 cur=X last=Some(L) next=Y" (prop 0 pan, 1 tilt); both formats parse.
 // Lazy \W*? so "next=-1" parses as -1 (greedy \W+ ate the minus sign and read it as +1).
 const appLines = () => (process.env.E2E_APP_LOG && fs.existsSync(process.env.E2E_APP_LOG)
   ? fs.readFileSync(process.env.E2E_APP_LOG, "utf8").replace(/\x1b\[[0-9;]*m/g, "").split("\n") : []);
-const uvcPan = (from) => appLines().slice(from).map((l) => { const m = l.match(/UVC pan adjusted.*?cur\W*?(-?\d+).*?next\W*?(-?\d+)/) || l.match(/cur\W*?(-?\d+).*?next\W*?(-?\d+).*UVC pan adjusted/);
+const uvcPan = (from) => appLines().slice(from).map((l) => { const m = l.match(/UVC (?:pan adjusted|relative step prop=0)\b.*?cur\W*?(-?\d+).*?next\W*?(-?\d+)/) || l.match(/cur\W*?(-?\d+).*?next\W*?(-?\d+).*UVC pan adjusted/);
   return m && { cur: Number(m[1]), next: Number(m[2]), t: Date.parse(l.trim().split(/\s+/)[0]) }; })
   .filter(Boolean);
 // Generic UVC axis readback ("UVC pan|tilt adjusted cur=X next=Y") and xy joystick tap (tilt = vertical drag).
-const uvcAxis = (axis, from) => appLines().slice(from).map((l) => { const m = l.match(new RegExp(`UVC ${axis} adjusted.*?cur\\W*?(-?\\d+).*?next\\W*?(-?\\d+)`));
+const uvcAxis = (axis, from) => appLines().slice(from).map((l) => { const m = l.match(new RegExp(`UVC (?:${axis} adjusted|relative step prop=${axis === "pan" ? 0 : 1})\\b.*?cur\\W*?(-?\\d+).*?next\\W*?(-?\\d+)`));
   return m && { cur: Number(m[1]), next: Number(m[2]) }; }).filter(Boolean);
 async function tap(fx, fy, ms) {
   const j = await waitFor(joystick, cfg.timeouts.uiMs, 200, "joystick");
