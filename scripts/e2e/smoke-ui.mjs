@@ -152,6 +152,20 @@ async function tap(fx, fy, ms) {
     { type: "pointerMove", origin: "viewport", x: j.x + dx + Math.sign(dx), y: j.y + dy + Math.sign(dy), duration: 0 }] }]);
   await sleep(ms); await stickUp(); await sleep(1500);
 }
+// Content shift between two 32x18 grey samples: s such that B[y][x+s] ~ A[y][x] (axis "x") or B[y+s][x] ~ A[y][x]
+// (axis "y"), s in -8..8 (-5..5 for y), mean abs error over the overlap. conclusive = best error < 0.8 x zero-shift error.
+function shift(A, B, axis) {
+  const W = 32, H = 18, R = axis === "x" ? 8 : 5; let best = { s: 0, e: Infinity }, e0 = 0;
+  for (let k = -R; k <= R; k++) {
+    let t = 0, n = 0;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const xx = axis === "x" ? x + k : x, yy = axis === "y" ? y + k : y;
+      if (xx < 0 || xx >= W || yy < 0 || yy >= H) continue; t += Math.abs(A[y * W + x] - B[yy * W + xx]); n++;
+    }
+    const e = t / n; if (k === 0) e0 = e; if (e < best.e) best = { s: k, e };
+  }
+  return { s: best.s, err: +best.e.toFixed(1), err0: +e0.toFixed(1), conclusive: best.s !== 0 && best.e < 0.8 * e0 };
+}
 // ── Device readback (read-only): scripts/e2e/uvc-read.ps1 -> {"pan","tilt","zoom"} raw units, Windows only.
 // Used for every real-camera position decision and pass check, so a commanded value running ahead of
 // the camera (358ce31: up to ~5 steps) can't cause overshoot or a false return.
@@ -322,6 +336,25 @@ try {
     const returned = finalPos !== null && Math.abs(finalPos - target) <= TOL;
     if (err || viscaDuring) log("real_ptz", "FAIL", detail);
     else log("real_ptz", didMove && returned ? "PASS" : "FAIL", `${detail} moved=${didMove} return=${returned ? "within " + TOL : "NOT returned"}`);
+
+    // ── Direction (camera view): joystick right must turn the view right = scene content shifts LEFT (s<0);
+    // left -> content RIGHT (s>0); up -> content DOWN (s>0, y grows downwards); down -> content UP.
+    try {
+      const fmt = (r) => `${r.s >= 0 ? "+" : ""}${r.s}px(err ${r.err}/${r.err0})`;
+      const R = shift(a1, b, "x"), L = shift(b, bl, "x");
+      const t0 = await rbSettled("tilt"); const f0 = await settled();
+      await tap(0, -0.25, 400); const fU = await settled(); const tU = await rbSettled("tilt");
+      await tap(0, 0.25, 400); const fD = await settled(); const tD = await rbSettled("tilt");
+      const U = shift(f0, fU, "y"), D = shift(fU, fD, "y");
+      const tr = await returnTo("tilt", t0, (sg, big) => (big ? tap(0, -0.25 * sg * tiltSign, 0) : nudgeXY(0, -0.25 * sg * tiltSign)), true);
+      const checks = [["right", R, -1], ["left", L, 1], ["up", U, 1], ["down", D, -1]];
+      const bad = checks.filter(([, r, w]) => r.conclusive && Math.sign(r.s) !== w).map(([n]) => n);
+      const inc = checks.filter(([, r]) => !r.conclusive).map(([n]) => n);
+      const dd = `content shift right=${fmt(R)} left=${fmt(L)} up=${fmt(U)} down=${fmt(D)} | pan ${startPos}->${afterRight} (stick right) | tilt ${t0}->${tU} (up)->${tD} (down) restored->${tr.final} (${tr.taps} steps)`;
+      fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/direction.json`, JSON.stringify({ a1, b, bl, f0, fU, fD, R, L, U, D, t0, tU, tD, tr }));
+      log("direction", bad.length ? "FAIL" : inc.length ? "INCONCLUSIVE" : "PASS", `${bad.length ? "inverted: " + bad.join(",") + "; " : ""}${inc.length ? "inconclusive: " + inc.join(",") + "; " : ""}${dd}`);
+      if (tr.final !== t0) log("restore_pose", "FAIL", `tilt not restored after direction step: ${tr.final}/${t0} (device readback)`);
+    } catch (e) { log("direction", "FAIL", e.message); }
 
     // ── JOY-THROTTLE quick drag on the real OBSBOT (UVC), then exact return ──
     try {
