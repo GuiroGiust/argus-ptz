@@ -24,6 +24,18 @@ Log target `argus_ptz_lat`, all at INFO (on by default: the app's default filter
 - Latency dashboard event `latency-sample` now also carries `p50_ms` / `p95_ms`
   (rolling 100 version-inquiry RTTs, every 2 s).
 
+## Input stage (controller → IPC, budget p95 < 16 ms, spec §8.2)
+
+- `stage="input"` (input_service_windows HID poller, Windows only): HID queue drained
+  (report in hand) → `controller-axis-changed` emit returned. Fields: `n`, `p50_ms`,
+  `p95_ms`, `max_ms`, `total`. Rolling window of 200; logged every 100 axis emits
+  (~5 s of stick at the 50 ms poll). Message: `controller input->ipc latency`.
+- Not included: the 0–50 ms wait for the next poll (POLL_INTERVAL) and WebView delivery
+  after emit returns.
+- Measure: same run as below with a HID controller plugged in. Drive the stick ≥ 60 s,
+  then `Select-String 'stage="input"' ptz-lat.log`. Take the last line; pass if
+  `p95_ms < 16`. Record in ROADMAP l113.
+
 ## How to run the 60 s measure on GD-NITRO5 (Windows, PowerShell)
 
 1. `cd src-tauri; cargo check; cargo clippy --all-targets; cargo test` (must be green).
@@ -39,4 +51,5 @@ Log target `argus_ptz_lat`, all at INFO (on by default: the app's default filter
 
 ## Status
 
-Instrumented on branch task/PTZ-LAT, awaiting hardware measure.
+PTZ dispatch/ack instrumentation merged to main (PR #14), awaiting hardware measure.
+Input stage instrumented on branch task/INPUT-LAT, awaiting hardware measure.

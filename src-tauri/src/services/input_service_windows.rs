@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice};
 use tauri::{AppHandle, Emitter, Manager};
@@ -17,6 +17,7 @@ use crate::models::{
 };
 use crate::services::hid_report_parser;
 use crate::services::input_service::AxisUpdate;
+use crate::services::latency_window::LatencyWindow;
 
 /// Path to the last-used-profiles mapping file
 fn last_used_profiles_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -130,6 +131,29 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RETRY_INTERVAL: Duration = Duration::from_millis(200);
 /// When no gamepad is present, avoid hammering SetupAPI via refresh_devices().
 const EMPTY_REDISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Log rolling input p50/p95 every N axis emits (~5 s of continuous stick at 50 ms polls).
+const INPUT_LAT_LOG_EVERY: u64 = 100;
+
+/// HID report in hand → CONTROLLER_AXIS_CHANGED emit returned. In-thread bookkeeping, no locks.
+fn record_input(window: &mut LatencyWindow, report_in_hand: Instant) {
+    window.record(report_in_hand.elapsed());
+    if window.total() % INPUT_LAT_LOG_EVERY != 0 {
+        return;
+    }
+    if let Some(s) = window.summary() {
+        tracing::info!(
+            target: "argus_ptz_lat",
+            stage = "input",
+            n = s.n,
+            p50_ms = s.p50_ms,
+            p95_ms = s.p95_ms,
+            max_ms = s.max_ms,
+            total = window.total(),
+            "controller input->ipc latency"
+        );
+    }
+}
 
 /// Case-insensitive axis lookup so profile keys like `LEFT_X` match HID `left_x`.
 fn get_axis_by_name(axes: &HashMap<String, f64>, name: &str) -> f64 {
@@ -439,12 +463,15 @@ impl HidPoller {
                 let mut noise_mask: HashMap<String, std::collections::HashSet<usize>> = HashMap::new();
                 const NOISE_HIT_THRESHOLD: u32 = 25; // ~1.25s of continuous change at 50ms
                 const NOISE_ONLY_EMIT_EVERY: u64 = 8; // still refresh UI occasionally for clocks
+                let mut input_lat = LatencyWindow::new(200);
 
                 'poll: while running.load(Ordering::SeqCst) {
                     poll_count += 1;
                     let mut i = 0;
 
                     while i < poll_list.len() {
+                        // set once the HID queue is drained: the report is in hand from there on.
+                        let report_in_hand;
                         let (raw_axes, removed, buf_bytes) = {
                             let entry = &mut poll_list[i];
                             let report_len = entry.profile.runtime.report_size as usize;
@@ -496,6 +523,7 @@ impl HidPoller {
                                     }
                                 }
                             }
+                            report_in_hand = Instant::now();
 
                             if should_remove {
                                 (HashMap::new(), true, vec![0u8; report_len])
@@ -813,6 +841,7 @@ impl HidPoller {
                                     named_axes: mapped_axes.clone(),
                                 },
                             );
+                            record_input(&mut input_lat, report_in_hand);
                         }
 
                         i += 1;
@@ -837,5 +866,19 @@ impl HidPoller {
 
     pub fn has_controllers(&self) -> bool {
         self.has_controllers.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_input_samples_from_report_in_hand() {
+        let mut w = LatencyWindow::new(10);
+        let t = Instant::now() - Duration::from_millis(5);
+        record_input(&mut w, t);
+        assert_eq!(w.total(), 1);
+        assert!(w.percentile(95.0).unwrap() >= 5.0);
     }
 }
