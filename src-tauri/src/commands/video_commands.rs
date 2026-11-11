@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
@@ -15,7 +15,7 @@ use crate::state::{AppState, ReconnectGate};
 use crate::video::uvc_source::CaptureFailureSink;
 use crate::video::{
     list_ndi_sources, CaptureMode, FramePacket, NdiVideoSource, RingBuffer1, UvcVideoSource,
-    VideoManager, VideoSession,
+    VideoLease, VideoManager, VideoSession,
 };
 
 type CmdResult<T> = Result<T, AppErrorDto>;
@@ -102,22 +102,22 @@ pub(crate) fn apply_capture_failure(
     true
 }
 
-/// Soft-stop grace expired: remove the session only if its forwarder is still the one
-/// stop_video saw (`stopped_cancel`; a reattach swaps it), then demote a CURRENT
-/// Streaming to Connected. A user Disconnect or capture failure (session already gone)
-/// and a newer reattached session are left alone. Returns true when the caller should emit.
+/// Soft-stop grace expired: remove the session only if `lease` is still its current lease
+/// (a reattach replaces it), then demote a CURRENT Streaming to Connected. A user
+/// Disconnect or capture failure (session already gone) and a newer reattached session are
+/// left alone. Returns true when the caller should emit.
 pub(crate) fn finish_soft_stop(
     vm: &RwLock<VideoManager>,
     cm: &RwLock<CameraManager>,
     camera_id: &str,
-    stopped_cancel: &Arc<AtomicBool>,
+    lease: &VideoLease,
 ) -> bool {
     let Ok(mut vm) = vm.write() else {
         return false;
     };
     let owned = vm
         .get_mut(camera_id)
-        .is_some_and(|s| Arc::ptr_eq(&s.cancel, stopped_cancel));
+        .is_some_and(|s| s.lease == *lease);
     if !owned {
         return false;
     }
@@ -193,20 +193,92 @@ fn spawn_frame_forwarder(
     });
 }
 
+/// A soft-stop accepted for `lease`; `abort` fires when a start_video supersedes it.
+pub(crate) struct PendingStop {
+    lease: VideoLease,
+    abort: oneshot::Sender<()>,
+}
+
+pub(crate) type PendingStops = Mutex<HashMap<String, PendingStop>>;
+
 /// Pending soft-stops: unmount calls stop_video, but a remount within the grace
 /// window (camera switch) reattaches instead of reopening UVC.
-fn pending_stops() -> &'static Mutex<HashMap<String, oneshot::Sender<()>>> {
-    static MAP: OnceLock<Mutex<HashMap<String, oneshot::Sender<()>>>> = OnceLock::new();
+/// Lock order: video_manager -> pending_stops (never the reverse).
+fn pending_stops() -> &'static PendingStops {
+    static MAP: OnceLock<PendingStops> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cancel_pending_stop(camera_id: &str) {
-    if let Ok(mut map) = pending_stops().lock() {
-        if let Some(tx) = map.remove(camera_id) {
-            let _ = tx.send(());
+/// Any start_video for the camera supersedes its pending stop (the stopped lease is
+/// replaced by the reattach, or the session is new).
+fn cancel_pending_stop_in(pending: &PendingStops, camera_id: &str) {
+    if let Ok(mut map) = pending.lock() {
+        if let Some(p) = map.remove(camera_id) {
+            let _ = p.abort.send(());
             tracing::debug!(camera_id, "cancelled pending soft-stop");
         }
     }
+}
+
+fn cancel_pending_stop(camera_id: &str) {
+    cancel_pending_stop_in(pending_stops(), camera_id);
+}
+
+/// Grace expired for `lease`: drop its map entry only if it is still that lease's entry.
+fn take_pending_if(pending: &PendingStops, camera_id: &str, lease: &VideoLease) {
+    if let Ok(mut map) = pending.lock() {
+        if map.get(camera_id).is_some_and(|p| p.lease == *lease) {
+            map.remove(camera_id);
+        }
+    }
+}
+
+/// stop_video result (IPC: "scheduled" | "alreadyPending" | "stale").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopVideoOutcome {
+    /// Lease is current: soft-stop armed (session torn down after the grace unless a
+    /// start_video supersedes it).
+    Scheduled,
+    /// Lease is current and its soft-stop is already armed: nothing changed.
+    AlreadyPending,
+    /// No session, or a newer lease owns it (reattach / reopen / disconnect / failure):
+    /// nothing changed. The caller's forwarder is already cancelled.
+    Stale,
+}
+
+pub(crate) enum SoftStopBegin {
+    Scheduled(oneshot::Receiver<()>),
+    AlreadyPending,
+    Stale,
+}
+
+/// IPC-boundary ownership check, BEFORE any lifecycle mutation: only the session's
+/// CURRENT lease may arm a soft-stop. Validation and registration happen under one
+/// vm guard, so a reattach (which also takes the vm guard) is ordered before or after.
+pub(crate) fn begin_soft_stop(
+    vm: &RwLock<VideoManager>,
+    pending: &PendingStops,
+    camera_id: &str,
+    lease: &VideoLease,
+) -> SoftStopBegin {
+    let Ok(mut vm) = vm.write() else {
+        return SoftStopBegin::Stale;
+    };
+    if !vm.get_mut(camera_id).is_some_and(|s| s.lease == *lease) {
+        return SoftStopBegin::Stale;
+    }
+    let Ok(mut map) = pending.lock() else {
+        return SoftStopBegin::Stale;
+    };
+    if map.get(camera_id).is_some_and(|p| p.lease == *lease) {
+        return SoftStopBegin::AlreadyPending;
+    }
+    let (abort, rx) = oneshot::channel::<()>();
+    if let Some(old) = map.insert(camera_id.to_string(), PendingStop { lease: lease.clone(), abort }) {
+        let _ = old.abort.send(());
+    }
+    SoftStopBegin::Scheduled(rx)
 }
 
 /// Soft-stop grace period for React remount / PiP role switch.
@@ -218,7 +290,7 @@ pub async fn start_video(
     state: State<'_, AppState>,
     camera_id: String,
     on_frame: Channel<Vec<u8>>,
-) -> CmdResult<()> {
+) -> CmdResult<VideoLease> {
     let uuid = uuid::Uuid::parse_str(&camera_id)
         .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
 
@@ -254,16 +326,14 @@ pub async fn start_video(
     // ── Fast path: session already running → reattach channel only (no reopen).
     // Critical for PiP camera switch <200 ms: thumbnail → hero reuses the open device.
     if let Some(session) = vm.get_mut(&camera_id) {
-        session.cancel.store(true, Ordering::SeqCst);
-        let cancel = Arc::new(AtomicBool::new(false));
-        session.cancel = cancel.clone();
+        let (cancel, lease) = session.reattach();
         let ring = session.latest.clone();
         spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
         commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
         drop(vm);
         emit_status(&app, &camera_id, "Streaming");
-        tracing::debug!(camera_id = %camera_id, "start_video: reattached to existing session");
-        return Ok(());
+        tracing::debug!(camera_id = %camera_id, lease = ?lease, "start_video: reattached to existing session");
+        return Ok(lease);
     }
 
     // Mark connecting before open (UI: amber / no green yet).
@@ -296,11 +366,12 @@ pub async fn start_video(
             return Err(to_dto(e));
         }
         spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
+        let lease = session.lease.clone();
         vm.insert(camera_id.clone(), session);
         commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
         drop(vm);
         emit_status(&app, &camera_id, "Streaming");
-        return Ok(());
+        return Ok(lease);
     }
 
     if is_ndi {
@@ -322,11 +393,12 @@ pub async fn start_video(
             return Err(to_dto(e));
         }
         spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
+        let lease = session.lease.clone();
         vm.insert(camera_id.clone(), session);
         commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
         drop(vm);
         emit_status(&app, &camera_id, "Streaming");
-        return Ok(());
+        return Ok(lease);
     }
 
     // ── UVC path ──
@@ -412,11 +484,13 @@ pub async fn start_video(
 
     spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
 
+    let lease = session.lease.clone();
     vm.insert(camera_id.clone(), session);
     commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
     drop(vm);
     emit_status(&app, &camera_id, "Streaming");
-    Ok(())
+    tracing::debug!(camera_id = %camera_id, lease = ?lease, "start_video: opened session");
+    Ok(lease)
 }
 
 #[tauri::command]
@@ -424,51 +498,46 @@ pub async fn list_ndi_sources_cmd() -> CmdResult<Vec<String>> {
     list_ndi_sources().map_err(to_dto)
 }
 
+/// Feed stop, owned by `lease` (the value the matching start_video returned). The lease
+/// is validated before any lifecycle mutation; a stale lease changes nothing. There is no
+/// camera-id-only stop: administrative teardown is `disconnect_camera`.
 #[tauri::command]
 pub async fn stop_video(
     app: AppHandle,
     state: State<'_, AppState>,
     camera_id: String,
-) -> CmdResult<()> {
-    // Soft-stop: wait briefly so a remounting CameraFeed can reattach without
-    // reopening the UVC device (PiP active-camera switch).
-    cancel_pending_stop(&camera_id);
-    // Forwarder identity being stopped: a late grace expiry must not tear down a session
-    // that was reattached (new `cancel`) or replace a user Disconnect / Error status.
-    let stopped_cancel = match state.video_manager.write() {
-        Ok(mut vm) => vm.get_mut(&camera_id).map(|s| s.cancel.clone()),
-        Err(_) => None,
+    lease: VideoLease,
+) -> CmdResult<StopVideoOutcome> {
+    let rx = match begin_soft_stop(&state.video_manager, pending_stops(), &camera_id, &lease) {
+        SoftStopBegin::Stale => {
+            tracing::debug!(camera_id = %camera_id, lease = ?lease, "stop_video: stale lease ignored");
+            return Ok(StopVideoOutcome::Stale);
+        }
+        SoftStopBegin::AlreadyPending => return Ok(StopVideoOutcome::AlreadyPending),
+        SoftStopBegin::Scheduled(rx) => rx,
     };
-    let Some(stopped_cancel) = stopped_cancel else {
-        return Ok(());
-    };
-    let (tx, rx) = oneshot::channel::<()>();
-    if let Ok(mut map) = pending_stops().lock() {
-        map.insert(camera_id.clone(), tx);
-    }
+    tracing::debug!(camera_id = %camera_id, lease = ?lease, "stop_video: soft-stop armed");
 
     let app2 = app.clone();
     let cam_id = camera_id.clone();
     tauri::async_runtime::spawn(async move {
         tokio::select! {
             _ = rx => {
-                // start_video reattached — keep session
+                // start_video reattached/reopened — keep session
                 tracing::debug!(camera_id = %cam_id, "soft-stop aborted (reattached)");
             }
             _ = tokio::time::sleep(STOP_GRACE) => {
-                if let Ok(mut map) = pending_stops().lock() {
-                    map.remove(&cam_id);
-                }
+                take_pending_if(pending_stops(), &cam_id, &lease);
                 let state = app2.state::<AppState>();
-                if finish_soft_stop(&state.video_manager, &state.camera_manager, &cam_id, &stopped_cancel) {
-                    tracing::debug!(camera_id = %cam_id, "soft-stop completed");
+                if finish_soft_stop(&state.video_manager, &state.camera_manager, &cam_id, &lease) {
+                    tracing::debug!(camera_id = %cam_id, lease = ?lease, "soft-stop completed");
                     emit_status(&app2, &cam_id, "Connected");
                 }
             }
         }
     });
 
-    Ok(())
+    Ok(StopVideoOutcome::Scheduled)
 }
 
 #[tauri::command]
@@ -712,6 +781,41 @@ mod reconnect_lifecycle_tests {
         (session, ring, cancel)
     }
 
+    struct CountingSource(Arc<AtomicUsize>);
+
+    impl VideoSource for CountingSource {
+        fn start(&mut self) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), AppError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn configure(&mut self, _config: crate::models::VideoSourceConfig) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    fn counting_session() -> (VideoSession, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let ring = Arc::new(RingBuffer1::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let session = VideoSession::new(Box::new(CountingSource(count.clone())), ring, cancel);
+        (session, count)
+    }
+
+    fn is_stale(b: &SoftStopBegin) -> bool {
+        matches!(b, SoftStopBegin::Stale)
+    }
+
+    fn is_scheduled(b: &SoftStopBegin) -> bool {
+        matches!(b, SoftStopBegin::Scheduled(_))
+    }
+
+    fn is_already_pending(b: &SoftStopBegin) -> bool {
+        matches!(b, SoftStopBegin::AlreadyPending)
+    }
+
     type Setup = (
         Arc<RwLock<CameraManager>>,
         Arc<RwLock<VideoManager>>,
@@ -820,7 +924,8 @@ mod reconnect_lifecycle_tests {
     async fn user_disconnect_wins_over_late_callbacks() {
         let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
         let id_str = id.to_string();
-        let (s, ring, cancel) = session();
+        let (s, ring, _cancel) = session();
+        let lease = s.lease.clone();
         vm.write().unwrap().insert(id_str.clone(), s);
         commit_streaming(&cm, &gate, &id);
         if let Some(removed) = vm.write().unwrap().remove(&id_str) {
@@ -832,7 +937,7 @@ mod reconnect_lifecycle_tests {
             m.update_camera_status(&id, CameraConnectionStatus::Disconnected);
         }
         assert!(!apply_capture_failure(&vm, &cm, &id_str, &ring));
-        assert!(!finish_soft_stop(&vm, &cm, &id_str, &cancel));
+        assert!(!finish_soft_stop(&vm, &cm, &id_str, &lease));
         assert_eq!(status(&cm, &id), "Disconnected");
         let (handle, calls) = spawn_loop(cm.clone(), gate.clone());
         tokio::time::sleep(Duration::from_millis(15_100)).await;
@@ -846,14 +951,20 @@ mod reconnect_lifecycle_tests {
         let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
         let id_str = id.to_string();
         let (s, _ring, cancel_old) = session();
+        let old_lease = s.lease.clone();
         vm.write().unwrap().insert(id_str.clone(), s);
         commit_streaming(&cm, &gate, &id);
-        let new_cancel = Arc::new(AtomicBool::new(false));
-        vm.write().unwrap().get_mut(&id_str).unwrap().cancel = new_cancel.clone();
-        assert!(!finish_soft_stop(&vm, &cm, &id_str, &cancel_old));
+        let (_new_cancel, new_lease) = vm
+            .write()
+            .unwrap()
+            .get_mut(&id_str)
+            .unwrap()
+            .reattach();
+        assert!(cancel_old.load(Ordering::SeqCst));
+        assert!(!finish_soft_stop(&vm, &cm, &id_str, &old_lease));
         assert!(vm.read().unwrap().contains(&id_str));
         assert_eq!(status(&cm, &id), "Streaming");
-        assert!(finish_soft_stop(&vm, &cm, &id_str, &new_cancel));
+        assert!(finish_soft_stop(&vm, &cm, &id_str, &new_lease));
         assert!(!vm.read().unwrap().contains(&id_str));
         assert_eq!(status(&cm, &id), "Connected");
     }
@@ -887,5 +998,220 @@ mod reconnect_lifecycle_tests {
         assert!(vm.read().unwrap().contains(PREVIEW_SESSION_ID));
         assert_eq!(status(&cm, &id), "Disconnected");
         assert!(!gate.auto_reconnect(&id));
+    }
+
+    #[test]
+    fn old_lease_cannot_stop_newer_reattach() {
+        let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+        let pending: PendingStops = Mutex::new(HashMap::new());
+        let id_str = id.to_string();
+        let (s, _ring, _cancel) = session();
+        let old_lease = s.lease.clone();
+        vm.write().unwrap().insert(id_str.clone(), s);
+        commit_streaming(&cm, &gate, &id);
+        let (_new_cancel, new_lease) = vm
+            .write()
+            .unwrap()
+            .get_mut(&id_str)
+            .unwrap()
+            .reattach();
+        assert_ne!(new_lease, old_lease);
+        assert!(is_stale(&begin_soft_stop(
+            &vm, &pending, &id_str, &old_lease
+        )));
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(!finish_soft_stop(&vm, &cm, &id_str, &old_lease));
+        {
+            let mut v = vm.write().unwrap();
+            assert_eq!(v.get_mut(&id_str).unwrap().lease, new_lease);
+        }
+        assert_eq!(status(&cm, &id), "Streaming");
+    }
+
+    #[test]
+    fn old_source_callback_ignored_after_reopen() {
+        let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+        let id_str = id.to_string();
+
+        let (s_a, ring_a, _cancel_a) = session();
+        vm.write().unwrap().insert(id_str.clone(), s_a);
+        commit_streaming(&cm, &gate, &id);
+
+        let (s_b, _ring_b, _cancel_b) = session();
+        let b_lease = s_b.lease.clone();
+        vm.write().unwrap().insert(id_str.clone(), s_b);
+
+        assert!(!apply_capture_failure(&vm, &cm, &id_str, &ring_a));
+        assert_eq!(status(&cm, &id), "Streaming");
+        {
+            let mut v = vm.write().unwrap();
+            assert_eq!(v.get_mut(&id_str).unwrap().lease, b_lease);
+        }
+    }
+
+    #[test]
+    fn matching_lease_stops_once() {
+        let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+        let pending: PendingStops = Mutex::new(HashMap::new());
+        let id_str = id.to_string();
+        let (s, count) = counting_session();
+        let lease = s.lease.clone();
+        vm.write().unwrap().insert(id_str.clone(), s);
+        commit_streaming(&cm, &gate, &id);
+
+        let first = begin_soft_stop(&vm, &pending, &id_str, &lease);
+        assert!(is_scheduled(&first));
+        let _rx = match first {
+            SoftStopBegin::Scheduled(rx) => rx,
+            _ => unreachable!(),
+        };
+        assert!(is_already_pending(&begin_soft_stop(
+            &vm, &pending, &id_str, &lease
+        )));
+        take_pending_if(&pending, &id_str, &lease);
+        assert!(finish_soft_stop(&vm, &cm, &id_str, &lease));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(status(&cm, &id), "Connected");
+        assert!(!vm.read().unwrap().contains(&id_str));
+        assert!(!finish_soft_stop(&vm, &cm, &id_str, &lease));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(is_stale(&begin_soft_stop(&vm, &pending, &id_str, &lease)));
+    }
+
+    #[test]
+    fn deliberate_disconnect_wins_over_armed_stop() {
+        let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+        let pending: PendingStops = Mutex::new(HashMap::new());
+        let id_str = id.to_string();
+        let (s, _ring, cancel) = session();
+        let lease = s.lease.clone();
+        vm.write().unwrap().insert(id_str.clone(), s);
+        commit_streaming(&cm, &gate, &id);
+
+        let first = begin_soft_stop(&vm, &pending, &id_str, &lease);
+        assert!(is_scheduled(&first));
+        let _rx = match first {
+            SoftStopBegin::Scheduled(rx) => rx,
+            _ => unreachable!(),
+        };
+
+        let _ = vm.write().unwrap().remove(&id_str);
+        cancel.store(true, Ordering::SeqCst);
+        {
+            let mut m = cm.write().unwrap();
+            gate.set_auto_reconnect(id, false);
+            m.update_camera_status(&id, CameraConnectionStatus::Disconnected);
+        }
+
+        assert!(!finish_soft_stop(&vm, &cm, &id_str, &lease));
+        assert_eq!(status(&cm, &id), "Disconnected");
+        assert!(is_stale(&begin_soft_stop(&vm, &pending, &id_str, &lease)));
+        assert!(!gate.auto_reconnect(&id));
+    }
+
+    #[test]
+    fn cancelled_in_flight_start_disposes_only_its_own_lease() {
+        let pending: PendingStops = Mutex::new(HashMap::new());
+
+        {
+            let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+            let id_str = id.to_string();
+            let (s, count) = counting_session();
+            let lease1 = s.lease.clone();
+            vm.write().unwrap().insert(id_str.clone(), s);
+            commit_streaming(&cm, &gate, &id);
+
+            let first = begin_soft_stop(&vm, &pending, &id_str, &lease1);
+            assert!(is_scheduled(&first));
+            let _rx = match first {
+                SoftStopBegin::Scheduled(rx) => rx,
+                _ => unreachable!(),
+            };
+            take_pending_if(&pending, &id_str, &lease1);
+            assert!(finish_soft_stop(&vm, &cm, &id_str, &lease1));
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+
+        {
+            let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+            let id_str = id.to_string();
+            let (s, count) = counting_session();
+            let lease1 = s.lease.clone();
+            vm.write().unwrap().insert(id_str.clone(), s);
+            commit_streaming(&cm, &gate, &id);
+
+            cancel_pending_stop_in(&pending, &id_str);
+            let (_new_cancel, lease2) = vm
+                .write()
+                .unwrap()
+                .get_mut(&id_str)
+                .unwrap()
+                .reattach();
+
+            assert!(is_stale(&begin_soft_stop(
+                &vm, &pending, &id_str, &lease1
+            )));
+            assert!(!finish_soft_stop(&vm, &cm, &id_str, &lease1));
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+            {
+                let mut v = vm.write().unwrap();
+                assert_eq!(v.get_mut(&id_str).unwrap().lease, lease2);
+            }
+            assert_eq!(status(&cm, &id), "Streaming");
+        }
+    }
+
+    #[test]
+    fn reattach_aborts_armed_stop_of_old_lease() {
+        let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+        let pending: PendingStops = Mutex::new(HashMap::new());
+        let id_str = id.to_string();
+        let (s, _ring, _cancel) = session();
+        let lease1 = s.lease.clone();
+        vm.write().unwrap().insert(id_str.clone(), s);
+        commit_streaming(&cm, &gate, &id);
+
+        let first = begin_soft_stop(&vm, &pending, &id_str, &lease1);
+        assert!(is_scheduled(&first));
+        let mut rx = match first {
+            SoftStopBegin::Scheduled(rx) => rx,
+            _ => unreachable!(),
+        };
+        cancel_pending_stop_in(&pending, &id_str);
+        let (_new_cancel, lease2) = vm
+            .write()
+            .unwrap()
+            .get_mut(&id_str)
+            .unwrap()
+            .reattach();
+        assert!(rx.try_recv().is_ok());
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(!finish_soft_stop(&vm, &cm, &id_str, &lease1));
+        {
+            let mut v = vm.write().unwrap();
+            assert_eq!(v.get_mut(&id_str).unwrap().lease, lease2);
+        }
+    }
+
+    #[test]
+    fn lease_serializes_as_opaque_string() {
+        let lease = VideoLease::mint();
+        let value = serde_json::to_value(&lease).unwrap();
+        assert!(value.is_string());
+        let round_trip: VideoLease = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip, lease);
+
+        assert_eq!(
+            serde_json::to_value(StopVideoOutcome::Scheduled).unwrap(),
+            serde_json::json!("scheduled")
+        );
+        assert_eq!(
+            serde_json::to_value(StopVideoOutcome::AlreadyPending).unwrap(),
+            serde_json::json!("alreadyPending")
+        );
+        assert_eq!(
+            serde_json::to_value(StopVideoOutcome::Stale).unwrap(),
+            serde_json::json!("stale")
+        );
     }
 }

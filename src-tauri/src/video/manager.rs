@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 use crate::models::AppError;
@@ -10,12 +10,28 @@ use crate::models::AppError;
 use super::frame::{FramePacket, RingBuffer1};
 use super::traits::VideoSource;
 
-/// A single camera's capture session: its source handle, frame ring buffer, and
-/// a cancel flag signalled by `stop_video` / session replace to stop the forwarder task.
+/// Opaque ownership token for ONE frame forwarder of a session. Minted on every successful
+/// start_video (fresh open or reattach); a reattach replaces it, so an older holder can no
+/// longer stop the session. IPC: a JSON string; callers must treat it as opaque.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct VideoLease(String);
+
+impl VideoLease {
+    /// Process-unique (monotonic counter); never reused while the app runs.
+    pub fn mint() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(format!("vl-{}", NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+}
+
+/// A single camera's capture session: its source handle, frame ring buffer, the cancel
+/// flag of its CURRENT forwarder, and that forwarder's lease (the only stop_video key).
 pub struct VideoSession {
     pub source: Box<dyn VideoSource>,
     pub latest: Arc<RingBuffer1<FramePacket>>,
     pub cancel: Arc<AtomicBool>,
+    pub lease: VideoLease,
 }
 
 impl VideoSession {
@@ -28,7 +44,18 @@ impl VideoSession {
             source,
             latest,
             cancel,
+            lease: VideoLease::mint(),
         }
+    }
+
+    /// Hand the session to a new forwarder: cancel the old forwarder, install a fresh
+    /// cancel flag and a fresh lease (old lease becomes stale). Returns both.
+    pub fn reattach(&mut self) -> (Arc<AtomicBool>, VideoLease) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = cancel.clone();
+        self.lease = VideoLease::mint();
+        (cancel, self.lease.clone())
     }
 }
 
