@@ -3,10 +3,10 @@ import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   plugins: [react()],
-  // Vitest (npm test) — pure unit tests under src/**/*.test.ts
+  // Vitest (npm test) — pure unit tests under src/**/*.test.ts(x)
   test: {
     environment: "node",
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
   },
   clearScreen: false,
   server: {
