@@ -16,7 +16,7 @@ A cross-platform desktop application for independent control of multiple PTZ cam
 | **EPIC-001** | Foundation: Rust Backend Core & Minimal UI | `✅ Complete` | **High** | 2 Weeks | [EPIC-001-Foundation.md](./docs/epics/EPIC-001-Foundation.md) |
 | **EPIC-002** | Game Controller Integration & PTZ Loop | `✅ Complete` | **High** | 2 Weeks | [EPIC-002-Controller-Integration.md](./docs/epics/EPIC-002-Controller-Integration.md) |
 | **EPIC-003** | Discovery Protocols & Extra Protocols | `✅ Complete` (US-003-7 OBSBOT stretch optional) | **Medium** | 2 Weeks + residual | [EPIC-003-Discovery-Protocols.md](./docs/epics/EPIC-003-Discovery-Protocols.md) |
-| **EPIC-004** | Video Capture & NDI Foundation | `✅ Complete` (HW verify + binary design open) | **High** | 3 Weeks + harden | [EPIC-004-Video-NDI.md](./docs/epics/EPIC-004-Video-NDI.md) |
+| **EPIC-004** | Video Capture & NDI Foundation | `✅ Complete` (HW verify open; afpk binary is the hot path) | **High** | 3 Weeks + harden | [EPIC-004-Video-NDI.md](./docs/epics/EPIC-004-Video-NDI.md) |
 | **EPIC-005** | Advanced Camera Features (Presets, Patrols, Latency, OBS) | `Implemented` | **Medium** | 2 Weeks | [EPIC-005-Advanced-Features.md](./docs/epics/EPIC-005-Advanced-Features.md) |
 | **EPIC-006** | AI Tracking & Auto-Framing | `Planned` | **Low** | 3 Weeks | [EPIC-006-AI-Tracking.md](./docs/epics/EPIC-006-AI-Tracking.md) |
 | **EPIC-007** | UVC Image Controls (Exposure, AWB, ProcAmp) | `Implemented` (Windows MVP) | **Low** | 1–2 Weeks | [EPIC-007-UVC-Image-Controls.md](./docs/epics/EPIC-007-UVC-Image-Controls.md) |
@@ -38,7 +38,7 @@ A cross-platform desktop application for independent control of multiple PTZ cam
   - [x] Operator can select a camera and drive it via keyboard arrows / zoom keys.
   - [x] Mouse dragging the SVG joystick sends proportional commands via VISCA UDP.
   - [x] Rust application logs diagnostic spans via the `tracing` framework to a local file.
-  - [ ] 50ms PTZ command latency target met. _(instrumented, awaiting hw measure — [ptz-latency.md](./docs/verification/ptz-latency.md))_
+  - [ ] 50ms PTZ command latency target met. _(PR #14: uvc dispatch 29.72 + mock ack 1.10 = 30.8ms; real visca still unmeasured — [ptz-latency.md](./docs/verification/ptz-latency.md))_
   - [x] **Residual US-001-7:** live PTZ dispatch to active camera (control connect + auto-start PTZ loop) — see [ptz-active-camera-path.md](./docs/architecture/ptz-active-camera-path.md).
 
 ---
@@ -75,8 +75,8 @@ A cross-platform desktop application for independent control of multiple PTZ cam
 ### Sprint 4: Video Capture & NDI Foundation (Complete)
 * **Goal:** Live UVC video MVP + residual hardening + config Test Video preview.
 * **Scope (done):** US-004-1 … US-004-5 (+ PiP layout task 004-6.1) — see [EPIC-004](./docs/epics/EPIC-004-Video-NDI.md) + [design decisions](./docs/architecture/design-decisions-epic-004.md).
-* **As-built transport:** base64 `FramePacketDto` (not JSON int arrays); binary IPC deferred.
-* **Next (optional tracks):** operator UI/memory smoke; EPIC-005 residual (VISCA live pose for preset save); open OBSBOT bugs B-024…B-027; **EPIC-006** AI; **EPIC-007** UVC image controls (optional); binary IPC only if budgets fail — [video-binary-ipc-design.md](./docs/architecture/video-binary-ipc-design.md).
+* **As-built transport:** afpk binary is the hot path; `FramePacketDto` is leftover only.
+* **Next (optional tracks):** operator UI/memory smoke; open OBSBOT bugs B-024…B-027; **EPIC-006** AI; **EPIC-007** UVC image controls (optional). VISCA live pose landed 2026-07-17; PR #11 added UVC `query_pose` save. afpk binary is the hot path (dto leftover) — [video-binary-ipc-design.md](./docs/architecture/video-binary-ipc-design.md).
 * **EPIC-008 Keyboard Hotkeys:** Implemented + operator polish (hold release by key code, physical modifier latch, tilt sign, joystick no longer owns arrows). As-built: [hotkeys-runtime.md](./docs/architecture/hotkeys-runtime.md).
 * **Studio pair (2026-07-17):** VISCA live pose on preset save; **NDI video receive MVP** (Windows Runtime DLL → grid). See [ndi-integration-notes.md](./docs/architecture/ndi-integration-notes.md).
 
@@ -84,12 +84,12 @@ A cross-platform desktop application for independent control of multiple PTZ cam
 * **Expected Date:** Late July 2026
 * **Success Criteria:**
   - [x] UVC capture on dedicated thread; ring buffer size 1.
-  - [x] Canvas rAF render (no per-frame React re-renders); Channel transport (base64 interim).
+  - [x] Canvas rAF render (no per-frame React re-renders); Channel transport (afpk binary hot path; dto leftover).
   - [x] Camera grid / PiP in AppShell; self-managed feed lifecycle + soft-stop reattach.
   - [x] ResizeObserver → desired resolution; software scale fallback when Closest is large.
   - [x] 30s idle → ≤2 FPS thumbnail pacing; active cam stays Live.
-  - [x] NDI/RTMP stubs + Coming Soon UI.
-  - [x] Efficient (non integer-array) frame transport — **004-4.6** base64 interim.
+  - [x] NDI video receive MVP is live; only RTMP is Coming Soon.
+  - [x] Efficient (non integer-array) frame transport — **004-4.6** afpk binary hot path (dto leftover).
   - [x] Protocol/cell-size/forwarder/status — **004-4.1–4.4**.
   - [ ] Memory with 4 grid cameras &lt; 250 MB; first frame &lt; 1s — **hardware verify** (`task_004_4.8_hw.md` / `docs/verification/epic-004-residual.md`).
 
@@ -108,11 +108,11 @@ To ensure all non-functional budgets (§8 in specification) are met, each phase 
 
 | Phase | Metric | Target | Verified Status |
 | :--- | :--- | :--- | :--- |
-| **Phase 1** | Idle Memory (No Feeds) | < 100 MB | [ ] Pending (full UI not measured 2026-07-16) |
-| **Phase 1** | PTZ Command Latency | < 100 ms | [ ] Pending (instrumented, awaiting hw measure) |
-| **Phase 2** | Controller Input to IPC Event | < 16 ms | [ ] Pending |
+| **Phase 1** | Idle Memory (No Feeds) | < 100 MB | [ ] Measured FAIL — tree 443 MiB (2026-07-17; keep spec §8.1) |
+| **Phase 1** | PTZ Command Latency | < 100 ms | [ ] PR #14: uvc dispatch 29.72 + mock ack 1.10 = 30.8ms; real visca still unmeasured |
+| **Phase 2** | Controller Input to IPC Event | < 16 ms | [ ] PR #16 merged (`stage=input`); measure blocked (DS4 off) |
 | **Phase 4** | First frame open→buffer | < 1 s | [~] Partial: Acer ~410 ms PASS; OBSBOT warm ~100 ms / cold ~1.6 s FAIL (`hw_smoke`) |
-| **Phase 4** | Memory with 1 Camera Feed | < 130 MB | [ ] Pending (needs full Argus UI process) |
+| **Phase 4** | Memory with 1 Camera Feed | < 130 MB | [ ] Measured FAIL — tree 503 MiB (2026-07-17; keep spec §8.1) |
 | **Phase 4** | Memory with 4 Camera Feeds | < 250 MB | [ ] SKIP host — only 2 UVC devices |
 | **Phase 6** | AI Tracking Inference | < 30 ms / frame | [ ] Pending |
 

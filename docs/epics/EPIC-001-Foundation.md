@@ -101,7 +101,7 @@ This epic covers the scaffolding of the Tauri 2 + React 19 codebase, implementat
 
 #### Task 2.2 - Build CameraManager Service & JSON Persistence
 **Status:** ✅ Completed  
-- **Description:** Create the `CameraManager` service that exposes CRUD operations on cameras, handles loading/saving JSON data from the app data directory, and runs a 5-second auto-reconnect interval loop.
+- **Description:** Create the `CameraManager` service that exposes CRUD operations on cameras and handles loading/saving JSON data from the app data directory. A 5-second auto-reconnect loop is specified but not wired: `start_reconnect_loop` is a stub (connecting→disconnected) and is never spawned.
 - **Agent Skill:** React + Zustand UI Engineer
 - **Files to create/modify:** `src-tauri/src/services/camera_manager.rs`, `src-tauri/src/services/mod.rs`
 - **Dependencies:** Task 2.1

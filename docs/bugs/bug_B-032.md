@@ -1,9 +1,10 @@
 # Bug B-032 — New Center offset only applied to first preset
 
-**Status:** open
+**Status:** fixed
 **Priority:** medium
 **Component:** `preset_math` / `load_preset_for_active` / frontend preset list
 **Opened:** 2026-07-19
+**Closed:** 2026-11-10
 
 ---
 
@@ -49,3 +50,8 @@ The bug is likely in the **frontend layer** — possibly the preset list UI only
 2. `src/stores/camera-store.ts` — whether `patchPresetOffset` or related state updates only affect the first preset
 3. `src/hooks/use-tauri.ts` — whether the `recallPreset` hook passes the offset correctly for non-first presets
 4. The camera list dropdown / active camera selection — whether the offset is correctly loaded for non-primary cameras
+
+
+## Resolution
+
+Fixed and QA-passed; PR #17 merged (save presets in the New Center frame so every recall gets the offset once). Follow-ups already in flight: `nc-live`, `reset-btn`, `osc-slot-offset`.
