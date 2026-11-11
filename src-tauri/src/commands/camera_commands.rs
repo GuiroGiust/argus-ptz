@@ -823,6 +823,50 @@ mod live_pose_tests {
         assert_eq!((pose.pan, pose.tilt, pose.zoom), live);
     }
 
+    /// SAVE-N-LIVE: controller "Preset Save N" after a UVC joystick jog must store
+    /// live - offset (B-032 frame), not the stale tracked pose.
+    #[tokio::test]
+    async fn save_n_stores_live_pose_minus_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState {
+            camera_manager: Arc::new(RwLock::new(CameraManager::new(dir.path().to_path_buf()))),
+            ..Default::default()
+        };
+        let cam = CameraSource {
+            id: Uuid::new_v4(),
+            control: ControlConnectionSettings {
+                protocol: CameraProtocol::Uvc,
+                ..Default::default()
+            },
+            preset_offset: (0.10, -0.05, 0.0),
+            ..Default::default()
+        };
+        let uuid = cam.id;
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.add_camera(cam).unwrap();
+            mgr.set_active_camera(uuid).unwrap();
+        }
+        state.set_last_pose(uuid, PtzPose { pan: -0.31, tilt: -0.30, zoom: 0.0 });
+        let live = (-0.46, -0.45, 0.0);
+        state.transport_registry.write().unwrap().register(
+            CameraProtocol::Uvc,
+            Arc::new(move |_s| {
+                Box::pin(async move {
+                    Ok(Box::new(PosedTransport(live)) as Box<dyn CameraTransport>)
+                })
+            }),
+        );
+
+        crate::services::button_action_service::save_preset_for_active(&state, 3)
+            .await
+            .unwrap();
+        let mgr = state.camera_manager.read().unwrap();
+        let p = mgr.get_camera(&uuid).unwrap().presets.iter().find(|p| p.number == 3).unwrap();
+        let want = crate::services::preset_math::preset_from_pose(-0.46, -0.45, 0.0, (0.10, -0.05, 0.0));
+        assert_eq!((p.pan, p.tilt, p.zoom), want);
+    }
+
     #[tokio::test]
     async fn no_factory_falls_back() {
         let dir = tempfile::tempdir().unwrap();

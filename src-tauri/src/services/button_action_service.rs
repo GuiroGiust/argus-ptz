@@ -213,47 +213,7 @@ pub async fn execute_action(
             let num: u32 = a.trim_start_matches("Preset Save ").parse().map_err(|_| {
                 AppError::Internal(format!("Invalid preset number in action: {a}"))
             })?;
-            let mut mgr = state
-                .camera_manager
-                .write()
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            let Some(cam) = mgr.get_active_camera().cloned() else {
-                return Ok(());
-            };
-            let mut camera = cam;
-            // Prefer last software pose when available (OBSBOT tracking).
-            let (pan, tilt, zoom) = state
-                .get_last_pose(&camera.id)
-                .map(|p| {
-                    // B-032: store in the New Center frame; recall adds the offset back.
-                    crate::services::preset_math::preset_from_pose(
-                        p.pan,
-                        p.tilt,
-                        p.zoom,
-                        camera.preset_offset,
-                    )
-                })
-                .unwrap_or((0.0, 0.0, 0.0));
-            let preset = crate::models::CameraPreset {
-                id: uuid::Uuid::new_v4(),
-                number: num,
-                name: format!("Preset {num}"),
-                pan,
-                tilt,
-                zoom,
-                focus: num as f64, // hint for OBSBOT TriggerPreset path
-            };
-            if let Some(existing) = camera.presets.iter_mut().find(|p| p.number == num) {
-                existing.pan = pan;
-                existing.tilt = tilt;
-                existing.zoom = zoom;
-                existing.focus = num as f64;
-                existing.name = preset.name.clone();
-            } else {
-                camera.presets.push(preset);
-                camera.presets.sort_by_key(|p| p.number);
-            }
-            mgr.update_camera(camera)?;
+            save_preset_for_active(state, num).await?;
         }
 
         // ── Camera control (OBSBOT OSC + shared names) ────────────────────
@@ -460,6 +420,63 @@ async fn dispatch_camera_control_action(state: &AppState, action: &str) -> Resul
             tracing::debug!(?other, %action, "No camera control dispatch");
         }
     }
+    Ok(())
+}
+
+/// Controller "Preset Save N" on the active camera (B-032: stored in the New Center frame).
+pub(crate) async fn save_preset_for_active(state: &AppState, num: u32) -> Result<(), AppError> {
+    let active = {
+        let mgr = state
+            .camera_manager
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        mgr.get_active_camera_id()
+    };
+    let Some(id) = active else {
+        return Ok(());
+    };
+    // Live readback first (UVC jogs never update the tracked pose), tracked pose fallback.
+    // Opens a transport, so it runs before the camera_manager write lock.
+    let pose = crate::commands::preset_commands::new_center_pose(state, &id).await;
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let Some(cam) = mgr.get_camera(&id).cloned() else {
+        return Ok(());
+    };
+    let mut camera = cam;
+    let (pan, tilt, zoom) = pose
+        .map(|p| {
+            // B-032: store in the New Center frame; recall adds the offset back.
+            crate::services::preset_math::preset_from_pose(
+                p.pan,
+                p.tilt,
+                p.zoom,
+                camera.preset_offset,
+            )
+        })
+        .unwrap_or((0.0, 0.0, 0.0));
+    let preset = crate::models::CameraPreset {
+        id: uuid::Uuid::new_v4(),
+        number: num,
+        name: format!("Preset {num}"),
+        pan,
+        tilt,
+        zoom,
+        focus: num as f64, // hint for OBSBOT TriggerPreset path
+    };
+    if let Some(existing) = camera.presets.iter_mut().find(|p| p.number == num) {
+        existing.pan = pan;
+        existing.tilt = tilt;
+        existing.zoom = zoom;
+        existing.focus = num as f64;
+        existing.name = preset.name.clone();
+    } else {
+        camera.presets.push(preset);
+        camera.presets.sort_by_key(|p| p.number);
+    }
+    mgr.update_camera(camera)?;
     Ok(())
 }
 
