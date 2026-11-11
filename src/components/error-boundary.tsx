@@ -1,21 +1,21 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
 type Props = { children: ReactNode };
-type State = { error: Error | null };
+type State = { hasError: boolean };
 
 export class ErrorBoundary extends Component<Props, State> {
-  state: State = { error: null };
+  state: State = { hasError: false };
 
-  static getDerivedStateFromError(error: Error): State {
-    return { error };
+  static getDerivedStateFromError(_error: unknown): State {
+    return { hasError: true };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo): void {
+  componentDidCatch(error: unknown, info: ErrorInfo): void {
     console.error(error, info);
   }
 
   render() {
-    if (this.state.error !== null) {
+    if (this.state.hasError) {
       return (
         <div className="flex h-full w-full items-center justify-center bg-surface-primary">
           <div className="flex flex-col items-center gap-3 px-6 text-center">

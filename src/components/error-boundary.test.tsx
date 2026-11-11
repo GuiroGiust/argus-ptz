@@ -14,6 +14,10 @@ function Boom(): never {
   throw new Error("render boom");
 }
 
+function ThrowNull(): never {
+  throw null;
+}
+
 describe("ErrorBoundary", () => {
   it("renders healthy children unchanged", () => {
     render(
@@ -56,5 +60,19 @@ describe("ErrorBoundary", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reload" }));
 
     expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the fallback when a child throws null", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    render(
+      <ErrorBoundary>
+        <ThrowNull />
+      </ErrorBoundary>,
+    );
+
+    expect(screen.getByText("Something went wrong.")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Reload" })).not.toBeNull();
+    expect(console.error).toHaveBeenCalled();
   });
 });
