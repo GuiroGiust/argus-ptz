@@ -1,8 +1,9 @@
-// Portable smoke: launch -> add/connect fake cam -> video frames -> one PTZ command.
-// Platform differences live in config.mjs only. Exit: 0 PASS, 1 FAIL, 3 BLOCKED.
+// Portable smoke: launch -> add/connect fake cam -> video frames -> one PTZ command -> preset Reset real click.
+// Platform differences live in config.mjs only. Exit: 0 PASS, 1 FAIL, 3 BLOCKED, 4 FALLBACK.
 import fs from "node:fs";
 import { cfg } from "./config.mjs";
 import { WebDriver, waitFor } from "./webdriver.mjs";
+import { clickReset, verdictOf, exitOf } from "./reset-click.mjs";
 
 const results = [];
 const log = (step, status, detail = "") => {
@@ -14,13 +15,26 @@ const INVOKE = `const [cmd,args,done]=arguments;window.__TAURI_INTERNALS__.invok
 const wd = new WebDriver(cfg.driverUrl);
 const invoke = (cmd, args = {}) => wd.executeAsync(INVOKE, [cmd, args]);
 const NAME = "E2E Fake Cam";
+const EL = "element-6066-11e4-a52e-4f735466cecf";
+const el = async (js, args = [], label = js) => {
+  const v = await waitFor(() => wd.execute(js, args), cfg.timeouts.uiMs, 200, label);
+  const eid = v && (v[EL] ?? v.ELEMENT);
+  if (!eid) throw new Error(`not an element: ${label}`);
+  return eid;
+};
 
 try {
   await wd.newSession({ alwaysMatch: { "tauri:options": { application: cfg.appBinary } } });
   await waitFor(() => wd.execute(`const r=document.querySelector('#root');
     return document.readyState==='complete'&&!!window.__TAURI_INTERNALS__&&!!r&&r.children.length>0;`),
     cfg.timeouts.launchMs, 250, "app shell rendered");
-  log("launch", "PASS");
+  // Optional narrow window (E2E_WINDOW_W, CSS px), e.g. to match a Windows laptop at 125-150% display scale.
+  const winW = Number(process.env.E2E_WINDOW_W || 0);
+  if (winW > 0) {
+    await wd.request("POST", `/session/${wd.sessionId}/window/rect`, { width: winW, height: 720 });
+    await waitFor(() => wd.execute("return innerWidth <= arguments[0];", [winW]), cfg.timeouts.uiMs, 200, `window width <= ${winW}`);
+  }
+  log("launch", "PASS", winW > 0 ? `window ${await wd.execute("return innerWidth+'x'+innerHeight;")}` : "");
 
   let uvcDev = { index: 0, name: "" };
   if (cfg.videoProtocol === "Uvc") {
@@ -103,11 +117,26 @@ try {
   await waitFor(() => lines().slice(afterDrive - 1).map(hexOf).find(isStop), cfg.timeouts.ptzMs, 100, "stop packet after send_ptz_stop");
   const pkt = `drive=[${drive}] then stop`;
   log("ptz", "PASS", pkt);
+
+  // Preset-header Reset by a real click (PR #19). Setup only: the offset is set by invoke (New Center needs a
+  // tracked pose, which mock VISCA never reports). Pass = real click lands, UI shows Δ0.00 and the backend
+  // offset is [0,0,0]. A covered button is a FAIL (or FALLBACK with E2E_RESET_DOM_FALLBACK=1), never a pass.
+  const off = await invoke("apply_preset_offset", { cameraId: id, pan: 0.25, tilt: 0.1, zoom: 0 });
+  if (!off.ok) throw new Error(`apply_preset_offset: ${off.e}`);
+  const delta = () => wd.execute(`const s=document.querySelector('span[title^="Offset added on recall"]'); return s?s.textContent:null;`);
+  await waitFor(async () => (await delta()) === "Δ0.25/0.10/0.00", cfg.timeouts.uiMs, 200, "offset Δ0.25/0.10/0.00 in preset header");
+  const how = await clickReset(wd, el, log);
+  if (how !== "failed") {
+    const ui = await waitFor(async () => { const t = await delta(); return t === "Δ0.00/0.00/0.00" && t; }, cfg.timeouts.uiMs, 200, "offset cleared in UI");
+    const c = await invoke("get_camera", { id });
+    const be = c.ok ? c.v.preset_offset : c.e;
+    log("reset_cleared", c.ok && JSON.stringify(be) === "[0,0,0]" ? "PASS" : "FAIL", `ui ${ui} backend ${JSON.stringify(be)} (${how} click)`);
+  }
 } catch (e) {
   log("error", "FAIL", e.message);
 } finally {
   await wd.deleteSession();
 }
-const verdict = results.includes("FAIL") ? "FAIL" : results.includes("BLOCKED") ? "BLOCKED" : "PASS";
+const verdict = verdictOf(results);
 console.log(`SMOKE RESULT: ${verdict}`);
-process.exit(verdict === "PASS" ? 0 : verdict === "FAIL" ? 1 : 3);
+process.exit(exitOf(verdict));

@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { cfg } from "./config.mjs";
 import { WebDriver, waitFor } from "./webdriver.mjs";
+import { clickReset, verdictOf, exitOf } from "./reset-click.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const results = [];
@@ -187,6 +188,39 @@ function shift(A, B, axis) {
   }
   return { s: best.s, err: +best.e.toFixed(1), err0: +e0.toFixed(1), conclusive: best.s !== 0 && best.e < 0.8 * e0 };
 }
+// ── PTZ-LAT: continuous drive for the latency measure (opt-in: E2E_LAT_DRIVE_S seconds, 0/unset = skip).
+// Symmetric cycles (pan right/left, tilt up/down, zoom in/out on the zoom rail, a stop after each) so the
+// camera ends near where it started. Reports the argus_ptz_lat lines logged inside the drive window.
+const LAT_S = Number(process.env.E2E_LAT_DRIVE_S || 0);
+async function holdAt(x, y, dx, dy, ms) {
+  await wd.actions([{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: [
+    { type: "pointerMove", origin: "viewport", x, y, duration: 0 }, { type: "pointerDown", button: 0 },
+    { type: "pointerMove", origin: "viewport", x: x + dx, y: y + dy, duration: 60 },
+    { type: "pointerMove", origin: "viewport", x: x + dx + Math.sign(dx), y: y + dy + Math.sign(dy), duration: 0 }] }]);
+  await sleep(ms); await stickUp(); await sleep(250);
+}
+async function zoomRail() {
+  return wd.execute(`const z=document.querySelector('svg[aria-label^="Joystick control"] [data-zone="zoom"]'); if(!z) return null;
+    const r=z.getBoundingClientRect(); return {x:Math.round(r.left+r.width/2), y:Math.round(r.top+r.height/2), h:r.height};`);
+}
+async function latDrive(name) {
+  const mk = appLines().length, t0 = new Date().toISOString(), end = Date.now() + LAT_S * 1000;
+  let cycles = 0, zoomOk = true;
+  while (Date.now() < end) {
+    const j = await aim(), d = Math.round(j.size * 0.25);
+    await holdAt(j.x, j.y, d, 0, 1200); await holdAt(j.x, j.y, -d, 0, 1200);
+    await holdAt(j.x, j.y, 0, -d, 600); await holdAt(j.x, j.y, 0, d, 600);
+    const z = await zoomRail();
+    if (z) { await ensureFocus(); const dz = Math.round(z.h * 0.25); await holdAt(z.x, z.y, 0, -dz, 400); await holdAt(z.x, z.y, 0, dz, 400); } else zoomOk = false;
+    cycles++;
+  }
+  const t1 = new Date().toISOString();
+  const lat = appLines().slice(mk).map((l) => l.replace(/\x1b\[[0-9;]*m/g, "")).filter((l) => /argus_ptz_lat/.test(l));
+  const last = (st) => (lat.filter((l) => l.includes(`stage="${st}"`) || l.includes(`stage=${st}`)).at(-1) || "none").replace(/^.*argus_ptz_lat\S*:\s*/, "");
+  const nD = lat.filter((l) => /stage="?dispatch/.test(l)).length, nA = lat.filter((l) => /stage="?visca_ack/.test(l)).length;
+  fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/${name}.txt`, [`window ${t0} .. ${t1} cycles=${cycles}`, ...lat].join("\n") + "\n");
+  log(name, nD ? "PASS" : "FAIL", `${t0}..${t1} ${LAT_S}s cycles=${cycles}${zoomOk ? "" : " (no zoom rail)"} dispatchLines=${nD} ackLines=${nA} | last dispatch: ${last("dispatch")} | last visca_ack: ${last("visca_ack")}`);
+}
 // ── Device readback (read-only): scripts/e2e/uvc-read.ps1 -> {"pan","tilt","zoom"} raw units, Windows only.
 // Used for every real-camera position decision and pass check, so a commanded value running ahead of
 // the camera (358ce31: up to ~5 steps) can't cause overshoot or a false return.
@@ -308,6 +342,7 @@ try {
   // ── JOY-THROTTLE: quick drag (bug path) + slow drag regression, mock VISCA ──
   await mockDragStep("quick_drag_mock", 0, true);
   await mockDragStep("slow_drag_mock", 600, false);
+  if (LAT_S > 0) { try { await latDrive("lat_drive_mock"); } catch (e) { log("lat_drive_mock", "FAIL", e.message); } }
 
   // ── real PTZ: switch control to UVC on the same real cam, small pan right then back ──
   try {
@@ -436,13 +471,92 @@ try {
       log("preset_recall", ok ? "PASS" : "FAIL", d);
       if (panR.final !== pan0 || tiltR2.final !== tilt0) log("restore_pose", "FAIL", `camera not restored: pan ${panR.final}/${pan0} tilt ${tiltR2.final}/${tilt0} (device readback)`);
     } catch (e) { if (e) log("preset_recall", "FAIL", e.message); }
+
+    if (LAT_S > 0) {
+      try {
+        const p0 = await rbSettled("pan"), t0 = await rbSettled("tilt"), z0 = rbNow()?.zoom ?? null;
+        await latDrive("lat_drive_uvc");
+        const pr = await returnTo("pan", p0, (s, big) => (big ? hold(0.25 * s * panSign, 0) : nudge(0.25 * s * panSign, 0)));
+        const tr = await returnTo("tilt", t0, (s, big) => (big ? tap(0, -0.25 * s * tiltSign, 0) : nudgeXY(0, -0.25 * s * tiltSign)), true);
+        const z1 = rbNow()?.zoom ?? null;
+        log("lat_restore", pr.final === p0 && tr.final === t0 ? "PASS" : "FAIL", `pan ${p0}->${pr.final} (${pr.taps} steps) tilt ${t0}->${tr.final} (${tr.taps} steps) zoom ${z0}->${z1} (device readback; zoom restored outside the app if changed)`);
+      } catch (e) { log("lat_drive_uvc", "FAIL", e.message); }
+    }
+
+    // ── B-032: New Center (preset offset) on the real OBSBOT (UVC), UI only, device readback, tol 1 as preset_recall.
+    // (b) presets saved BEFORE New Center: after New Center each recall lands at saved + offset (same shift for all).
+    // (a) presets saved AFTER New Center (one near a pan limit): each recall lands where it was saved.
+    // Offset is read from the preset header (Δpan/tilt/zoom, app units); expected device shift: pan -Δp*130
+    // (app pan sign is inverted vs raw UVC since c0ab0a4/e6b87bd), tilt +Δt*90. UVC path only: obsbot_osc.rs
+    // hardware-slot recall is not exercised here.
+    try {
+      const TOL = 1, ncLog = appLines().length;
+      const pan0 = startPos, tilt0 = await rbSettled("tilt");
+      const moveTo = async (target) => { const r = await rbSettled("pan"); const d = target - r;
+        if (Math.abs(d) > 3) await hold(0.25 * Math.sign(d) * panSign, Math.min(4000, Math.max(0, 50 * (Math.abs(d) - 4)))); return rbSettled("pan"); };
+      const delta = () => wd.execute(`const s=[...document.querySelectorAll('span[title^="Offset added on recall"]')][0]; return s?s.textContent:null;`);
+      const save = async (name) => {
+        const p = await rbSettled("pan"), t = await rbSettled("tilt");
+        await typeInto(`return document.querySelector('input[aria-label="New preset name"]');`, name, "preset name input");
+        await click(...byText("button", "+ Add"), "+ Add preset");
+        await waitFor(() => wd.execute(`return !!document.querySelector('button[title="Recall ${name}"]');`), cfg.timeouts.uiMs, 200, `tile ${name}`);
+        return { name, p, t, err: await ptzError() };
+      };
+      const recall = async (s) => {
+        await click(`return document.querySelector('button[title="Recall ${s.name}"]:not([disabled])');`, [], `recall ${s.name}`);
+        await sleep(2500); const err = await ptzError();
+        return { ...s, rp: await rbSettled("pan"), rt: await rbSettled("tilt"), rerr: err };
+      };
+      const d0 = await delta();
+      if (!/^Δ0\.00\/0\.00\/0\.00$/.test(d0 || "")) throw new Error(`offset not zero before test: ${d0}`);
+      // (b) saved before New Center: here (start), ~-30, plus E2E Preset A from preset_recall (offset 0 then).
+      const B = [await save("E2E NC-B1")]; await moveTo(-30); B.push(await save("E2E NC-B2"));
+      // New Center at ~-45
+      const ncP = await moveTo(-45), ncT = await rbSettled("tilt");
+      await click(`return document.querySelector('button[title^="Store current pose as recall offset"]:not([disabled])');`, [], "New Center");
+      const dz = await waitFor(async () => { const t = await delta(); return t && !/^Δ0\.00\/0\.00\//.test(t) && t; }, cfg.timeouts.uiMs, 200, "offset shown after New Center");
+      // Full-precision offset from app.log (INFO "preset offset set from current pose (New Center)"); the Δ header
+      // only shows 2 decimals (up to ±0.65 raw pan error). Falls back to Δ if the line is missing.
+      const ncLine = await waitFor(() => appLines().slice(ncLog).find((l) => /New Center/.test(l)) || null, 5000, 200, "New Center log line").catch(() => null);
+      const num = (k) => { const m = ncLine && ncLine.match(new RegExp(`\\b${k}=(-?[\\d.]+(?:e-?\\d+)?)`)); return m ? Number(m[1]) : null; };
+      const dv = dz.slice(1).split("/").map(Number);
+      const [op, ot, oz] = [num("pan") ?? dv[0], num("tilt") ?? dv[1], num("zoom") ?? dv[2]];
+      const ncErr = await ptzError();
+      const shP = Math.round(-op * 130), shT = Math.round(ot * 90);
+      // New Center takes the app's tracked pose (last save/recall), not a fresh device read: report both.
+      const ncTracked = Math.round(-op * 130);
+      // (a) saved after New Center: at the New Center pose, near the pan limit (~-115), and on the other side (~+20)
+      const A = [await save("E2E NC-A1")]; await moveTo(-115); A.push(await save("E2E NC-A2")); await moveTo(20); A.push(await save("E2E NC-A3"));
+      await moveTo(-5);
+      const rA = []; for (const s of A) rA.push(await recall(s));
+      const rB = []; for (const s of B) rB.push(await recall(s));
+      const okA = rA.every((r) => r.rp !== null && Math.abs(r.rp - r.p) <= TOL && Math.abs(r.rt - r.t) <= TOL && !r.rerr);
+      const okB = rB.every((r) => r.rp !== null && Math.abs(r.rp - (r.p + shP)) <= TOL && Math.abs(r.rt - (r.t + shT)) <= TOL && !r.rerr);
+      const fa = (r) => `${r.name.slice(7)} saved ${r.p}/${r.t} recalled ${r.rp}/${r.rt}${r.rerr ? " err=" + r.rerr : ""}`;
+      const fb = (r) => `${r.name.slice(7)} saved ${r.p}/${r.t} expect ${r.p + shP}/${r.t + shT} recalled ${r.rp}/${r.rt} shift ${r.rp - r.p}/${r.rt - r.t}${r.rerr ? " err=" + r.rerr : ""}`;
+      // clear the offset again (Reset), then restore start pose
+      fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/new-center.json`, JSON.stringify({ ncP, ncT, dz, op, ot, oz, shP, shT, rA, rB }));
+      // Reset: one real click (scripts/e2e/reset-click.mjs); DOM fallback only behind E2E_RESET_DOM_FALLBACK=1.
+      const how = await clickReset(wd, el, log);
+      const dr = how === "failed" ? "not cleared (Reset real click failed)"
+        : await waitFor(async () => { const t = await delta(); return /^Δ0\.00\/0\.00\/0\.00$/.test(t || "") && t; }, cfg.timeouts.uiMs, 200, "offset cleared");
+      await moveTo(pan0);
+      const pr = await returnTo("pan", pan0, (s, big) => (big ? hold(0.25 * s * panSign, 0) : nudge(0.25 * s * panSign, 0)));
+      const tr = await returnTo("tilt", tilt0, (s, big) => (big ? tap(0, -0.25 * s * tiltSign, 0) : nudgeXY(0, -0.25 * s * tiltSign)), true);
+      const ncl = appLines().slice(ncLog).filter((l) => /New Center|preset offset/i.test(l)).map((l) => l.replace(/\x1b\[[0-9;]*m/g, "").trim().replace(/^\S+\s+/, "")).slice(0, 2);
+      fs.writeFileSync(`${process.env.E2E_LOGDIR || "."}/new-center.json`, JSON.stringify({ ncP, ncT, dz, shP, shT, rA, rB, pr, tr, log: appLines().slice(ncLog).filter((l) => /preset|offset|recall|readback/i.test(l)) }));
+      const head = `NewCenter device pan/tilt ${ncP}/${ncT}, tracked pan ${ncTracked}, offset ${dz} (log ${op}/${ot}/${oz}) -> expected shift pan ${shP} tilt ${shT} (raw); tol ${TOL} device readback${ncErr ? " ncErr=" + ncErr : ""}`;
+      log("new_center_a", okA ? "PASS" : "FAIL", `${head} | ${rA.map(fa).join(" ; ")}`);
+      log("new_center_b", okB ? "PASS" : "FAIL", `${rB.map(fb).join(" ; ")} | reset ${dr} (${how} click) | app.log: ${ncl.join(" || ")}`);
+      if (pr.final !== pan0 || tr.final !== tilt0) log("restore_pose", "FAIL", `after new_center: pan ${pr.final}/${pan0} tilt ${tr.final}/${tilt0} (device readback)`);
+    } catch (e) { log("new_center", "FAIL", e.message); }
   } catch (e) { if (e) log("real_ptz", "FAIL", e.message); }
 } catch (e) {
   log("error", "FAIL", e.message);
 } finally {
   await wd.deleteSession();
 }
-const verdict = results.includes("FAIL") ? "FAIL" : results.includes("BLOCKED") ? "BLOCKED" : "PASS";
+const verdict = verdictOf(results);
 if (process.env.E2E_APP_PID) console.log(`NOTE focus_guard bring-to-front=${focusRestores.length}${focusRestores.length ? " first=" + JSON.stringify(focusRestores[0]) : ""}`);
 console.log(`SMOKE RESULT: ${verdict}`);
-process.exitCode = verdict === "PASS" ? 0 : verdict === "FAIL" ? 1 : 3;
+process.exitCode = exitOf(verdict);
