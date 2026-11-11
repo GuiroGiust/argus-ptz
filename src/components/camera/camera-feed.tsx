@@ -11,6 +11,18 @@ import { EVENTS, type CameraConnectionStatus } from "../../lib/constants";
 import type { GridOverlay, MarginOverlay } from "../../stores/ui-store";
 import { useCameraCellSize } from "../../hooks/use-camera-cell-size";
 import { HeroOverlay } from "./hero-overlay";
+import {
+  startVideoSession,
+  stopVideoSession,
+  type VideoLease,
+} from "../../lib/video-lease";
+
+/** Release only this effect's lease. Stale is normal; any rejection is a real fault. */
+function releaseLease(cameraId: string, lease: VideoLease): void {
+  stopVideoSession(cameraId, lease).catch((err: unknown) => {
+    console.error(`[CameraFeed] ${cameraId}: stop_video failed for ${lease}:`, err);
+  });
+}
 
 /** Live stream health for the status dot (not stale persisted store status alone). */
 type StreamHealth = "connecting" | "live" | "error" | "stopped";
@@ -223,9 +235,17 @@ export function CameraFeed({
       latestFrameRef.current = packet;
     };
 
-    invoke("start_video", { cameraId, onFrame: channel })
-      .then(() => {
-        if (!cancelled && frameCount === 0) {
+    // The lease this effect's start returned; cleanup releases only this one.
+    let lease: VideoLease | null = null;
+    startVideoSession(cameraId, channel)
+      .then((owned) => {
+        if (cancelled) {
+          // Cleanup ran before start resolved: dispose the eventual lease exactly once.
+          if (!session.ended) releaseLease(cameraId, owned);
+          return;
+        }
+        lease = owned;
+        if (frameCount === 0) {
           setHealth("connecting");
         }
       })
@@ -253,7 +273,8 @@ export function CameraFeed({
       }
       setHealth("stopped");
       if (sessionRef.current === session) sessionRef.current = null;
-      if (!session.ended) invoke("stop_video", { cameraId }).catch(() => {});
+      // Ended (video-error): backend already dropped it. Rejected start: no lease, no stop.
+      if (!session.ended && lease !== null) releaseLease(cameraId, lease);
     };
   }, [cameraId, sessionEpoch, syncCanvasSize, clearCanvas]);
 

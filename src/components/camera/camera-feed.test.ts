@@ -8,9 +8,36 @@ const h = vi.hoisted(() => {
   type Handler = (event: { payload: unknown }) => void;
   const channels: Array<{ onmessage: (raw: unknown) => void }> = [];
   const handlers = new Map<string, Set<Handler>>();
-  const invoke = vi.fn(
-    async (_cmd: string, _args?: Record<string, unknown>) => undefined,
-  );
+  let nextLease = 1;
+  const minted: string[] = [];
+  const current = new Map<string, string>();
+  const reset = () => {
+    nextLease = 1;
+    minted.length = 0;
+    current.clear();
+  };
+  const defaultInvoke = async (
+    cmd: string,
+    args?: Record<string, unknown>,
+  ): Promise<unknown> => {
+    const cameraId = args?.cameraId as string | undefined;
+    if (cmd === "start_video") {
+      const lease = `vl-${nextLease++}`;
+      minted.push(lease);
+      if (cameraId !== undefined) current.set(cameraId, lease);
+      return lease;
+    }
+    if (cmd === "stop_video") {
+      const lease = args?.lease as string | undefined;
+      if (cameraId !== undefined && current.get(cameraId) === lease) {
+        current.delete(cameraId);
+        return "scheduled";
+      }
+      return "stale";
+    }
+    return undefined;
+  };
+  const invoke = vi.fn(defaultInvoke);
   const listen = vi.fn(async (event: string, handler: Handler) => {
     const set = handlers.get(event) ?? new Set<Handler>();
     handlers.set(event, set);
@@ -23,7 +50,17 @@ const h = vi.hoisted(() => {
       channels.push(this);
     }
   }
-  return { Channel, channels, handlers, invoke, listen };
+  return {
+    Channel,
+    channels,
+    handlers,
+    invoke,
+    listen,
+    defaultInvoke,
+    reset,
+    current,
+    minted,
+  };
 });
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke, Channel: h.Channel }));
@@ -41,7 +78,12 @@ if (!globals.requestAnimationFrame) globals.requestAnimationFrame = () => 0;
 if (!globals.cancelAnimationFrame) globals.cancelAnimationFrame = () => {};
 
 type Status = CameraConnectionStatus;
-type InvokeArgs = { cameraId?: string; onFrame?: unknown; mode?: string };
+type InvokeArgs = {
+  cameraId?: string;
+  onFrame?: unknown;
+  mode?: string;
+  lease?: string;
+};
 interface FeedProps {
   cameraId: string;
   status: Status;
@@ -51,6 +93,29 @@ interface FeedProps {
 
 function flush() {
   return act(async () => {});
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** Lease minted for the index-th `start_video` call (in call order). */
+function leaseOf(startCallIndex: number): string | undefined {
+  return h.minted[startCallIndex];
+}
+
+function resetVideoBackend() {
+  h.reset();
+  h.invoke.mockReset();
+  h.invoke.mockImplementation(h.defaultInvoke);
+  h.channels.length = 0;
+  h.handlers.clear();
 }
 
 async function emit(event: string, payload: unknown) {
@@ -170,11 +235,8 @@ async function render(initial: FeedProps) {
 
 beforeEach(() => {
   vi.restoreAllMocks();
-  h.invoke.mockReset();
-  h.invoke.mockImplementation(async () => undefined);
+  resetVideoBackend();
   h.listen.mockClear();
-  h.channels.length = 0;
-  h.handlers.clear();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -261,12 +323,12 @@ describe("CameraFeed recovery lifecycle", () => {
   });
   it("restarts after a rejected start_video", async () => {
     let first = true;
-    h.invoke.mockImplementation(async (cmd: string) => {
+    h.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "start_video" && first) {
         first = false;
         throw new Error("open failed");
       }
-      return undefined;
+      return h.defaultInvoke(cmd, args);
     });
     const view = await render({ cameraId: "cam", status: "Streaming" });
     await view.rerender("Error");
@@ -372,5 +434,184 @@ describe("CameraFeed recovery lifecycle", () => {
       if (original) globalThis.createImageBitmap = original;
       else Reflect.deleteProperty(globalThis, "createImageBitmap");
     }
+  });
+});
+
+describe("CameraFeed video lease ownership", () => {
+  it("stops with the lease its own start returned", async () => {
+    const view = await render({ cameraId: "cam", status: "Streaming" });
+    const lease = leaseOf(0);
+    await view.unmount();
+
+    const stops = stopCalls("cam");
+    expect(stops).toHaveLength(1);
+    expect(stops[0][1]).toEqual({ cameraId: "cam", lease });
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it("disposes a cancelled pending start exactly once", async () => {
+    const pending = deferred<string>();
+    h.invoke.mockImplementation(
+      async (cmd: string, args?: Record<string, unknown>) =>
+        cmd === "start_video" ? pending.promise : h.defaultInvoke(cmd, args),
+    );
+
+    const view = await render({ cameraId: "cam", status: "Streaming" });
+    await view.unmount();
+    expect(stopCalls("cam")).toHaveLength(0);
+
+    await act(async () => {
+      pending.resolve("vl-1");
+    });
+    await flush();
+    const stops = stopCalls("cam");
+    expect(stops).toHaveLength(1);
+    expect(stops[0][1]).toEqual({ cameraId: "cam", lease: "vl-1" });
+
+    await flush();
+    expect(stopCalls("cam")).toHaveLength(1);
+  });
+
+  async function runOldCompletionOrder(d2First: boolean) {
+    const d1 = deferred<string>();
+    const d2 = deferred<string>();
+    let starts = 0;
+    h.invoke.mockImplementation(
+      async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "start_video") {
+          starts += 1;
+          const lease = starts === 1 ? "vl-1" : "vl-2";
+          h.minted.push(lease);
+          h.current.set("cam", lease);
+          return starts === 1 ? d1.promise : d2.promise;
+        }
+        return h.defaultInvoke(cmd, args);
+      },
+    );
+
+    const view = await render({ cameraId: "cam", status: "Streaming" });
+    await view.rerender("Error");
+    await view.rerender("Connected");
+    expect(starts).toBe(2);
+
+    if (d2First) {
+      await act(async () => {
+        d2.resolve("vl-2");
+      });
+      await flush();
+      await act(async () => {
+        d1.resolve("vl-1");
+      });
+      await flush();
+    } else {
+      await act(async () => {
+        d1.resolve("vl-1");
+      });
+      await flush();
+      await act(async () => {
+        d2.resolve("vl-2");
+      });
+      await flush();
+    }
+
+    const stops = stopCalls("cam");
+    expect(stops).toHaveLength(1);
+    expect(stops[0][1]).toEqual({ cameraId: "cam", lease: "vl-1" });
+    expect(h.current.get("cam")).toBe("vl-2");
+
+    await act(async () => {
+      const lastChannel = h.channels[h.channels.length - 1];
+      lastChannel.onmessage(rgbaFrame("cam"));
+    });
+    // Newer feed still renders frames: the green Live dot, no stop with its lease.
+    expect(view.container.querySelector('[title="Live"]')).not.toBeNull();
+
+    await view.unmount();
+    const after = stopCalls("cam");
+    expect(after).toHaveLength(2);
+    expect(after[1][1]).toEqual({ cameraId: "cam", lease: "vl-2" });
+  }
+
+  it("old completion cannot stop the newer effect", async () => {
+    for (let i = 0; i < 5; i += 1) {
+      resetVideoBackend();
+      await runOldCompletionOrder(true);
+    }
+  });
+
+  it("old completion cannot stop the newer effect (reverse resolve order)", async () => {
+    for (let i = 0; i < 5; i += 1) {
+      resetVideoBackend();
+      await runOldCompletionOrder(false);
+    }
+  });
+
+  it("rejected start sends no stop", async () => {
+    h.invoke.mockImplementation(
+      async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "start_video") throw new Error("open failed");
+        return h.defaultInvoke(cmd, args);
+      },
+    );
+
+    const view = await render({ cameraId: "cam", status: "Streaming" });
+    await view.unmount();
+    expect(stopCalls("cam")).toHaveLength(0);
+  });
+
+  it("ended capture skips stop", async () => {
+    const view = await render({ cameraId: "cam", status: "Streaming" });
+    await emit(EVENTS.VIDEO_ERROR, { camera_id: "cam", message: "boom" });
+    await view.unmount();
+    expect(stopCalls("cam")).toHaveLength(0);
+  });
+
+  it("recovery stop uses the old lease, then the new", async () => {
+    const view = await render({ cameraId: "cam", status: "Streaming" });
+    await view.rerender("Error");
+    await view.rerender("Connected");
+
+    const firstStops = stopCalls("cam");
+    expect(firstStops).toHaveLength(1);
+    expect(firstStops[0][1]).toEqual({
+      cameraId: "cam",
+      lease: leaseOf(0),
+    });
+
+    await view.unmount();
+    const stops = stopCalls("cam");
+    expect(stops).toHaveLength(2);
+    expect(stops[1][1]).toEqual({ cameraId: "cam", lease: leaseOf(1) });
+  });
+
+  it("logs an unexpected stop rejection", async () => {
+    h.invoke.mockImplementation(
+      async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "stop_video") throw new Error("missing lease");
+        return h.defaultInvoke(cmd, args);
+      },
+    );
+
+    const view = await render({ cameraId: "cam", status: "Streaming" });
+    await view.unmount();
+    await flush();
+
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining("stop_video failed"),
+      expect.any(Error),
+    );
+  });
+
+  it("does not log a stale stop outcome", async () => {
+    h.invoke.mockImplementation(
+      async (cmd: string, args?: Record<string, unknown>) =>
+        cmd === "stop_video" ? "stale" : h.defaultInvoke(cmd, args),
+    );
+
+    const view = await render({ cameraId: "cam", status: "Streaming" });
+    await view.unmount();
+    await flush();
+
+    expect(console.error).not.toHaveBeenCalled();
   });
 });
