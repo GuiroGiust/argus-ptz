@@ -437,56 +437,58 @@ pub async fn connect_camera(
     // Still re-emit status so FE optimistic "Connecting" cannot get stuck.
     if already_ready {
         let status_str = if was_streaming { "Streaming" } else { "Connected" };
+        state.reconnect_gate.set_auto_reconnect(uuid, true);
         emit_camera_status(&app, &id, status_str);
         tracing::debug!(id = %id, %status_str, "connect_camera: already ready — re-emit, skip probe");
         return Ok(());
     }
+
+    // Single-flight with the §8.4 reconnect loop: one connect/probe per camera at a time.
+    let Some(_flight) = state.reconnect_gate.try_begin(uuid) else {
+        tracing::debug!(id = %id, "connect_camera: connect/probe already in flight");
+        return Err(AppError::Internal("Connect already in progress".into()).to_dto());
+    };
 
     {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-        mgr.update_camera_status(&uuid, CameraConnectionStatus::Connecting);
+        mgr.mark_control_connecting(&uuid);
     }
     emit_camera_status(&app, &id, "Connecting");
 
     // Protocol None: control-ready without a transport (video-only).
     if matches!(control.protocol, CameraProtocol::None) {
-        let status = if was_streaming {
-            CameraConnectionStatus::Streaming
-        } else {
-            CameraConnectionStatus::Connected
-        };
-        let status_str = if was_streaming { "Streaming" } else { "Connected" };
-        {
+        let status = {
             let mut mgr = state
                 .camera_manager
                 .write()
                 .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-            mgr.update_camera_status(&uuid, status);
+            mgr.mark_control_connected(&uuid)
+        };
+        state.reconnect_gate.set_auto_reconnect(uuid, true);
+        if let Some(status) = status {
+            emit_camera_status(&app, &id, &format!("{status:?}"));
         }
-        emit_camera_status(&app, &id, status_str);
         tracing::info!(id = %id, "connect_camera: protocol None — Connected (no transport)");
         return Ok(());
     }
 
     match probe_control_connection(&control).await {
         Ok(msg) => {
-            let status = if was_streaming {
-                CameraConnectionStatus::Streaming
-            } else {
-                CameraConnectionStatus::Connected
-            };
-            let status_str = if was_streaming { "Streaming" } else { "Connected" };
-            {
+            // Preserve a CURRENT Streaming (start_video may finish during the probe).
+            let status = {
                 let mut mgr = state
                     .camera_manager
                     .write()
                     .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-                mgr.update_camera_status(&uuid, status);
+                mgr.mark_control_connected(&uuid)
+            };
+            state.reconnect_gate.set_auto_reconnect(uuid, true);
+            if let Some(status) = status {
+                emit_camera_status(&app, &id, &format!("{status:?}"));
             }
-            emit_camera_status(&app, &id, status_str);
             tracing::info!(id = %id, %msg, "connect_camera: ok");
             Ok(())
         }
@@ -535,6 +537,9 @@ pub async fn disconnect_camera(
         return Err(AppError::CameraNotFound(id).to_dto());
     }
 
+    // User Disconnect: never auto-reconnect (cleared under the manager write lock so an
+    // in-flight reconnect probe cannot write Connected over it).
+    state.reconnect_gate.set_auto_reconnect(uuid, false);
     mgr.update_camera_status(&uuid, CameraConnectionStatus::Disconnected);
     drop(mgr);
     emit_camera_status(&app, &id, "Disconnected");

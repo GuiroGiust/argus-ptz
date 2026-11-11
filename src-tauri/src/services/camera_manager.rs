@@ -1,11 +1,17 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use tokio::time::{interval, Duration};
-use tracing::info;
+use std::future::Future;
+use std::sync::{Arc, RwLock};
+
+use tokio::time::{interval_at, Duration, Instant, MissedTickBehavior};
+use tracing::{debug, info};
 use uuid::Uuid;
 
-use crate::models::{AppError, CameraConnectionStatus, CameraSource};
+use crate::state::ReconnectGate;
+use crate::models::{
+    AppError, CameraConnectionStatus, CameraProtocol, CameraSource, ControlConnectionSettings,
+};
 
 pub struct CameraManager {
     cameras: HashMap<Uuid, CameraSource>,
@@ -183,6 +189,26 @@ impl CameraManager {
         }
     }
 
+    /// Control connect starting: Connecting, but never over a CURRENT Streaming
+    /// (start_video may have committed after connect_camera's snapshot).
+    pub fn mark_control_connecting(&mut self, id: &Uuid) {
+        if let Some(cam) = self.cameras.get_mut(id) {
+            if !matches!(cam.status, CameraConnectionStatus::Streaming) {
+                cam.status = CameraConnectionStatus::Connecting;
+            }
+        }
+    }
+
+    /// Control connect/probe succeeded: Connected, but keep a CURRENT Streaming (read under
+    /// this write lock, not a pre-probe snapshot). Returns the status now set.
+    pub fn mark_control_connected(&mut self, id: &Uuid) -> Option<CameraConnectionStatus> {
+        let cam = self.cameras.get_mut(id)?;
+        if !matches!(cam.status, CameraConnectionStatus::Streaming) {
+            cam.status = CameraConnectionStatus::Connected;
+        }
+        Some(cam.status.clone())
+    }
+
     pub fn camera_count(&self) -> usize {
         self.cameras.len()
     }
@@ -191,37 +217,134 @@ impl CameraManager {
         &self.data_dir
     }
 
-    pub fn start_reconnect_loop(
-        manager: std::sync::Arc<std::sync::RwLock<Self>>,
-    ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut timer = interval(Duration::from_secs(5));
-            loop {
-                timer.tick().await;
-                let disconnected_ids = {
-                    let mgr = manager.read().expect("lock poisoned");
-                    mgr.cameras
-                        .iter()
-                        .filter(|(_, cam)| {
-                            matches!(
-                                cam.status,
-                                CameraConnectionStatus::Disconnected | CameraConnectionStatus::Error
-                            )
-                        })
-                        .map(|(id, _)| *id)
-                        .collect::<Vec<_>>()
-                };
+    /// Spec §8.4: spawn the 5s auto-reconnect loop on the tauri runtime.
+    /// Abort the returned handle on shutdown.
+    pub fn start_reconnect_loop<P, Fut, C>(
+        manager: Arc<RwLock<Self>>,
+        gate: Arc<ReconnectGate>,
+        probe: P,
+        on_change: C,
+    ) -> tauri::async_runtime::JoinHandle<()>
+    where
+        P: Fn(ControlConnectionSettings) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String, AppError>> + Send + 'static,
+        C: Fn(Uuid, CameraConnectionStatus) + Send + Sync + 'static,
+    {
+        tauri::async_runtime::spawn(run_reconnect_loop(manager, gate, probe, on_change))
+    }
 
-                for id in disconnected_ids {
-                    let mut mgr = manager.write().expect("lock poisoned");
-                    mgr.update_camera_status(&id, CameraConnectionStatus::Connecting);
-                    info!(id = %id, "Attempting reconnect");
+    /// The loop future itself, so other modules' tests can drive it on paused tokio time.
+    #[cfg(test)]
+    pub(crate) fn reconnect_loop<P, Fut, C>(
+        manager: Arc<RwLock<Self>>,
+        gate: Arc<ReconnectGate>,
+        probe: P,
+        on_change: C,
+    ) -> impl Future<Output = ()>
+    where
+        P: Fn(ControlConnectionSettings) -> Fut,
+        Fut: Future<Output = Result<String, AppError>>,
+        C: Fn(Uuid, CameraConnectionStatus),
+    {
+        run_reconnect_loop(manager, gate, probe, on_change)
+    }
+}
 
-                    // TODO: Actual reconnection logic will be implemented when transports are available (Task 3.x)
-                    mgr.update_camera_status(&id, CameraConnectionStatus::Disconnected);
+pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
+
+fn needs_reconnect(status: &CameraConnectionStatus) -> bool {
+    matches!(
+        status,
+        CameraConnectionStatus::Disconnected | CameraConnectionStatus::Error
+    )
+}
+
+/// Every `RECONNECT_INTERVAL` (first pass one interval after start, so it does not race
+/// the frontend's own connect on launch), run one `reconnect_pass`.
+pub async fn run_reconnect_loop<P, Fut, C>(
+    manager: Arc<RwLock<CameraManager>>,
+    gate: Arc<ReconnectGate>,
+    probe: P,
+    on_change: C,
+)
+where
+    P: Fn(ControlConnectionSettings) -> Fut,
+    Fut: Future<Output = Result<String, AppError>>,
+    C: Fn(Uuid, CameraConnectionStatus),
+{
+    let mut timer = interval_at(Instant::now() + RECONNECT_INTERVAL, RECONNECT_INTERVAL);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        timer.tick().await;
+        reconnect_pass(&manager, &gate, &probe, &on_change).await;
+    }
+}
+
+/// Snapshot Error/Disconnected cameras flagged `auto_reconnect` (seen Connected this
+/// session, not user-disconnected; protocol Unknown skipped) under the read lock, probe
+/// with no lock held and the camera's single-flight slot taken, then write results only
+/// if the camera is still Error/Disconnected and still flagged (so a concurrent
+/// connect/stream or user Disconnect is never overwritten).
+async fn reconnect_pass<P, Fut, C>(
+    manager: &Arc<RwLock<CameraManager>>,
+    gate: &ReconnectGate,
+    probe: &P,
+    on_change: &C,
+)
+where
+    P: Fn(ControlConnectionSettings) -> Fut,
+    Fut: Future<Output = Result<String, AppError>>,
+    C: Fn(Uuid, CameraConnectionStatus),
+{
+    let targets: Vec<(Uuid, ControlConnectionSettings)> = match manager.read() {
+        Ok(mgr) => mgr
+            .cameras
+            .values()
+            .filter(|cam| {
+                needs_reconnect(&cam.status)
+                    && !matches!(cam.control.protocol, CameraProtocol::Unknown)
+                    && gate.auto_reconnect(&cam.id)
+            })
+            .map(|cam| (cam.id, cam.control.clone().with_uvc_identity(&cam.uvc)))
+            .collect(),
+        Err(_) => return,
+    };
+
+    for (id, control) in targets {
+        // Single-flight: a connect_camera (or earlier probe) owns this camera right now.
+        let Some(_flight) = gate.try_begin(id) else {
+            debug!(id = %id, "reconnect: connect in flight, skip");
+            continue;
+        };
+        let result = if matches!(control.protocol, CameraProtocol::None) {
+            CameraConnectionStatus::Connected
+        } else {
+            match probe(control).await {
+                Ok(_) => CameraConnectionStatus::Connected,
+                Err(e) => {
+                    debug!(id = %id, error = %e, "reconnect: probe failed");
+                    CameraConnectionStatus::Error
                 }
             }
-        })
+        };
+
+        let changed = match manager.write() {
+            Ok(mut mgr) => match mgr.cameras.get_mut(&id) {
+                Some(cam) if needs_reconnect(&cam.status) && gate.auto_reconnect(&id) => {
+                    let changed = std::mem::discriminant(&cam.status)
+                        != std::mem::discriminant(&result);
+                    cam.status = result.clone();
+                    changed
+                }
+                // Removed, or connect/stream moved it meanwhile: leave it (keeps Streaming).
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if changed {
+            info!(id = %id, status = ?result, "reconnect: status changed");
+            on_change(id, result);
+        }
     }
 }
 
@@ -458,5 +581,213 @@ mod tests {
             assert_eq!(manager.camera_count(), 1);
             assert!(manager.get_camera(&id).is_some());
         }
+    }
+
+    // --- §8.4 reconnect loop (paused tokio time, mock probe) ---
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    type Changes = Arc<Mutex<Vec<(Uuid, String)>>>;
+
+    fn shared_with(
+        cams: Vec<(CameraProtocol, CameraConnectionStatus)>,
+    ) -> (Arc<RwLock<CameraManager>>, Vec<Uuid>, Arc<ReconnectGate>, tempfile::TempDir) {
+        let (mut manager, dir) = create_manager();
+        let gate = Arc::new(ReconnectGate::default());
+        let mut ids = Vec::new();
+        for (i, (protocol, status)) in cams.into_iter().enumerate() {
+            let mut src = create_test_source(&format!("Cam {i}"));
+            src.control.protocol = protocol;
+            ids.push(src.id);
+            manager.add_camera(src).unwrap();
+            manager.update_camera_status(&ids[i], status);
+            // Seen Connected this session, then dropped (tests opt out per case).
+            gate.set_auto_reconnect(ids[i], true);
+        }
+        (Arc::new(RwLock::new(manager)), ids, gate, dir)
+    }
+
+    fn status_of(mgr: &Arc<RwLock<CameraManager>>, id: &Uuid) -> String {
+        format!("{:?}", mgr.read().unwrap().get_camera(id).unwrap().status)
+    }
+
+    fn spawn_loop(
+        mgr: &Arc<RwLock<CameraManager>>,
+        gate: &Arc<ReconnectGate>,
+        ok: bool,
+    ) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>, Changes) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let changes: Changes = Arc::new(Mutex::new(Vec::new()));
+        let c = calls.clone();
+        let ch = changes.clone();
+        let handle = tokio::spawn(run_reconnect_loop(
+            mgr.clone(),
+            gate.clone(),
+            move |_settings| {
+                c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if ok {
+                        Ok("mock ok".to_string())
+                    } else {
+                        Err(AppError::Internal("mock unreachable".to_string()))
+                    }
+                }
+            },
+            move |id, status| ch.lock().unwrap().push((id, format!("{status:?}"))),
+        ));
+        (handle, calls, changes)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_probe_success_sets_connected_and_keeps_streaming() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![
+            (CameraProtocol::ViscaUdp, CameraConnectionStatus::Error),
+            (CameraProtocol::ViscaUdp, CameraConnectionStatus::Streaming),
+        ]);
+        let (handle, calls, changes) = spawn_loop(&mgr, &gate, true);
+
+        tokio::time::sleep(Duration::from_millis(4_900)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no probe before first 5s tick");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "only the Error cam is probed");
+        assert_eq!(status_of(&mgr, &ids[0]), "Connected");
+        assert_eq!(status_of(&mgr, &ids[1]), "Streaming");
+        assert_eq!(*changes.lock().unwrap(), vec![(ids[0], "Connected".to_string())]);
+
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "Connected cam is not re-probed");
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_probe_failure_sets_error_and_retries_every_5s() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![(
+            CameraProtocol::ViscaUdp,
+            CameraConnectionStatus::Disconnected,
+        )]);
+        let (handle, calls, changes) = spawn_loop(&mgr, &gate, false);
+
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(status_of(&mgr, &ids[0]), "Error");
+
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "Error cam re-probed on next tick");
+        assert_eq!(status_of(&mgr, &ids[0]), "Error");
+        // Error -> Error is not re-emitted.
+        assert_eq!(*changes.lock().unwrap(), vec![(ids[0], "Error".to_string())]);
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_protocol_none_connects_without_probe() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![(
+            CameraProtocol::None,
+            CameraConnectionStatus::Disconnected,
+        )]);
+        let (handle, calls, changes) = spawn_loop(&mgr, &gate, false);
+
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "protocol None is never probed");
+        assert_eq!(status_of(&mgr, &ids[0]), "Connected");
+        assert_eq!(*changes.lock().unwrap(), vec![(ids[0], "Connected".to_string())]);
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_user_disconnect_stays_disconnected() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![(
+            CameraProtocol::ViscaUdp,
+            CameraConnectionStatus::Connected,
+        )]);
+        // Mirror disconnect_camera: flag off + Disconnected under the manager write lock.
+        {
+            let mut m = mgr.write().unwrap();
+            gate.set_auto_reconnect(ids[0], false);
+            m.update_camera_status(&ids[0], CameraConnectionStatus::Disconnected);
+        }
+        let (handle, calls, changes) = spawn_loop(&mgr, &gate, true);
+
+        tokio::time::sleep(Duration::from_millis(15_100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "user-disconnected cam is never probed");
+        assert_eq!(status_of(&mgr, &ids[0]), "Disconnected");
+        assert!(changes.lock().unwrap().is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_launch_disconnected_never_probed() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![
+            (CameraProtocol::ObsbotOsc, CameraConnectionStatus::Disconnected),
+            (CameraProtocol::Uvc, CameraConnectionStatus::Disconnected),
+        ]);
+        // Loaded at launch: never seen Connected this session -> flag defaults off.
+        let gate_fresh = Arc::new(ReconnectGate::default());
+        assert!(!gate_fresh.auto_reconnect(&ids[0]));
+        drop(gate);
+        let (handle, calls, _changes) = spawn_loop(&mgr, &gate_fresh, true);
+
+        tokio::time::sleep(Duration::from_millis(15_100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no launch probe (no +5s recenter)");
+        assert_eq!(status_of(&mgr, &ids[0]), "Disconnected");
+        assert_eq!(status_of(&mgr, &ids[1]), "Disconnected");
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_dropped_cam_reconnects_within_5s() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![(
+            CameraProtocol::ViscaUdp,
+            CameraConnectionStatus::Connected,
+        )]);
+        let (handle, calls, changes) = spawn_loop(&mgr, &gate, true);
+        // Drops by itself (video/ptz failure path) -> Error; flag stays on.
+        mgr.write().unwrap().update_camera_status(&ids[0], CameraConnectionStatus::Error);
+
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(status_of(&mgr, &ids[0]), "Connected");
+        assert_eq!(*changes.lock().unwrap(), vec![(ids[0], "Connected".to_string())]);
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_no_double_probe_while_in_flight() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![(
+            CameraProtocol::ViscaUdp,
+            CameraConnectionStatus::Error,
+        )]);
+        // A connect_camera (or earlier probe) holds the camera's slot.
+        let held = gate.try_begin(ids[0]).expect("slot free");
+        assert!(gate.try_begin(ids[0]).is_none(), "second begin is refused");
+        let (handle, calls, _changes) = spawn_loop(&mgr, &gate, true);
+
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "loop skips while in flight");
+        assert_eq!(status_of(&mgr, &ids[0]), "Error");
+
+        drop(held);
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "probed once the slot is free");
+        assert_eq!(status_of(&mgr, &ids[0]), "Connected");
+        assert!(gate.try_begin(ids[0]).is_some(), "loop released its slot");
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_protocol_unknown_state_unchanged() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![(
+            CameraProtocol::Unknown,
+            CameraConnectionStatus::Disconnected,
+        )]);
+        let (handle, calls, changes) = spawn_loop(&mgr, &gate, false);
+
+        tokio::time::sleep(Duration::from_millis(15_100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "Unknown is not probed");
+        assert_eq!(status_of(&mgr, &ids[0]), "Disconnected", "not flipped to Error");
+        assert!(changes.lock().unwrap().is_empty());
+        handle.abort();
     }
 }
