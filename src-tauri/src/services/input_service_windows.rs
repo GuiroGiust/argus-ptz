@@ -16,7 +16,7 @@ use crate::models::{
     RawReportPayload, VendorProfile,
 };
 use crate::services::hid_report_parser;
-use crate::services::input_service::AxisUpdate;
+use crate::services::input_service::{apply_vendor_reload, newly_pressed, AxisUpdate};
 use crate::services::latency_window::LatencyWindow;
 
 /// Path to the last-used-profiles mapping file
@@ -467,6 +467,30 @@ impl HidPoller {
 
                 'poll: while running.load(Ordering::SeqCst) {
                     poll_count += 1;
+                    // Byte Map saved while controllers stay connected: rebuild matching
+                    // entries in place (no rediscovery). Clean path = one atomic swap.
+                    if let Some(rebuilt) = apply_vendor_reload(
+                        &vendor_profiles_dirty,
+                        &mut vendor_profiles,
+                        || seed_vendor_profiles(&app_handle),
+                        poll_list.as_mut_slice(),
+                        |e| format!("{:04X}:{:04X}", e.vendor_id, e.product_id),
+                        |e, vp| {
+                            e.profile.runtime.reload_vendor(vp);
+                            tracing::info!("HidPoller: hot-reloaded vendor profile for '{}'", e.id);
+                        },
+                    ) {
+                        tracing::info!(
+                            "HidPoller: reloaded {} vendor profile(s), rebuilt {} connected controller(s)",
+                            vendor_profiles.len(),
+                            rebuilt
+                        );
+                        if rebuilt > 0 {
+                            let info_list = build_info_list(&poll_list, &vendor_profiles);
+                            *controllers.lock().unwrap() = info_list.clone();
+                            let _ = app_handle.emit(events::CONTROLLER_LIST_CHANGED, info_list);
+                        }
+                    }
                     let mut i = 0;
 
                     while i < poll_list.len() {
@@ -696,8 +720,8 @@ impl HidPoller {
                             let set_changed = *prev != current_buttons;
 
                             if set_changed {
-                                let newly_pressed: Vec<String> =
-                                    current_buttons.difference(prev).cloned().collect();
+                                let pressed_now: Vec<String> =
+                                    newly_pressed(prev, &current_buttons);
 
                                 // Full pressed set for Last Button / Command UI.
                                 let mut buttons_list: Vec<String> =
@@ -712,7 +736,7 @@ impl HidPoller {
                                 );
 
                                 // Individual presses for record mode (already friendly UPPERCASE).
-                                for button_name in &newly_pressed {
+                                for button_name in &pressed_now {
                                     let _ = app_handle.emit(
                                         events::CONTROLLER_BUTTON_PRESSED,
                                         serde_json::json!({
@@ -725,7 +749,7 @@ impl HidPoller {
                                 // Dispatch only when something was *pressed* (not pure release).
                                 // X then L1 while holding X → first fires X, then fires L1+X.
                                 // 3+ buttons (incl. dpad) → ignored inside dispatch_pressed_set.
-                                if !newly_pressed.is_empty() {
+                                if !pressed_now.is_empty() {
                                     let profiles =
                                         active_profiles.read().unwrap_or_else(|e| e.into_inner());
                                     if let Some(profile) = profiles.get(&controller_id) {

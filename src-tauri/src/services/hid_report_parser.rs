@@ -12,6 +12,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
 
 use crate::models::VendorProfile;
+use crate::services::input_service::{normalize_hid_value, VendorMappings, HAT_8_WAY, HAT_DIRECTIONS};
 
 const USAGE_GENERIC_DESKTOP: u16 = 0x01;
 const USAGE_BUTTON: u16 = 0x09;
@@ -26,26 +27,6 @@ const HID_USAGE_AXES: &[(u16, &str)] = &[
 ];
 
 const HAT_SWITCH_USAGE: u16 = 0x39;
-
-/// Cardinal hat axes used by discover_profile / extract_all (overlapping diagonals).
-const HAT_DIRECTIONS: &[(u8, &str)] = &[
-    (0, "dpad_up"),
-    (1, "dpad_right"),
-    (2, "dpad_down"),
-    (3, "dpad_left"),
-];
-
-/// Discrete 8-way hat nibble (0–7) → button name for mapping / record mode.
-const HAT_8_WAY: &[(u32, &str)] = &[
-    (0, "dpad_up"),
-    (1, "dpad_up_right"),
-    (2, "dpad_right"),
-    (3, "dpad_down_right"),
-    (4, "dpad_down"),
-    (5, "dpad_down_left"),
-    (6, "dpad_left"),
-    (7, "dpad_up_left"),
-];
 
 /// Bundled controller profile JSON embedded at compile time.
 /// Files on disk use underscore (`VID_PID.json`); map keys stay `VID:PID`.
@@ -109,18 +90,6 @@ pub fn load_vendor_profiles(dir: &Path) -> HashMap<String, VendorProfile> {
     profiles
 }
 
-/// Pre-filtered vendor axes for a specific controller, for fast lookup during polling.
-struct VendorOverride {
-    name: String,
-    offset: usize,
-    logical_min: i32,
-    logical_max: i32,
-    inverted: bool,
-    bit_index: Option<u8>,
-    mapping_type: String,
-    bit_size: u16,
-}
-
 #[derive(Clone)]
 pub struct DiscoveredAxis {
     pub name: &'static str,
@@ -141,7 +110,7 @@ pub struct RuntimeHandle {
     pub output_report_size: u16,
     pub axes: Vec<DiscoveredAxis>,
     device_handle: Option<HANDLE>,
-    vendor_overrides: Vec<VendorOverride>,
+    vendor_overrides: VendorMappings,
     /// Preferred HID input report ID for control (from vendor profile or primary axes).
     pub preferred_report_id: Option<u8>,
 }
@@ -214,51 +183,7 @@ impl RuntimeHandle {
     /// Try extracting an axis value from a vendor report at a known byte offset.
     /// Returns `None` if no vendor override exists for this axis+report combination.
     fn try_vendor_extract(&self, name: &str, _report_id: u8, report: &[u8]) -> Option<f64> {
-        let ov = self.vendor_overrides.iter().find(|o| o.name == name)?;
-
-        if ov.mapping_type == "dpad" {
-            if ov.bit_size <= 1 {
-                let byte_val = *report.get(ov.offset)?;
-                let bit = ov.bit_index.unwrap_or(0);
-                let pressed = ((byte_val >> bit) & 1) == 1;
-                return if pressed { Some(1.0) } else { Some(0.0) };
-            }
-            let byte_val = *report.get(ov.offset)?;
-            let nibble_start = ov.bit_index.unwrap_or(0);
-            let nibble = ((byte_val >> nibble_start) & 0x0F) as u32;
-            let lo = ov.logical_min as u32;
-            let hi = ov.logical_max as u32;
-            if nibble >= lo && nibble <= hi {
-                let adjusted = nibble - lo;
-                let dir = HAT_DIRECTIONS.iter().find(|(_, n)| *n == name).map(|(d, _)| *d);
-                let pressed = match dir {
-                    Some(0) => adjusted == 0 || adjusted == 1 || adjusted == 7,
-                    Some(1) => (1..=3).contains(&adjusted),
-                    Some(2) => (3..=5).contains(&adjusted),
-                    Some(3) => (5..=7).contains(&adjusted),
-                    _ => false,
-                };
-                if pressed { return Some(1.0); }
-            }
-            return Some(0.0);
-        }
-
-        if let Some(bit) = ov.bit_index {
-            let byte_val = *report.get(ov.offset)?;
-            let raw = ((byte_val >> bit) & 1) as u32;
-            let normalized = normalize_hid_value(raw, ov.logical_min, ov.logical_max, 1);
-            return if ov.inverted { Some(-normalized) } else { Some(normalized) };
-        }
-
-        let raw = if ov.bit_size > 8 {
-            let lo = *report.get(ov.offset)? as u16;
-            let hi = *report.get(ov.offset + 1)? as u16;
-            (lo | (hi << 8)) as u32
-        } else {
-            *report.get(ov.offset)? as u32
-        };
-        let normalized = normalize_hid_value(raw, ov.logical_min, ov.logical_max, ov.bit_size);
-        if ov.inverted { Some(-normalized) } else { Some(normalized) }
+        self.vendor_overrides.extract(name, report)
     }
 
     /// Whether the device exposes more than one HID report ID on value caps.
@@ -295,21 +220,17 @@ impl RuntimeHandle {
         !self.vendor_overrides.is_empty()
     }
 
+    /// Hot reload (BUG-CTRL-PROFILE-RELOAD): rebuild vendor overrides and preferred report ID
+    /// from a freshly saved profile. HID handle, preparsed data, axes and report size are untouched.
+    pub fn reload_vendor(&mut self, vp: Option<&VendorProfile>) {
+        self.vendor_overrides = VendorMappings::from_profile(vp);
+        self.preferred_report_id = preferred_report_id(vp, &self.axes);
+    }
+
     /// Fast path for Controller Remap / PTZ: only evaluate vendor-profile mappings
     /// (byte offsets / bits) — no HidP_GetUsageValue over every discovered axis.
     pub fn extract_vendor_mapped(&self, report: &[u8]) -> std::collections::HashMap<String, f64> {
-        use std::collections::HashMap;
-        let report_id = report.first().copied().unwrap_or(0);
-        let mut map = HashMap::with_capacity(self.vendor_overrides.len());
-        for ov in &self.vendor_overrides {
-            if map.contains_key(&ov.name) {
-                continue;
-            }
-            if let Some(v) = self.try_vendor_extract(&ov.name, report_id, report) {
-                map.insert(ov.name.clone(), v);
-            }
-        }
-        map
+        self.vendor_overrides.extract_mapped(report)
     }
 
     /// Prefer vendor mappings when present; otherwise HID axes for this report ID.
@@ -329,25 +250,11 @@ impl RuntimeHandle {
     pub fn extract_pressed_control_buttons(&self, report: &[u8]) -> Vec<String> {
         use crate::services::button_action_service::normalize_control_name;
 
-        let mut out: Vec<String> = Vec::new();
         if !self.has_vendor_mappings() {
-            return out;
+            return Vec::new();
         }
 
-        let report_id = report.first().copied().unwrap_or(0);
-        for ov in &self.vendor_overrides {
-            if ov.mapping_type != "button" {
-                continue;
-            }
-            if let Some(v) = self.try_vendor_extract(&ov.name, report_id, report) {
-                if v > 0.5 {
-                    let n = normalize_control_name(&ov.name);
-                    if !n.is_empty() && !out.iter().any(|x| x == &n) {
-                        out.push(n);
-                    }
-                }
-            }
-        }
+        let mut out = self.vendor_overrides.pressed_buttons(report);
 
         for dpad in self.extract_dpad_buttons(report) {
             let n = normalize_control_name(&dpad);
@@ -394,72 +301,7 @@ impl RuntimeHandle {
             }
         }
 
-        // Vendor nibble hat (mapping_type dpad, multi-bit) → same 8-way mapping.
-        for ov in &self.vendor_overrides {
-            if ov.mapping_type != "dpad" || ov.bit_size <= 1 {
-                continue;
-            }
-            let Some(byte_val) = report.get(ov.offset).copied() else {
-                continue;
-            };
-            let nibble_start = ov.bit_index.unwrap_or(0);
-            let nibble = ((byte_val >> nibble_start) & 0x0F) as u32;
-            let lo = ov.logical_min as u32;
-            let hi = ov.logical_max as u32;
-            if nibble >= lo && nibble <= hi {
-                let adjusted = nibble - lo;
-                if let Some((_, name)) = HAT_8_WAY.iter().find(|(v, _)| *v == adjusted) {
-                    if !out.iter().any(|n| n == *name) {
-                        out.push((*name).to_string());
-                    }
-                }
-            }
-            break; // one hat nibble is enough
-        }
-
-        // Vendor bitfield dpad: cardinal bits; synthesize diagonals when two adjacent bits are on.
-        let mut cardinal = [false; 4]; // up, right, down, left
-        let mut saw_bitfield = false;
-        for ov in &self.vendor_overrides {
-            if ov.mapping_type != "dpad" || ov.bit_size > 1 {
-                continue;
-            }
-            saw_bitfield = true;
-            let Some(byte_val) = report.get(ov.offset).copied() else {
-                continue;
-            };
-            let bit = ov.bit_index.unwrap_or(0);
-            let pressed = ((byte_val >> bit) & 1) == 1;
-            let idx = match ov.name.as_str() {
-                "dpad_up" => 0,
-                "dpad_right" => 1,
-                "dpad_down" => 2,
-                "dpad_left" => 3,
-                _ => continue,
-            };
-            if pressed {
-                cardinal[idx] = true;
-            }
-        }
-        if saw_bitfield {
-            let (u, r, d, l) = (cardinal[0], cardinal[1], cardinal[2], cardinal[3]);
-            let name = match (u, r, d, l) {
-                (true, true, false, false) => Some("dpad_up_right"),
-                (false, true, true, false) => Some("dpad_down_right"),
-                (false, false, true, true) => Some("dpad_down_left"),
-                (true, false, false, true) => Some("dpad_up_left"),
-                (true, false, false, false) => Some("dpad_up"),
-                (false, true, false, false) => Some("dpad_right"),
-                (false, false, true, false) => Some("dpad_down"),
-                (false, false, false, true) => Some("dpad_left"),
-                _ => None,
-            };
-            if let Some(n) = name {
-                if !out.iter().any(|x| x == n) {
-                    out.push(n.to_string());
-                }
-            }
-        }
+        self.vendor_overrides.push_vendor_dpad_buttons(report, &mut out);
 
         out
     }
@@ -531,44 +373,6 @@ impl Drop for RuntimeHandle {
     }
 }
 
-/// Center-map a raw HID logical value to [-1, 1].
-/// Sticks rest near 0; triggers that rest at the low end of an unsigned range rest near -1.
-fn normalize_hid_value(raw: u32, logical_min: i32, logical_max: i32, bit_size: u16) -> f64 {
-    let val: f64 = if logical_min < 0 {
-        if bit_size <= 8 {
-            (raw as i8) as f64
-        } else if bit_size <= 16 {
-            (raw as i16) as f64
-        } else {
-            raw as f64
-        }
-    } else {
-        raw as f64
-    };
-
-    let min = logical_min as f64;
-    let mut max = logical_max as f64;
-
-    // For unsigned axes, ensure the normalization range covers the full
-    // bit width. Two common HID descriptor quirks:
-    //   1. LogicalMax wraps as signed LONG (65535 → -1 in i32)
-    //   2. Descriptor uses signed convention (0x7FFF) for unsigned axes
-    if logical_min >= 0 && bit_size > 0 {
-        let full_max = ((1u64 << bit_size) - 1) as f64;
-        if max < 0.0 || max < full_max {
-            max = full_max;
-        }
-    }
-
-    let center = (max + min) / 2.0;
-    let range = (max - min) / 2.0;
-
-    if range == 0.0 {
-        return 0.0;
-    }
-    ((val - center) / range).clamp(-1.0, 1.0)
-}
-
 pub struct RuntimeProfile {
     pub name: String,
     pub vendor_id: u16,
@@ -588,6 +392,16 @@ impl RuntimeProfile {
     pub fn axis_names(&self) -> Vec<&str> {
         self.runtime.axes.iter().map(|a| a.name).collect()
     }
+}
+
+fn preferred_report_id(vp: Option<&VendorProfile>, axes: &[DiscoveredAxis]) -> Option<u8> {
+    vp.map(|vp| vp.report_id)
+        .filter(|&id| id != 0)
+        .or_else(|| {
+            axes.iter()
+                .find(|a| matches!(a.name, "left_x" | "left_y" | "right_x" | "right_y"))
+                .map(|a| a.report_id)
+        })
 }
 
 pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, product_id: u16, vendor_profiles: &HashMap<String, VendorProfile>) -> Result<RuntimeProfile, String> {
@@ -963,54 +777,7 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
     }
 
     // Build vendor overrides from external controller-profiles
-    let vendor_overrides: Vec<VendorOverride> = vendor_profiles
-        .get(&profile_key)
-        .map(|vp| {
-            let mut overrides: Vec<VendorOverride> = vp.axes.iter().map(|(name, def)| VendorOverride {
-                name: name.clone(),
-                offset: def.offset,
-                logical_min: def.logical_min,
-                logical_max: def.logical_max,
-                inverted: def.inverted,
-                bit_index: def.bit_index,
-                mapping_type: def.mapping_type.clone(),
-                bit_size: def.bit_size,
-            }).collect();
-            for dpad in vp.dpads.values() {
-                if dpad.encoding == "bitfield" {
-                    for (_, dir_name) in HAT_DIRECTIONS {
-                        let dir_bit = dpad.direction_bits.get(*dir_name).copied();
-                        if let Some(bit) = dir_bit {
-                            overrides.push(VendorOverride {
-                                name: dir_name.to_string(),
-                                offset: dpad.offset,
-                                logical_min: dpad.logical_min,
-                                logical_max: dpad.logical_max,
-                                inverted: dpad.inverted,
-                                bit_index: Some(bit),
-                                mapping_type: "dpad".to_string(),
-                                bit_size: 1,
-                            });
-                        }
-                    }
-                } else {
-                    for (_, dir_name) in HAT_DIRECTIONS {
-                        overrides.push(VendorOverride {
-                            name: dir_name.to_string(),
-                            offset: dpad.offset,
-                            logical_min: dpad.logical_min,
-                            logical_max: dpad.logical_max,
-                            inverted: dpad.inverted,
-                            bit_index: Some(dpad.bit_index),
-                            mapping_type: "dpad".to_string(),
-                            bit_size: 4,
-                        });
-                    }
-                }
-            }
-            overrides
-        })
-        .unwrap_or_default();
+    let vendor_overrides = VendorMappings::from_profile(vendor_profiles.get(&profile_key));
 
     if !vendor_overrides.is_empty() {
         tracing::info!(
@@ -1029,22 +796,14 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
     dump.push_str(&format!("has_hat (dpad): {}\n", has_hat));
     dump.push_str(&format!("ui_axes: [{}]\n", ui_axes.join(", ")));
     dump.push_str(&format!("vendor_overrides ({}):\n", vendor_overrides.len()));
-    for ov in &vendor_overrides {
+    for ov in vendor_overrides.iter() {
         dump.push_str(&format!(
             "  '{}' offset={} logical=[{},{}] inverted={} bit_index={:?}\n",
             ov.name, ov.offset, ov.logical_min, ov.logical_max, ov.inverted, ov.bit_index
         ));
     }
 
-    let preferred_report_id = vendor_profiles
-        .get(&profile_key)
-        .map(|vp| vp.report_id)
-        .filter(|&id| id != 0)
-        .or_else(|| {
-            axes.iter()
-                .find(|a| matches!(a.name, "left_x" | "left_y" | "right_x" | "right_y"))
-                .map(|a| a.report_id)
-        });
+    let preferred_report_id = preferred_report_id(vendor_profiles.get(&profile_key), &axes);
 
     Ok(RuntimeProfile {
         name: product_name.to_string(),

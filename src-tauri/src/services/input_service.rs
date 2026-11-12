@@ -14,6 +14,7 @@ use tauri::Emitter;
 #[cfg(not(target_os = "windows"))]
 use crate::events;
 use crate::models::{ControllerInfo, ControllerProfile, JoystickValues};
+use crate::models::VendorProfile;
 
 #[cfg(target_os = "windows")]
 use super::input_service_windows::HidPoller;
@@ -38,6 +39,332 @@ fn is_configured(name: &str, configured_names: &HashSet<String>) -> bool {
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Cardinal hat axes used by discover_profile / extract_all (overlapping diagonals).
+pub(crate) const HAT_DIRECTIONS: &[(u8, &str)] = &[
+    (0, "dpad_up"),
+    (1, "dpad_right"),
+    (2, "dpad_down"),
+    (3, "dpad_left"),
+];
+
+/// Discrete 8-way hat nibble (0–7) → button name for mapping / record mode.
+pub(crate) const HAT_8_WAY: &[(u32, &str)] = &[
+    (0, "dpad_up"),
+    (1, "dpad_up_right"),
+    (2, "dpad_right"),
+    (3, "dpad_down_right"),
+    (4, "dpad_down"),
+    (5, "dpad_down_left"),
+    (6, "dpad_left"),
+    (7, "dpad_up_left"),
+];
+
+/// Center-map a raw HID logical value to [-1, 1].
+/// Sticks rest near 0; triggers that rest at the low end of an unsigned range rest near -1.
+pub(crate) fn normalize_hid_value(raw: u32, logical_min: i32, logical_max: i32, bit_size: u16) -> f64 {
+    let val: f64 = if logical_min < 0 {
+        if bit_size <= 8 {
+            (raw as i8) as f64
+        } else if bit_size <= 16 {
+            (raw as i16) as f64
+        } else {
+            raw as f64
+        }
+    } else {
+        raw as f64
+    };
+
+    let min = logical_min as f64;
+    let mut max = logical_max as f64;
+
+    // For unsigned axes, ensure the normalization range covers the full
+    // bit width. Two common HID descriptor quirks:
+    //   1. LogicalMax wraps as signed LONG (65535 → -1 in i32)
+    //   2. Descriptor uses signed convention (0x7FFF) for unsigned axes
+    if logical_min >= 0 && bit_size > 0 {
+        let full_max = ((1u64 << bit_size) - 1) as f64;
+        if max < 0.0 || max < full_max {
+            max = full_max;
+        }
+    }
+
+    let center = (max + min) / 2.0;
+    let range = (max - min) / 2.0;
+
+    if range == 0.0 {
+        return 0.0;
+    }
+    ((val - center) / range).clamp(-1.0, 1.0)
+}
+
+/// Pre-filtered vendor axes for a specific controller, for fast lookup during polling.
+pub(crate) struct VendorOverride {
+    pub(crate) name: String,
+    pub(crate) offset: usize,
+    pub(crate) logical_min: i32,
+    pub(crate) logical_max: i32,
+    pub(crate) inverted: bool,
+    pub(crate) bit_index: Option<u8>,
+    pub(crate) mapping_type: String,
+    pub(crate) bit_size: u16,
+}
+
+/// Vendor (Byte Map) overrides for one connected controller, built from its `VendorProfile`.
+/// Platform-independent so box tests cover button/axis decode and hot reload.
+#[derive(Default)]
+pub(crate) struct VendorMappings {
+    overrides: Vec<VendorOverride>,
+}
+impl VendorMappings {
+    pub(crate) fn from_profile(vp: Option<&VendorProfile>) -> Self {
+        let overrides: Vec<VendorOverride> = vp
+            .map(|vp| {
+                let mut overrides: Vec<VendorOverride> = vp.axes.iter().map(|(name, def)| VendorOverride {
+                    name: name.clone(),
+                    offset: def.offset,
+                    logical_min: def.logical_min,
+                    logical_max: def.logical_max,
+                    inverted: def.inverted,
+                    bit_index: def.bit_index,
+                    mapping_type: def.mapping_type.clone(),
+                    bit_size: def.bit_size,
+                }).collect();
+                for dpad in vp.dpads.values() {
+                    if dpad.encoding == "bitfield" {
+                        for (_, dir_name) in HAT_DIRECTIONS {
+                            let dir_bit = dpad.direction_bits.get(*dir_name).copied();
+                            if let Some(bit) = dir_bit {
+                                overrides.push(VendorOverride {
+                                    name: dir_name.to_string(),
+                                    offset: dpad.offset,
+                                    logical_min: dpad.logical_min,
+                                    logical_max: dpad.logical_max,
+                                    inverted: dpad.inverted,
+                                    bit_index: Some(bit),
+                                    mapping_type: "dpad".to_string(),
+                                    bit_size: 1,
+                                });
+                            }
+                        }
+                    } else {
+                        for (_, dir_name) in HAT_DIRECTIONS {
+                            overrides.push(VendorOverride {
+                                name: dir_name.to_string(),
+                                offset: dpad.offset,
+                                logical_min: dpad.logical_min,
+                                logical_max: dpad.logical_max,
+                                inverted: dpad.inverted,
+                                bit_index: Some(dpad.bit_index),
+                                mapping_type: "dpad".to_string(),
+                                bit_size: 4,
+                            });
+                        }
+                    }
+                }
+                overrides
+            })
+            .unwrap_or_default();
+        Self { overrides }
+    }
+    pub(crate) fn is_empty(&self) -> bool { self.overrides.is_empty() }
+    pub(crate) fn len(&self) -> usize { self.overrides.len() }
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, VendorOverride> { self.overrides.iter() }
+    /// Was RuntimeHandle::try_vendor_extract (verbatim body; `self.vendor_overrides` -> `self.overrides`).
+    pub(crate) fn extract(&self, name: &str, report: &[u8]) -> Option<f64> {
+        let ov = self.overrides.iter().find(|o| o.name == name)?;
+
+        if ov.mapping_type == "dpad" {
+            if ov.bit_size <= 1 {
+                let byte_val = *report.get(ov.offset)?;
+                let bit = ov.bit_index.unwrap_or(0);
+                let pressed = ((byte_val >> bit) & 1) == 1;
+                return if pressed { Some(1.0) } else { Some(0.0) };
+            }
+            let byte_val = *report.get(ov.offset)?;
+            let nibble_start = ov.bit_index.unwrap_or(0);
+            let nibble = ((byte_val >> nibble_start) & 0x0F) as u32;
+            let lo = ov.logical_min as u32;
+            let hi = ov.logical_max as u32;
+            if nibble >= lo && nibble <= hi {
+                let adjusted = nibble - lo;
+                let dir = HAT_DIRECTIONS.iter().find(|(_, n)| *n == name).map(|(d, _)| *d);
+                let pressed = match dir {
+                    Some(0) => adjusted == 0 || adjusted == 1 || adjusted == 7,
+                    Some(1) => (1..=3).contains(&adjusted),
+                    Some(2) => (3..=5).contains(&adjusted),
+                    Some(3) => (5..=7).contains(&adjusted),
+                    _ => false,
+                };
+                if pressed { return Some(1.0); }
+            }
+            return Some(0.0);
+        }
+
+        if let Some(bit) = ov.bit_index {
+            let byte_val = *report.get(ov.offset)?;
+            let raw = ((byte_val >> bit) & 1) as u32;
+            let normalized = normalize_hid_value(raw, ov.logical_min, ov.logical_max, 1);
+            return if ov.inverted { Some(-normalized) } else { Some(normalized) };
+        }
+
+        let raw = if ov.bit_size > 8 {
+            let lo = *report.get(ov.offset)? as u16;
+            let hi = *report.get(ov.offset + 1)? as u16;
+            (lo | (hi << 8)) as u32
+        } else {
+            *report.get(ov.offset)? as u32
+        };
+        let normalized = normalize_hid_value(raw, ov.logical_min, ov.logical_max, ov.bit_size);
+        if ov.inverted { Some(-normalized) } else { Some(normalized) }
+    }
+    /// Was the body of RuntimeHandle::extract_vendor_mapped (verbatim; calls self.extract(&ov.name, report)).
+    pub(crate) fn extract_mapped(&self, report: &[u8]) -> HashMap<String, f64> {
+        use std::collections::HashMap;
+        let mut map = HashMap::with_capacity(self.overrides.len());
+        for ov in &self.overrides {
+            if map.contains_key(&ov.name) {
+                continue;
+            }
+            if let Some(v) = self.extract(&ov.name, report) {
+                map.insert(ov.name.clone(), v);
+            }
+        }
+        map
+    }
+    /// Was the `mapping_type == "button"` loop of RuntimeHandle::extract_pressed_control_buttons (verbatim, same dedupe, UPPERCASE via normalize_control_name). No dpad here.
+    pub(crate) fn pressed_buttons(&self, report: &[u8]) -> Vec<String> {
+        use crate::services::button_action_service::normalize_control_name;
+
+        let mut out: Vec<String> = Vec::new();
+        for ov in &self.overrides {
+            if ov.mapping_type != "button" {
+                continue;
+            }
+            if let Some(v) = self.extract(&ov.name, report) {
+                if v > 0.5 {
+                    let n = normalize_control_name(&ov.name);
+                    if !n.is_empty() && !out.iter().any(|x| x == &n) {
+                        out.push(n);
+                    }
+                }
+            }
+        }
+        out
+    }
+    /// Was the two vendor sections of RuntimeHandle::extract_dpad_buttons ("Vendor nibble hat" loop incl. `break`, and "Vendor bitfield dpad" block), verbatim, pushing into `out` with the same dedupe.
+    pub(crate) fn push_vendor_dpad_buttons(&self, report: &[u8], out: &mut Vec<String>) {
+        // Vendor nibble hat (mapping_type dpad, multi-bit) → same 8-way mapping.
+        for ov in &self.overrides {
+            if ov.mapping_type != "dpad" || ov.bit_size <= 1 {
+                continue;
+            }
+            let Some(byte_val) = report.get(ov.offset).copied() else {
+                continue;
+            };
+            let nibble_start = ov.bit_index.unwrap_or(0);
+            let nibble = ((byte_val >> nibble_start) & 0x0F) as u32;
+            let lo = ov.logical_min as u32;
+            let hi = ov.logical_max as u32;
+            if nibble >= lo && nibble <= hi {
+                let adjusted = nibble - lo;
+                if let Some((_, name)) = HAT_8_WAY.iter().find(|(v, _)| *v == adjusted) {
+                    if !out.iter().any(|n| n == *name) {
+                        out.push((*name).to_string());
+                    }
+                }
+            }
+            break; // one hat nibble is enough
+        }
+
+        // Vendor bitfield dpad: cardinal bits; synthesize diagonals when two adjacent bits are on.
+        let mut cardinal = [false; 4]; // up, right, down, left
+        let mut saw_bitfield = false;
+        for ov in &self.overrides {
+            if ov.mapping_type != "dpad" || ov.bit_size > 1 {
+                continue;
+            }
+            saw_bitfield = true;
+            let Some(byte_val) = report.get(ov.offset).copied() else {
+                continue;
+            };
+            let bit = ov.bit_index.unwrap_or(0);
+            let pressed = ((byte_val >> bit) & 1) == 1;
+            let idx = match ov.name.as_str() {
+                "dpad_up" => 0,
+                "dpad_right" => 1,
+                "dpad_down" => 2,
+                "dpad_left" => 3,
+                _ => continue,
+            };
+            if pressed {
+                cardinal[idx] = true;
+            }
+        }
+        if saw_bitfield {
+            let (u, r, d, l) = (cardinal[0], cardinal[1], cardinal[2], cardinal[3]);
+            let name = match (u, r, d, l) {
+                (true, true, false, false) => Some("dpad_up_right"),
+                (false, true, true, false) => Some("dpad_down_right"),
+                (false, false, true, true) => Some("dpad_down_left"),
+                (true, false, false, true) => Some("dpad_up_left"),
+                (true, false, false, false) => Some("dpad_up"),
+                (false, true, false, false) => Some("dpad_right"),
+                (false, false, true, false) => Some("dpad_down"),
+                (false, false, false, true) => Some("dpad_left"),
+                _ => None,
+            };
+            if let Some(n) = name {
+                if !out.iter().any(|x| x == n) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Newly pressed controls between two polls (press edges only; releases ignored).
+pub(crate) fn newly_pressed(prev: &HashSet<String>, current: &HashSet<String>) -> Vec<String> {
+    current.difference(prev).cloned().collect()
+}
+
+/// Same profile content? Compared via JSON value (HashMap order-insensitive). Dirty path only.
+fn vendor_profile_changed(old: Option<&VendorProfile>, new: Option<&VendorProfile>) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (Some(a), Some(b)) => serde_json::to_value(a).ok() != serde_json::to_value(b).ok(),
+        _ => true,
+    }
+}
+
+/// Poll-loop hot reload of vendor profiles (BUG-CTRL-PROFILE-RELOAD).
+/// Cost when clean: one atomic swap. When dirty: clear the flag *before* `load` reads disk
+/// (a save landing mid-read re-sets it and reloads next poll), then rebuild only connected
+/// entries whose VID:PID profile was added, changed or removed. Returns rebuilt count.
+pub(crate) fn apply_vendor_reload<E>(
+    dirty: &AtomicBool,
+    vendor_profiles: &mut HashMap<String, VendorProfile>,
+    load: impl FnOnce() -> HashMap<String, VendorProfile>,
+    entries: &mut [E],
+    entry_key: impl Fn(&E) -> String,
+    mut rebuild: impl FnMut(&mut E, Option<&VendorProfile>),
+) -> Option<usize> {
+    if !dirty.swap(false, Ordering::SeqCst) {
+        return None;
+    }
+    let fresh = load();
+    let mut rebuilt = 0;
+    for entry in entries.iter_mut() {
+        let key = entry_key(entry);
+        let new = fresh.get(&key);
+        if vendor_profile_changed(vendor_profiles.get(&key), new) {
+            rebuild(entry, new);
+            rebuilt += 1;
+        }
+    }
+    *vendor_profiles = fresh;
+    Some(rebuilt)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AxisUpdate {
@@ -393,5 +720,228 @@ impl InputService {
         {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn axes_only() -> VendorProfile {
+        serde_json::from_value::<VendorProfile>(serde_json::json!({
+            "name": "DS4",
+            "report_id": 1,
+            "axes": {
+                "left_x": {
+                    "offset": 1,
+                    "logical_min": 0,
+                    "logical_max": 255,
+                    "mapping_type": "axis",
+                    "bit_size": 8
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    fn with_button_a() -> VendorProfile {
+        serde_json::from_value::<VendorProfile>(serde_json::json!({
+            "name": "DS4",
+            "report_id": 1,
+            "axes": {
+                "left_x": {
+                    "offset": 1,
+                    "logical_min": 0,
+                    "logical_max": 255,
+                    "mapping_type": "axis",
+                    "bit_size": 8
+                },
+                "a": {
+                    "offset": 7,
+                    "logical_min": 0,
+                    "logical_max": 1,
+                    "mapping_type": "button",
+                    "bit_index": 5,
+                    "bit_size": 1
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    struct Entry {
+        key: String,
+        mappings: VendorMappings,
+        rebuilds: u32,
+    }
+
+    fn pressed(e: &Entry, report: &[u8]) -> HashSet<String> {
+        e.mappings.pressed_buttons(report).into_iter().collect()
+    }
+
+    #[test]
+    fn byte_map_save_while_connected_dispatches_new_button_without_rediscovery() {
+        let mut report = vec![0u8; 10];
+        report[1] = 200;
+        report[7] = 1 << 5;
+
+        let mut profiles: HashMap<String, VendorProfile> = HashMap::new();
+        profiles.insert("054C:09CC".to_string(), axes_only());
+
+        let mut entries = vec![
+            Entry {
+                key: "054C:09CC".to_string(),
+                mappings: VendorMappings::from_profile(profiles.get("054C:09CC")),
+                rebuilds: 0,
+            },
+            Entry {
+                key: "046D:C216".to_string(),
+                mappings: VendorMappings::from_profile(None),
+                rebuilds: 0,
+            },
+        ];
+
+        let prev = pressed(&entries[0], &report);
+        assert!(prev.is_empty());
+        let axis_before = entries[0].mappings.extract_mapped(&report)["left_x"];
+
+        let dirty = AtomicBool::new(true);
+        let mut loaded = false;
+        let result = apply_vendor_reload(
+            &dirty,
+            &mut profiles,
+            || {
+                loaded = true;
+                let mut fresh = HashMap::new();
+                fresh.insert("054C:09CC".to_string(), with_button_a());
+                fresh
+            },
+            &mut entries,
+            |e| e.key.clone(),
+            |e, vp| {
+                e.mappings = VendorMappings::from_profile(vp);
+                e.rebuilds += 1;
+            },
+        );
+
+        assert_eq!(result, Some(1));
+        assert!(!dirty.load(Ordering::SeqCst));
+        assert!(loaded);
+        assert_eq!(entries[1].rebuilds, 0);
+        assert_eq!(entries[0].rebuilds, 1);
+
+        let current = pressed(&entries[0], &report);
+        assert_eq!(newly_pressed(&prev, &current), vec!["A".to_string()]);
+        assert_eq!(
+            entries[0].mappings.extract_mapped(&report)["left_x"],
+            axis_before
+        );
+    }
+
+    #[test]
+    fn clean_flag_is_a_noop() {
+        let dirty = AtomicBool::new(false);
+        let mut profiles: HashMap<String, VendorProfile> = HashMap::new();
+        profiles.insert("054C:09CC".to_string(), axes_only());
+        let before_keys: Vec<String> = profiles.keys().cloned().collect();
+
+        let mut entries = vec![Entry {
+            key: "054C:09CC".to_string(),
+            mappings: VendorMappings::from_profile(profiles.get("054C:09CC")),
+            rebuilds: 0,
+        }];
+
+        let mut loaded = false;
+        let result = apply_vendor_reload(
+            &dirty,
+            &mut profiles,
+            || {
+                loaded = true;
+                HashMap::new()
+            },
+            &mut entries,
+            |e| e.key.clone(),
+            |e, vp| {
+                e.mappings = VendorMappings::from_profile(vp);
+                e.rebuilds += 1;
+            },
+        );
+
+        assert_eq!(result, None);
+        assert!(!loaded);
+        assert_eq!(entries[0].rebuilds, 0);
+        let after_keys: Vec<String> = profiles.keys().cloned().collect();
+        assert_eq!(before_keys, after_keys);
+    }
+
+    #[test]
+    fn unchanged_profile_is_not_rebuilt() {
+        let dirty = AtomicBool::new(true);
+        let mut profiles: HashMap<String, VendorProfile> = HashMap::new();
+        profiles.insert("054C:09CC".to_string(), axes_only());
+
+        let mut entries = vec![Entry {
+            key: "054C:09CC".to_string(),
+            mappings: VendorMappings::from_profile(profiles.get("054C:09CC")),
+            rebuilds: 0,
+        }];
+
+        let result = apply_vendor_reload(
+            &dirty,
+            &mut profiles,
+            || {
+                let mut fresh = HashMap::new();
+                fresh.insert("054C:09CC".to_string(), axes_only());
+                fresh
+            },
+            &mut entries,
+            |e| e.key.clone(),
+            |e, vp| {
+                e.mappings = VendorMappings::from_profile(vp);
+                e.rebuilds += 1;
+            },
+        );
+
+        assert_eq!(result, Some(0));
+        assert_eq!(entries[0].rebuilds, 0);
+    }
+
+    #[test]
+    fn removed_profile_rebuilds_with_none() {
+        let dirty = AtomicBool::new(true);
+        let mut profiles: HashMap<String, VendorProfile> = HashMap::new();
+        profiles.insert("054C:09CC".to_string(), with_button_a());
+
+        let mut entries = vec![Entry {
+            key: "054C:09CC".to_string(),
+            mappings: VendorMappings::from_profile(profiles.get("054C:09CC")),
+            rebuilds: 0,
+        }];
+
+        let result = apply_vendor_reload(
+            &dirty,
+            &mut profiles,
+            HashMap::new,
+            &mut entries,
+            |e| e.key.clone(),
+            |e, vp| {
+                e.mappings = VendorMappings::from_profile(vp);
+                e.rebuilds += 1;
+            },
+        );
+
+        assert_eq!(result, Some(1));
+        assert!(entries[0].mappings.is_empty());
+    }
+
+    #[test]
+    fn normalize_hid_value_full_bipolar_range() {
+        // raw 0 → -1, mid → ~0, max → +1 (full [-1, 1] range preserved)
+        let low = normalize_hid_value(0, 0, 255, 8);
+        assert!((low - (-1.0)).abs() < 1e-9);
+        let mid = normalize_hid_value(127, 0, 255, 8);
+        assert!(mid.abs() < 0.02);
+        let high = normalize_hid_value(255, 0, 255, 8);
+        assert!((high - 1.0).abs() < 1e-9);
     }
 }
