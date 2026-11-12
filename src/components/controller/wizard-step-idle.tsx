@@ -49,7 +49,7 @@ export function WizardStepIdle({ controllerId, onComplete }: WizardStepIdleProps
     setCalibrating(true);
     setProgress(0);
 
-    const duration = 2000;
+    const duration = 4000;
     const interval = 50;
     let elapsed = 0;
 
