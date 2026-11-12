@@ -88,4 +88,66 @@ describe("ControllerRemapDialog tilt defaults and preview", () => {
     expect(screen.getByText(/T -1\.00/)).toBeTruthy();
     expect(screen.getByTitle("Tilt: -1.000")).toBeTruthy();
   });
+
+  it("tiltAxis LEFT_Y with no active profile: raw HID stick up moves preview up; invertTilt flips it", () => {
+    useControllerStore.setState({
+      axisValues: {
+        ...zeroAxisValues(),
+        tilt: 0,
+        left_y: -1,
+        named_axes: { left_y: -1 },
+      },
+    });
+
+    openNewProfile();
+    fireEvent.click(screen.getByRole("button", { name: "Pan/Tilt Configuration" }));
+
+    const [, tiltInvert] = screen.getAllByRole("checkbox");
+    expect(tiltInvert).toHaveProperty("checked", false);
+
+    expect(screen.getByRole("img", { name: /tilt 1\.00/ })).toBeTruthy();
+    expect(screen.getByText(/T \+1\.00/)).toBeTruthy();
+    expect(screen.getByTitle("Tilt: 1.000")).toBeTruthy();
+
+    fireEvent.click(tiltInvert);
+    expect(tiltInvert).toHaveProperty("checked", true);
+
+    expect(screen.getByRole("img", { name: /tilt -1\.00/ })).toBeTruthy();
+    expect(screen.getByText(/T -1\.00/)).toBeTruthy();
+    expect(screen.getByTitle("Tilt: -1.000")).toBeTruthy();
+  });
+
+  it("raw HID stick down shows down", () => {
+    useControllerStore.setState({
+      axisValues: {
+        ...zeroAxisValues(),
+        tilt: 0,
+        left_y: 1,
+        named_axes: { left_y: 1 },
+      },
+    });
+
+    openNewProfile();
+    fireEvent.click(screen.getByRole("button", { name: "Pan/Tilt Configuration" }));
+
+    expect(screen.getByText(/T -1\.00/)).toBeTruthy();
+    expect(screen.getByTitle("Tilt: -1.000")).toBeTruthy();
+  });
+
+  it("gilrs path (no named axes): left_y already up=+ passes through", () => {
+    useControllerStore.setState({
+      axisValues: {
+        ...zeroAxisValues(),
+        tilt: 0,
+        left_y: 1,
+        named_axes: {},
+      },
+    });
+
+    openNewProfile();
+    fireEvent.click(screen.getByRole("button", { name: "Pan/Tilt Configuration" }));
+
+    expect(screen.getByText(/T \+1\.00/)).toBeTruthy();
+    expect(screen.getByTitle("Tilt: 1.000")).toBeTruthy();
+  });
 });
