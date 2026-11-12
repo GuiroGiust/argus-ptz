@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::models::{AppError, CameraProtocol, ControllerProfile};
+use crate::models::{AppError, CameraProtocol, CameraSource, ControllerProfile};
 use crate::state::AppState;
 use crate::transports::obsbot_osc::ObsbotOscTransport;
 use crate::transports::traits::CameraTransport;
@@ -112,6 +112,17 @@ impl ButtonActionService {
     }
 }
 
+/// Seam for the `camera-updated` event so box tests can observe it without a running Tauri app.
+pub(crate) trait CameraUpdatedSink {
+    fn camera_updated(&self, camera: &CameraSource);
+}
+
+impl<R: tauri::Runtime> CameraUpdatedSink for AppHandle<R> {
+    fn camera_updated(&self, camera: &CameraSource) {
+        let _ = self.emit(crate::events::CAMERA_UPDATED, camera);
+    }
+}
+
 /// Execute a Controller Remap action name (same strings as `DEFAULT_ACTIONS` in TS).
 /// Used by HID remap dispatch and the `dispatch_button_action` Tauri command (UI).
 pub async fn execute_action(
@@ -210,50 +221,7 @@ pub async fn execute_action(
         }
 
         a if a.starts_with("Preset Save ") => {
-            let num: u32 = a.trim_start_matches("Preset Save ").parse().map_err(|_| {
-                AppError::Internal(format!("Invalid preset number in action: {a}"))
-            })?;
-            let mut mgr = state
-                .camera_manager
-                .write()
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            let Some(cam) = mgr.get_active_camera().cloned() else {
-                return Ok(());
-            };
-            let mut camera = cam;
-            // Prefer last software pose when available (OBSBOT tracking).
-            let (pan, tilt, zoom) = state
-                .get_last_pose(&camera.id)
-                .map(|p| {
-                    // B-032: store in the New Center frame; recall adds the offset back.
-                    crate::services::preset_math::preset_from_pose(
-                        p.pan,
-                        p.tilt,
-                        p.zoom,
-                        camera.preset_offset,
-                    )
-                })
-                .unwrap_or((0.0, 0.0, 0.0));
-            let preset = crate::models::CameraPreset {
-                id: uuid::Uuid::new_v4(),
-                number: num,
-                name: format!("Preset {num}"),
-                pan,
-                tilt,
-                zoom,
-                focus: num as f64, // hint for OBSBOT TriggerPreset path
-            };
-            if let Some(existing) = camera.presets.iter_mut().find(|p| p.number == num) {
-                existing.pan = pan;
-                existing.tilt = tilt;
-                existing.zoom = zoom;
-                existing.focus = num as f64;
-                existing.name = preset.name.clone();
-            } else {
-                camera.presets.push(preset);
-                camera.presets.sort_by_key(|p| p.number);
-            }
-            mgr.update_camera(camera)?;
+            preset_save_action(state, a, app_handle)?;
         }
 
         // ── Camera control (OBSBOT OSC + shared names) ────────────────────
@@ -300,6 +268,64 @@ pub async fn execute_action(
             tracing::debug!("ButtonActionService: unhandled action '{other}'");
         }
     }
+    Ok(())
+}
+
+/// `Preset Save N`: store the active camera pose as preset N, persist, then emit
+/// `camera-updated` with the full camera (presets included). No emit on failure
+/// or when there is no active camera.
+pub(crate) fn preset_save_action(
+    state: &AppState,
+    action: &str,
+    sink: &impl CameraUpdatedSink,
+) -> Result<(), AppError> {
+    let num: u32 = action
+        .trim_start_matches("Preset Save ")
+        .parse()
+        .map_err(|_| AppError::Internal(format!("Invalid preset number in action: {action}")))?;
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let Some(cam) = mgr.get_active_camera().cloned() else {
+        return Ok(());
+    };
+    let mut camera = cam;
+    // Prefer last software pose when available (OBSBOT tracking).
+    let (pan, tilt, zoom) = state
+        .get_last_pose(&camera.id)
+        .map(|p| {
+            // B-032: store in the New Center frame; recall adds the offset back.
+            crate::services::preset_math::preset_from_pose(
+                p.pan,
+                p.tilt,
+                p.zoom,
+                camera.preset_offset,
+            )
+        })
+        .unwrap_or((0.0, 0.0, 0.0));
+    let preset = crate::models::CameraPreset {
+        id: uuid::Uuid::new_v4(),
+        number: num,
+        name: format!("Preset {num}"),
+        pan,
+        tilt,
+        zoom,
+        focus: num as f64, // hint for OBSBOT TriggerPreset path
+    };
+    if let Some(existing) = camera.presets.iter_mut().find(|p| p.number == num) {
+        existing.pan = pan;
+        existing.tilt = tilt;
+        existing.zoom = zoom;
+        existing.focus = num as f64;
+        existing.name = preset.name.clone();
+    } else {
+        camera.presets.push(preset);
+        camera.presets.sort_by_key(|p| p.number);
+    }
+    mgr.update_camera(camera.clone())?;
+    drop(mgr);
+    sink.camera_updated(&camera);
     Ok(())
 }
 
@@ -588,7 +614,56 @@ async fn load_obsbot_hardware_preset(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_control_name;
+    use super::*;
+    use crate::models::{
+        CameraConnectionStatus, ControlConnectionSettings, PtzPose, UvcSettings,
+        VideoConnectionSettings,
+    };
+    use crate::services::camera_manager::CameraManager;
+
+    struct Recorder(std::sync::Mutex<Vec<CameraSource>>);
+
+    impl CameraUpdatedSink for Recorder {
+        fn camera_updated(&self, camera: &CameraSource) {
+            self.0.lock().unwrap().push(camera.clone());
+        }
+    }
+
+    fn state_with_active_camera() -> (AppState, tempfile::TempDir, uuid::Uuid) {
+        let state = AppState::default();
+        let tmpdir = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let camera = CameraSource {
+            id,
+            source_name: "Camera 1".to_string(),
+            video: VideoConnectionSettings::default(),
+            control: ControlConnectionSettings::default(),
+            uvc: UvcSettings::default(),
+            presets: Vec::new(),
+            preset_offset: (0.0, 0.0, 0.0),
+            status: CameraConnectionStatus::Disconnected,
+            is_active: false,
+        };
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            *mgr = CameraManager::load(tmpdir.path().to_path_buf()).unwrap();
+            mgr.add_camera(camera).unwrap();
+            mgr.set_active_camera(id).unwrap();
+        }
+        state.set_last_pose(
+            id,
+            PtzPose {
+                pan: 0.25,
+                tilt: -0.5,
+                zoom: 0.1,
+            },
+        );
+        (state, tmpdir, id)
+    }
+
+    fn approx_eq(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
 
     #[test]
     fn normalize_uppercases() {
@@ -596,5 +671,72 @@ mod tests {
         assert_eq!(normalize_control_name("lt"), "LT");
         assert_eq!(normalize_control_name("dpad_up"), "DPAD_UP");
         assert_eq!(normalize_control_name("  x  "), "X");
+    }
+
+    #[test]
+    fn preset_save_emits_one_camera_updated_with_preset() {
+        let (state, _tmpdir, id) = state_with_active_camera();
+        let rec = Recorder(std::sync::Mutex::new(Vec::new()));
+
+        preset_save_action(&state, "Preset Save 3", &rec).unwrap();
+
+        let payloads = rec.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        let payload = &payloads[0];
+        assert_eq!(payload.id, id);
+        let preset = payload
+            .presets
+            .iter()
+            .find(|p| p.number == 3)
+            .expect("preset 3 present");
+        assert_eq!(preset.name, "Preset 3");
+        assert!(approx_eq(preset.pan, 0.25));
+        assert!(approx_eq(preset.tilt, -0.5));
+        assert!(approx_eq(preset.zoom, 0.1));
+
+        let mgr = state.camera_manager.read().unwrap();
+        let stored = mgr.get_camera(&id).unwrap();
+        assert_eq!(stored.presets.len(), payload.presets.len());
+        let stored_numbers: Vec<u32> = stored.presets.iter().map(|p| p.number).collect();
+        let payload_numbers: Vec<u32> = payload.presets.iter().map(|p| p.number).collect();
+        assert_eq!(stored_numbers, payload_numbers);
+    }
+
+    #[test]
+    fn preset_save_failure_does_not_emit() {
+        let (state, tmpdir, _id) = state_with_active_camera();
+        std::fs::create_dir(tmpdir.path().join("CameraSources.json.tmp")).unwrap();
+        let rec = Recorder(std::sync::Mutex::new(Vec::new()));
+
+        let result = preset_save_action(&state, "Preset Save 3", &rec);
+
+        assert!(result.is_err());
+        assert!(rec.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn preset_save_without_active_camera_does_not_emit() {
+        let state = AppState::default();
+        let tmpdir = tempfile::tempdir().unwrap();
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            *mgr = CameraManager::load(tmpdir.path().to_path_buf()).unwrap();
+        }
+        let rec = Recorder(std::sync::Mutex::new(Vec::new()));
+
+        preset_save_action(&state, "Preset Save 3", &rec).unwrap();
+
+        assert!(rec.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn preset_save_invalid_number_does_not_emit() {
+        let (state, _tmpdir, _id) = state_with_active_camera();
+        let rec = Recorder(std::sync::Mutex::new(Vec::new()));
+
+        let result = preset_save_action(&state, "Preset Save x", &rec);
+
+        assert!(result.is_err());
+        assert!(rec.0.lock().unwrap().is_empty());
     }
 }
