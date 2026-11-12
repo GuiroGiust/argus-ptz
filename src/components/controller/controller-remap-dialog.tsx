@@ -125,7 +125,7 @@ function defaultProfile(): DialogProfile {
     panTiltSpeedAxis: "LEFT_STICK",
     zoomSpeedAxis: "Z_AXIS",
     invertPan: false,
-    invertTilt: true,
+    invertTilt: false,
     invertZoom: false,
     panDeadZone: 0.15,
     tiltDeadZone: 0.15,
@@ -1583,7 +1583,7 @@ function LiveAxisContent({
             onDeadZoneChange={(v) => updateProfile({ tiltDeadZone: v })}
             disabled={false}
             liveValue={applyAxisConfig(
-              getAxisLiveValue(axisValues, profile.tiltAxis),
+              axisValues.tilt,
               profile.invertTilt,
               profile.tiltDeadZone,
             )}
@@ -1705,7 +1705,7 @@ function JoystickPreviewGroup({
     profile.panDeadZone,
   );
   const tilt = applyAxisConfig(
-    getAxisLiveValue(axisValues, profile.tiltAxis),
+    axisValues.tilt,
     profile.invertTilt,
     profile.tiltDeadZone,
   );
