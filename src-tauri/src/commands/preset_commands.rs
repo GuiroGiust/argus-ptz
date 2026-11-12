@@ -84,7 +84,7 @@ pub async fn clear_preset_offset(
 /// the old offset to the new one so each recalls to the same physical spot (New Center,
 /// Reset, manual offset). Persists via update_camera and returns the saved camera.
 pub(crate) fn set_offset_rebasing_presets(
-    mgr: &mut crate::services::camera_manager::CameraManager,
+    mgr: &mut crate::services::CameraManager,
     uuid: &Uuid,
     camera_id: &str,
     offset: (f64, f64, f64),
@@ -341,7 +341,7 @@ pub async fn save_preset_v2(
 mod tests {
     use super::*;
     use crate::models::CameraSource;
-    use crate::services::camera_manager::CameraManager;
+    use crate::services::CameraManager;
     use crate::services::preset_math::{apply_preset_offset, preset_from_pose};
 
     const EPS: f64 = 1e-9;
