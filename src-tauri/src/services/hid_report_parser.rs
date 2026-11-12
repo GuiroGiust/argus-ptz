@@ -220,6 +220,11 @@ impl RuntimeHandle {
         !self.vendor_overrides.is_empty()
     }
 
+    /// Byte Map `inverted` flag for `name` when vendor mappings drive this controller (tilt contract).
+    pub fn vendor_axis_inverted(&self, name: &str) -> bool {
+        self.vendor_overrides.axis_inverted(name)
+    }
+
     /// Hot reload (BUG-CTRL-PROFILE-RELOAD): rebuild vendor overrides and preferred report ID
     /// from a freshly saved profile. HID handle, preparsed data, axes and report size are untouched.
     pub fn reload_vendor(&mut self, vp: Option<&VendorProfile>) {

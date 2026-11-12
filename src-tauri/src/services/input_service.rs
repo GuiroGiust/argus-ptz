@@ -170,6 +170,16 @@ impl VendorMappings {
     pub(crate) fn is_empty(&self) -> bool { self.overrides.is_empty() }
     pub(crate) fn len(&self) -> usize { self.overrides.len() }
     pub(crate) fn iter(&self) -> std::slice::Iter<'_, VendorOverride> { self.overrides.iter() }
+    /// Byte Map `inverted` flag of the analog axis `name` (case-insensitive, spaces as `_`).
+    /// False when the axis is not vendor-mapped or is a dpad.
+    pub(crate) fn axis_inverted(&self, name: &str) -> bool {
+        let want = name.trim().replace(' ', "_").to_ascii_uppercase();
+        self.overrides
+            .iter()
+            .find(|o| o.mapping_type != "dpad" && o.name.trim().replace(' ', "_").to_ascii_uppercase() == want)
+            .map(|o| o.inverted)
+            .unwrap_or(false)
+    }
     /// Was RuntimeHandle::try_vendor_extract (verbatim body; `self.vendor_overrides` -> `self.overrides`).
     pub(crate) fn extract(&self, name: &str, report: &[u8]) -> Option<f64> {
         let ov = self.overrides.iter().find(|o| o.name == name)?;
@@ -366,6 +376,35 @@ pub(crate) fn apply_vendor_reload<E>(
     Some(rebuilt)
 }
 
+/// Tilt sign contract (BUG-TILT-INVERTED): every input backend delivers normalized tilt with
+/// stick UP = +, the same sign as the on-screen joystick (+tilt = camera up). With
+/// `invert_tilt` false (the default) stick up tilts the camera up; `invert_tilt` is only a
+/// deliberate user flip, applied once in `ptz_controller::controller_tilt`.
+///
+/// HID stick Y axes (`left_y`, `right_y`) report logical min at stick up, so
+/// `normalize_hid_value` gives up = -1 and the contract negates them. A Byte Map
+/// `inverted: true` on that axis was the user's way to make up read +, which the contract now
+/// guarantees, so it is undone first: same result with or without it (no double flip).
+/// Any other axis chosen as tilt passes through unchanged.
+pub(crate) fn tilt_from_source(value: f64, tilt_axis: &str, vendor_inverted: bool) -> f64 {
+    if !is_stick_y_axis(tilt_axis) {
+        return value;
+    }
+    let hid = if vendor_inverted { -value } else { value };
+    -hid
+}
+
+/// `left_y` / `right_y`, case-insensitive, spaces treated as `_`.
+pub(crate) fn is_stick_y_axis(name: &str) -> bool {
+    let n = name.trim().replace(' ', "_").to_ascii_uppercase();
+    n == "LEFT_Y" || n == "RIGHT_Y"
+}
+
+/// gilrs stick Y is already up = + (gilrs convention), so the contract passes it through.
+pub(crate) fn gilrs_tilt(stick_y: f64) -> f64 {
+    stick_y
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AxisUpdate {
     pub controller_id: String,
@@ -529,7 +568,7 @@ impl InputService {
                             tracing::info!("event AxisChanged(LeftStickX, {}) id={:?}", value, id);
                         }
                         gilrs::EventType::AxisChanged(Axis::LeftStickY, value, _) => {
-                            event_tilt.insert(id, -(*value as f64));
+                            event_tilt.insert(id, gilrs_tilt(*value as f64));
                             tracing::info!("event AxisChanged(LeftStickY, {}) id={:?}", value, id);
                         }
                         gilrs::EventType::AxisChanged(Axis::RightStickY, value, _) => {
@@ -562,7 +601,7 @@ impl InputService {
                     let raw_zoom = gamepad.value(gilrs::Axis::RightStickY) as f64;
 
                     let pan = event_pan.remove(&id).unwrap_or(raw_pan);
-                    let tilt = event_tilt.remove(&id).unwrap_or(-raw_tilt);
+                    let tilt = event_tilt.remove(&id).unwrap_or(gilrs_tilt(raw_tilt));
                     let zoom = event_zoom.remove(&id).unwrap_or(-raw_zoom);
 
                     if poll_count <= 5 || poll_count % 100 == 0 {
@@ -590,7 +629,7 @@ impl InputService {
                             pan_speed: 0.0,
                             zoom_speed: 0.0,
                             left_x: if raw_pan != 0.0 { pan } else { 0.0 },
-                            left_y: if raw_tilt != 0.0 { -tilt } else { 0.0 },
+                            left_y: if raw_tilt != 0.0 { tilt } else { 0.0 },
                             right_x: 0.0,
                             right_y: if raw_zoom != 0.0 { -zoom } else { 0.0 },
                             z_axis: 0.0,
@@ -943,5 +982,111 @@ mod tests {
         assert!(mid.abs() < 0.02);
         let high = normalize_hid_value(255, 0, 255, 8);
         assert!((high - 1.0).abs() < 1e-9);
+    }
+
+    use crate::services::ptz_controller::controller_tilt;
+
+    const DS4_V2_JSON: &str = include_str!("../../controller-profiles/054C_09CC.json");
+
+    fn default_tilt_profile() -> ControllerProfile {
+        ControllerProfile { tilt_axis: "LEFT_Y".into(), ..ControllerProfile::default() }
+    }
+
+    fn ds4_v2_mappings(left_y_inverted: bool) -> VendorMappings {
+        let mut v: serde_json::Value = serde_json::from_str(DS4_V2_JSON).unwrap();
+        if left_y_inverted {
+            v["axes"]["left_y"]["inverted"] = serde_json::json!(true);
+        }
+        let vp: VendorProfile = serde_json::from_value(v).unwrap();
+        VendorMappings::from_profile(Some(&vp))
+    }
+
+    /// DS4 v2 report 0x11: left_y at offset 4; raw 0 = stick fully up, 255 = down.
+    fn ds4_report(left_y: u8) -> Vec<u8> {
+        let mut r = vec![128u8; 64];
+        r[0] = 17;
+        r[4] = left_y;
+        r[8] = 0;
+        r[9] = 0;
+        r
+    }
+
+    fn vendor_tilt_cmd(vm: &VendorMappings, left_y: u8, profile: &ControllerProfile) -> f64 {
+        let v = vm.extract("left_y", &ds4_report(left_y)).unwrap();
+        let tilt = tilt_from_source(v, &profile.tilt_axis, vm.axis_inverted(&profile.tilt_axis));
+        controller_tilt(tilt, profile)
+    }
+
+    fn builtin_tilt_cmd(raw: u32, profile: &ControllerProfile) -> f64 {
+        let v = normalize_hid_value(raw, 0, 255, 8);
+        controller_tilt(tilt_from_source(v, &profile.tilt_axis, false), profile)
+    }
+
+    #[test]
+    fn builtin_hid_stick_up_is_positive_tilt() {
+        let p = default_tilt_profile();
+        assert!(builtin_tilt_cmd(0, &p) > 0.99);
+        assert!(builtin_tilt_cmd(255, &p) < -0.99);
+    }
+
+    #[test]
+    fn bundled_ds4_byte_map_stick_up_is_positive_tilt() {
+        let p = default_tilt_profile();
+        let vm = ds4_v2_mappings(false);
+        assert!(!vm.axis_inverted("LEFT_Y"));
+        assert!(vendor_tilt_cmd(&vm, 0, &p) > 0.99);
+        assert!(vendor_tilt_cmd(&vm, 255, &p) < -0.99);
+    }
+
+    #[test]
+    fn byte_map_inverted_y_does_not_double_flip() {
+        let p = default_tilt_profile();
+        let vm = ds4_v2_mappings(true);
+        assert!(vm.axis_inverted("LEFT_Y"));
+        assert!(vm.axis_inverted("left y"));
+        let up = vendor_tilt_cmd(&vm, 0, &p);
+        assert!(up > 0.99);
+        assert_eq!(up, vendor_tilt_cmd(&ds4_v2_mappings(false), 0, &p));
+    }
+
+    #[test]
+    fn invert_tilt_flips_exactly_once() {
+        let p = default_tilt_profile();
+        let mut f = p.clone();
+        f.invert_tilt = true;
+        for (a, b) in [
+            (builtin_tilt_cmd(0, &p), builtin_tilt_cmd(0, &f)),
+            (
+                vendor_tilt_cmd(&ds4_v2_mappings(false), 0, &p),
+                vendor_tilt_cmd(&ds4_v2_mappings(false), 0, &f),
+            ),
+            (
+                vendor_tilt_cmd(&ds4_v2_mappings(true), 0, &p),
+                vendor_tilt_cmd(&ds4_v2_mappings(true), 0, &f),
+            ),
+            (
+                controller_tilt(gilrs_tilt(1.0), &p),
+                controller_tilt(gilrs_tilt(1.0), &f),
+            ),
+        ] {
+            assert!(a > 0.99);
+            assert_eq!(b, -a);
+        }
+    }
+
+    #[test]
+    fn gilrs_stick_up_is_positive_tilt() {
+        assert!(controller_tilt(gilrs_tilt(1.0), &default_tilt_profile()) > 0.99);
+        assert!(controller_tilt(gilrs_tilt(-1.0), &default_tilt_profile()) < -0.99);
+    }
+
+    #[test]
+    fn non_y_tilt_axis_passes_through() {
+        assert_eq!(tilt_from_source(0.7, "LEFT_X", false), 0.7);
+        assert_eq!(tilt_from_source(0.7, "LEFT_X", true), 0.7);
+        assert_eq!(tilt_from_source(0.7, "z_axis", false), 0.7);
+        assert!(is_stick_y_axis("Right_Y"));
+        assert!(is_stick_y_axis(" left y "));
+        assert!(!is_stick_y_axis("left_x"));
     }
 }

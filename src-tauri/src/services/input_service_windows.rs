@@ -16,7 +16,7 @@ use crate::models::{
     RawReportPayload, VendorProfile,
 };
 use crate::services::hid_report_parser;
-use crate::services::input_service::{apply_vendor_reload, newly_pressed, AxisUpdate};
+use crate::services::input_service::{apply_vendor_reload, newly_pressed, tilt_from_source, AxisUpdate};
 use crate::services::latency_window::LatencyWindow;
 
 /// Path to the last-used-profiles mapping file
@@ -811,7 +811,7 @@ impl HidPoller {
                             }
                         };
 
-                        // Y-axis inversion handled by profile's invert_tilt in ptz_controller::process_axis
+                        // Tilt sign contract (stick up = +) applied below via tilt_from_source; invert_tilt is only a user flip.
                         let mut mapped_axes = raw_axes.clone();
 
                         let lt_raw = get_axis_by_name(&mapped_axes, "lt");
@@ -823,7 +823,14 @@ impl HidPoller {
                         // Empty read_timeout would otherwise flood the WebView with zero frames.
                         if !raw_axes.is_empty() {
                             let pan = get_axis_by_name(&mapped_axes, &profile_mapping.pan_axis);
-                            let tilt = get_axis_by_name(&mapped_axes, &profile_mapping.tilt_axis);
+                            let tilt = tilt_from_source(
+                                get_axis_by_name(&mapped_axes, &profile_mapping.tilt_axis),
+                                &profile_mapping.tilt_axis,
+                                poll_list[i]
+                                    .profile
+                                    .runtime
+                                    .vendor_axis_inverted(&profile_mapping.tilt_axis),
+                            );
                             let zoom = get_axis_by_name(&mapped_axes, &profile_mapping.zoom_axis);
                             let pan_speed =
                                 get_axis_by_name(&mapped_axes, &profile_mapping.pan_tilt_speed_axis);
