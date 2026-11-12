@@ -128,6 +128,23 @@ pub async fn add_camera(
     Ok(source)
 }
 
+/// Config-dialog save. The dialog sends its open-time snapshot, so it must never own
+/// `preset_offset` or `presets` (New Center / Reset / preset Save may have changed them
+/// while it was open). Those two are taken from the stored camera; every other field
+/// saves from the payload as before. Unknown id -> CameraNotFound, as before.
+pub(crate) fn apply_dialog_update(
+    mgr: &mut crate::services::CameraManager,
+    mut source: CameraSource,
+) -> Result<CameraSource, AppError> {
+    source.video.protocol = normalize_video_protocol(&source.video.protocol);
+    if let Some(stored) = mgr.get_camera(&source.id) {
+        source.preset_offset = stored.preset_offset;
+        source.presets = stored.presets.clone();
+    }
+    mgr.update_camera(source.clone())?;
+    Ok(source)
+}
+
 #[tauri::command]
 pub async fn update_camera(
     app: AppHandle,
@@ -138,12 +155,8 @@ pub async fn update_camera(
         .camera_manager
         .write()
         .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-
-    let mut source = source;
-    source.video.protocol = normalize_video_protocol(&source.video.protocol);
-    mgr.update_camera(source.clone()).map_err(to_dto)?;
-
-    let _ = app.emit(crate::events::CAMERA_UPDATED, &source);
+    let saved = apply_dialog_update(&mut mgr, source).map_err(to_dto)?;
+    let _ = app.emit(crate::events::CAMERA_UPDATED, &saved);
     Ok(())
 }
 
@@ -880,5 +893,83 @@ mod live_pose_tests {
             ..Default::default()
         };
         assert!(capture_live_pose(&state, &Uuid::new_v4()).await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod dialog_update_tests {
+    use super::*;
+    use crate::services::CameraManager;
+
+    #[test]
+    fn dialog_save_keeps_stored_offset_and_presets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+
+        let stored = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "Old".into(),
+            preset_offset: (0.1, -0.2, 0.3),
+            presets: vec![CameraPreset {
+                id: Uuid::new_v4(),
+                number: 1,
+                name: "P1".into(),
+                pan: 0.5,
+                tilt: 0.25,
+                zoom: 0.4,
+                focus: 0.0,
+            }],
+            ..Default::default()
+        };
+        mgr.add_camera(stored.clone()).unwrap();
+
+        let payload = CameraSource {
+            source_name: "New".into(),
+            preset_offset: (0.0, 0.0, 0.0),
+            presets: vec![CameraPreset {
+                id: Uuid::new_v4(),
+                number: 1,
+                name: "P0".into(),
+                pan: -0.9,
+                tilt: 0.9,
+                zoom: 0.0,
+                focus: 0.0,
+            }],
+            ..stored.clone()
+        };
+
+        let saved = apply_dialog_update(&mut mgr, payload).unwrap();
+        let got = mgr.get_camera(&stored.id).unwrap();
+        assert_eq!(got.source_name, "New");
+        assert_eq!(got.preset_offset, (0.1, -0.2, 0.3));
+        assert_eq!(got.presets.len(), 1);
+        assert_eq!(got.presets[0].name, "P1");
+        assert_eq!(got.presets[0].pan, 0.5);
+        assert_eq!(got.presets[0].tilt, 0.25);
+
+        // The emitted payload keeps the stored offset/presets too.
+        assert_eq!(saved.preset_offset, (0.1, -0.2, 0.3));
+        assert_eq!(saved.presets.len(), 1);
+        assert_eq!(saved.presets[0].name, "P1");
+
+        // Reload from disk: CameraManager::new does not read, so use load().
+        let reloaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        let got = reloaded.get_camera(&stored.id).unwrap();
+        assert_eq!(got.source_name, "New");
+        assert_eq!(got.preset_offset, (0.1, -0.2, 0.3));
+        assert_eq!(got.presets.len(), 1);
+        assert_eq!(got.presets[0].name, "P1");
+    }
+
+    #[test]
+    fn dialog_save_unknown_camera_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+        let cam = CameraSource {
+            id: Uuid::new_v4(),
+            ..Default::default()
+        };
+        let err = apply_dialog_update(&mut mgr, cam).unwrap_err();
+        assert!(matches!(err, AppError::CameraNotFound(_)));
     }
 }
