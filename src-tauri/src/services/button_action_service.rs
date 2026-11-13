@@ -495,13 +495,14 @@ pub(crate) async fn save_preset_for_active(
         pan,
         tilt,
         zoom,
-        focus: num as f64, // hint for OBSBOT TriggerPreset path
+        // Software row: no OBSBOT hw-slot hint (focus 1..8 made UI recall hit slot N-1).
+        focus: 0.0,
     };
     if let Some(existing) = camera.presets.iter_mut().find(|p| p.number == num) {
         existing.pan = pan;
         existing.tilt = tilt;
         existing.zoom = zoom;
-        existing.focus = num as f64;
+        existing.focus = 0.0;
         existing.name = preset.name.clone();
     } else {
         camera.presets.push(preset);
@@ -512,8 +513,6 @@ pub(crate) async fn save_preset_for_active(
 }
 
 async fn load_preset_for_active(state: &AppState, preset_number: u32) -> Result<(), AppError> {
-    use crate::services::preset_math::apply_preset_offset;
-
     // Snapshot under lock, then await without holding the guard (Send).
     let snapshot = {
         let mgr = state
@@ -554,8 +553,13 @@ async fn load_preset_for_active(state: &AppState, preset_number: u32) -> Result<
         AppError::Internal(format!("Preset {preset_number} not found"))
     })?;
 
-    let (pan, tilt, zoom) =
-        apply_preset_offset(preset.pan, preset.tilt, preset.zoom, offset);
+    // Same rule as the UI Go path (preset_commands::recall_preset_with_offset).
+    let (pan, tilt, zoom, focus) = crate::services::preset_math::recall_command(
+        (preset.pan, preset.tilt, preset.zoom),
+        preset.focus,
+        offset,
+        matches!(protocol, CameraProtocol::ObsbotOsc),
+    );
 
     let mut control = control;
     if control.port == 0 {
@@ -584,15 +588,6 @@ async fn load_preset_for_active(state: &AppState, preset_number: u32) -> Result<
         })?;
 
     state.seed_transport_pose(&camera_id, transport.as_ref());
-
-    // OBSBOT: `recall_preset` treats focus∈[1,8] as Tiny TriggerPreset slot — that would
-    // ignore app pan/tilt/zoom. Force focus=0 so we always use absolute software coords.
-    // VISCA/UVC: pass stored focus through.
-    let focus = if matches!(protocol, CameraProtocol::ObsbotOsc) {
-        0.0
-    } else {
-        preset.focus
-    };
 
     transport
         .recall_preset(pan, tilt, zoom, focus)
@@ -760,5 +755,197 @@ mod tests {
 
         assert!(result.is_err());
         assert!(rec.0.lock().unwrap().is_empty());
+    }
+
+    // ---- PRESET-CONTROLLER-VS-UI: controller and UI paths agree on the recall target ----
+
+    type Recalls = std::sync::Arc<std::sync::Mutex<Vec<(f64, f64, f64, f64)>>>;
+    type Live = std::sync::Arc<std::sync::Mutex<(f64, f64, f64)>>;
+
+    /// OBSBOT stand-in: reports a live pose and records every recall_preset call.
+    #[derive(Debug)]
+    struct RecallRecorder {
+        live: Live,
+        recalls: Recalls,
+    }
+
+    #[async_trait::async_trait]
+    impl CameraTransport for RecallRecorder {
+        async fn send_async(
+            &self,
+            _c: Vec<u8>,
+            _d: u64,
+        ) -> crate::transports::traits::TransportResult<()> {
+            Ok(())
+        }
+        async fn send_pan_tilt_relative(
+            &self,
+            _p: f64,
+            _t: f64,
+            _s: f64,
+        ) -> crate::transports::traits::TransportResult<()> {
+            Ok(())
+        }
+        async fn send_zoom_relative(
+            &self,
+            _z: f64,
+            _s: f64,
+        ) -> crate::transports::traits::TransportResult<()> {
+            Ok(())
+        }
+        async fn send_pan_tilt_absolute(
+            &self,
+            _p: f64,
+            _t: f64,
+            _s: f64,
+        ) -> crate::transports::traits::TransportResult<()> {
+            Ok(())
+        }
+        async fn send_zoom_absolute(
+            &self,
+            _z: f64,
+            _s: f64,
+        ) -> crate::transports::traits::TransportResult<()> {
+            Ok(())
+        }
+        async fn recall_preset(
+            &self,
+            p: f64,
+            t: f64,
+            z: f64,
+            f: f64,
+        ) -> crate::transports::traits::TransportResult<()> {
+            self.recalls.lock().unwrap().push((p, t, z, f));
+            Ok(())
+        }
+        async fn send_command(
+            &self,
+            _c: Vec<u8>,
+        ) -> crate::transports::traits::TransportResult<()> {
+            Ok(())
+        }
+        async fn query_pose(
+            &self,
+        ) -> crate::transports::traits::TransportResult<Option<(f64, f64, f64)>> {
+            Ok(Some(*self.live.lock().unwrap()))
+        }
+    }
+
+    fn obsbot_state(
+        offset: (f64, f64, f64),
+    ) -> (AppState, tempfile::TempDir, uuid::Uuid, Live, Recalls) {
+        let (state, tmpdir, id) = state_with_active_camera();
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            let mut cam = mgr.get_camera(&id).cloned().unwrap();
+            cam.control.protocol = CameraProtocol::ObsbotOsc;
+            cam.preset_offset = offset;
+            mgr.update_camera(cam).unwrap();
+        }
+        let live: Live = Default::default();
+        let recalls: Recalls = Default::default();
+        let (l, r) = (live.clone(), recalls.clone());
+        state.transport_registry.write().unwrap().register(
+            CameraProtocol::ObsbotOsc,
+            std::sync::Arc::new(move |_s| {
+                let (live, recalls) = (l.clone(), r.clone());
+                Box::pin(async move {
+                    Ok(Box::new(RecallRecorder { live, recalls }) as Box<dyn CameraTransport>)
+                })
+            }),
+        );
+        (state, tmpdir, id, live, recalls)
+    }
+
+    fn set_offset(state: &AppState, id: &uuid::Uuid, offset: (f64, f64, f64)) {
+        let mut mgr = state.camera_manager.write().unwrap();
+        crate::commands::preset_commands::set_offset_only(&mut mgr, id, "test", offset).unwrap();
+    }
+
+    /// For each center (incl. 0 after Reset), recall preset `num` via the controller and
+    /// via the UI; both must send stored + offset as an absolute move (focus 0).
+    async fn assert_paths_agree(state: &AppState, id: &uuid::Uuid, recalls: &Recalls, num: u32) {
+        let stored = {
+            let mgr = state.camera_manager.read().unwrap();
+            let p = mgr
+                .get_camera(id)
+                .unwrap()
+                .presets
+                .iter()
+                .find(|p| p.number == num)
+                .cloned()
+                .unwrap();
+            (p.pan, p.tilt, p.zoom)
+        };
+        for offset in [(-0.2, 0.1, 0.0), (0.0, 0.0, 0.0), (0.15, -0.05, 0.1)] {
+            set_offset(state, id, offset);
+            load_preset_for_active(state, num).await.unwrap();
+            crate::commands::preset_commands::recall_preset_with_offset(
+                state,
+                &id.to_string(),
+                num,
+            )
+            .await
+            .unwrap();
+            let r = recalls.lock().unwrap();
+            let (ctrl, ui) = (r[r.len() - 2], r[r.len() - 1]);
+            assert_eq!(
+                ctrl, ui,
+                "controller vs UI recall differ at offset {offset:?}"
+            );
+            assert_eq!(
+                ui.3, 0.0,
+                "OBSBOT software row sent as hw slot at offset {offset:?}"
+            );
+            let want = (
+                stored.0 + offset.0,
+                stored.1 + offset.1,
+                stored.2 + offset.2,
+            );
+            assert!(
+                approx_eq(ui.0, want.0) && approx_eq(ui.1, want.1) && approx_eq(ui.2, want.2),
+                "target {ui:?} != stored + offset {want:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_saved_preset_recalls_same_target_via_ui() {
+        let c1 = (0.1, 0.05, 0.0);
+        let (state, _tmp, id, live, recalls) = obsbot_state(c1);
+        *live.lock().unwrap() = (0.3, -0.2, 0.4);
+
+        save_preset_for_active(&state, 3).await.unwrap().unwrap();
+        {
+            let mgr = state.camera_manager.read().unwrap();
+            let p = &mgr.get_camera(&id).unwrap().presets[0];
+            assert!(approx_eq(p.pan, 0.2) && approx_eq(p.tilt, -0.25) && approx_eq(p.zoom, 0.4));
+        }
+        assert_paths_agree(&state, &id, &recalls, 3).await;
+    }
+
+    #[tokio::test]
+    async fn ui_save_over_controller_slot_recalls_same_target_via_controller() {
+        let (state, _tmp, id, live, recalls) = obsbot_state((0.1, 0.05, 0.0));
+        *live.lock().unwrap() = (0.3, -0.2, 0.4);
+        save_preset_for_active(&state, 3).await.unwrap().unwrap();
+
+        // UI re-saves slot 3 after controller use; preset-grid sends `existing.focus`,
+        // which a pre-fix controller save left at 3 (still on disk for old rows).
+        set_offset(&state, &id, (-0.2, 0.1, 0.0));
+        *live.lock().unwrap() = (-0.1, 0.3, 0.2);
+        let preset = crate::models::CameraPreset {
+            id: uuid::Uuid::nil(),
+            number: 3,
+            name: "Preset 3".into(),
+            pan: 0.0,
+            tilt: 0.0,
+            zoom: 0.0,
+            focus: 3.0,
+        };
+        crate::commands::preset_commands::save_preset_core(&state, &id.to_string(), preset)
+            .await
+            .unwrap();
+        assert_paths_agree(&state, &id, &recalls, 3).await;
     }
 }

@@ -9,7 +9,6 @@ use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use crate::models::{AppError, CameraProtocol};
-use crate::services::preset_math::apply_preset_offset;
 use crate::state::AppState;
 
 type JoinHandle = tauri::async_runtime::JoinHandle<()>;
@@ -193,15 +192,12 @@ async fn recall_preset_for_patrol(
         )
     };
 
-    let (pan, tilt, zoom) =
-        apply_preset_offset(preset.pan, preset.tilt, preset.zoom, offset);
-
-    // OSC-SLOT-OFFSET: an OBSBOT hw slot (focus 1..8) would skip the New Center offset.
-    let focus = if matches!(control.protocol, crate::models::CameraProtocol::ObsbotOsc) {
-        crate::transports::obsbot_osc::recall_focus(preset.focus, offset)
-    } else {
-        preset.focus
-    };
+    let (pan, tilt, zoom, focus) = crate::services::preset_math::recall_command(
+        (preset.pan, preset.tilt, preset.zoom),
+        preset.focus,
+        offset,
+        matches!(control.protocol, crate::models::CameraProtocol::ObsbotOsc),
+    );
 
     let factory = {
         let registry = state

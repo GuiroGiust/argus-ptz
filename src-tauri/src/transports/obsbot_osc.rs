@@ -277,17 +277,6 @@ impl Default for OscMotionState {
     }
 }
 
-/// OSC-SLOT-OFFSET: `recall_preset` treats focus 1..8 as a Tiny hw slot, which ignores
-/// the New Center offset. With a non-zero offset, drop the slot so the absolute
-/// `stored + offset` pose is sent; offset 0 keeps the hardware TriggerPreset.
-pub fn recall_focus(focus: f64, offset: (f64, f64, f64)) -> f64 {
-    if offset == (0.0, 0.0, 0.0) {
-        focus
-    } else {
-        0.0
-    }
-}
-
 /// OBSBOT OSC transport (UDP port 16284).
 #[derive(Debug)]
 pub struct ObsbotOscTransport {
@@ -948,11 +937,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let (p, tl, z) =
-            crate::services::preset_math::apply_preset_offset(stored.0, stored.1, stored.2, offset);
-        t.recall_preset(p, tl, z, recall_focus(focus, offset))
-            .await
-            .unwrap();
+        let (p, tl, z, f) =
+            crate::services::preset_math::recall_command(stored, focus, offset, true);
+        t.recall_preset(p, tl, z, f).await.unwrap();
         let mut addrs = Vec::new();
         let mut buf = [0u8; 1024];
         while let Ok(Ok(n)) =
@@ -966,10 +953,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hw_slot_recall_zero_offset_uses_trigger_preset() {
-        let (addrs, _) = recall_via_mock((0.5, 0.2, 0.3), 3.0, (0.0, 0.0, 0.0)).await;
-        assert!(addrs.iter().any(|a| a.ends_with("TriggerPreset")), "{addrs:?}");
-        assert!(!addrs.iter().any(|a| a.ends_with("SetGimMotorDegree")), "{addrs:?}");
+    async fn slot_hint_row_zero_offset_recalls_absolute_stored() {
+        // PRESET-CONTROLLER-VS-UI: a controller-saved row (focus = N) recalled at offset 0
+        // (after Reset) must land on the stored pose, not hardware slot N-1.
+        let (addrs, pose) = recall_via_mock((0.5, 0.2, 0.3), 3.0, (0.0, 0.0, 0.0)).await;
+        assert!(!addrs.iter().any(|a| a.ends_with("TriggerPreset")), "{addrs:?}");
+        assert!(addrs.iter().any(|a| a.ends_with("SetGimMotorDegree")), "{addrs:?}");
+        let (p, t, _) = pose.unwrap();
+        assert!((p - 0.5).abs() < 0.01, "pan {p}");
+        assert!((t - 0.2).abs() < 0.012, "tilt {t}");
     }
 
     #[tokio::test]

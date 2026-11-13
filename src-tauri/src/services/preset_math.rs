@@ -29,22 +29,19 @@ pub fn preset_from_pose(
     (pan - op, tilt - ot, zoom - oz)
 }
 
-/// Offset change C_old -> C_new: rewrite a stored preset so it recalls to the same
-/// physical spot (`stored + offset`). Equivalent to p + C_old - C_new, except the
-/// physical spot is the clamped recall target. Returns (new stored, clamped) where
-/// `clamped` is true if the old recall target was outside [-1, 1] on any axis.
-pub fn rebase_preset(
-    pan: f64,
-    tilt: f64,
-    zoom: f64,
-    old: (f64, f64, f64),
-    new: (f64, f64, f64),
-) -> ((f64, f64, f64), bool) {
-    let raw = (pan + old.0, tilt + old.1, zoom + old.2);
-    let (ap, at, az) = apply_preset_offset(pan, tilt, zoom, old);
-    let clamped = raw.0 != ap || raw.1 != at || raw.2 != az;
-    let stored = preset_from_pose(ap, at, az, new);
-    (stored, clamped)
+/// One recall rule for every path (UI Go, controller Preset Load N, patrol): a stored
+/// preset is relative to the center, so the target is `stored + offset` (clamped), and a
+/// software preset row is always sent as absolute pan/tilt/zoom. On OBSBOT a focus of 1..8
+/// means "hardware Tiny slot" (TriggerPreset), which ignores the center, so it is zeroed.
+/// Returns (pan, tilt, zoom, focus) for `CameraTransport::recall_preset`.
+pub fn recall_command(
+    stored: (f64, f64, f64),
+    focus: f64,
+    offset: (f64, f64, f64),
+    obsbot: bool,
+) -> (f64, f64, f64, f64) {
+    let (pan, tilt, zoom) = apply_preset_offset(stored.0, stored.1, stored.2, offset);
+    (pan, tilt, zoom, if obsbot { 0.0 } else { focus })
 }
 
 #[cfg(test)]
@@ -57,60 +54,37 @@ mod tests {
         (a.0 - b.0).abs() < EPS && (a.1 - b.1).abs() < EPS && (a.2 - b.2).abs() < EPS
     }
 
+    /// PRESET-CENTER-MODEL: presets move with the center. Save P at C1, New Center to C2:
+    /// target = P_rel + C2 (moved by C2 - C1). Reset: target = P_rel.
     #[test]
-    fn new_center_then_reset_recalls_saved_spot() {
-        let q = (0.5, -0.2, 0.3);
+    fn presets_move_with_center_on_new_center_and_reset() {
+        let q = (0.2, -0.1, 0.3);
         let c1 = (0.1, 0.05, 0.0);
-        let s = preset_from_pose(q.0, q.1, q.2, c1);
-
+        let rel = preset_from_pose(q.0, q.1, q.2, c1);
         let c2 = (-0.3, 0.2, 0.1);
-        let s2 = rebase_preset(s.0, s.1, s.2, c1, c2).0;
-        assert!(close(apply_preset_offset(s2.0, s2.1, s2.2, c2), q));
-
-        let s3 = rebase_preset(s2.0, s2.1, s2.2, c2, (0.0, 0.0, 0.0)).0;
+        let (p, t, z, _) = recall_command(rel, 0.0, c2, true);
+        assert!(close((p, t, z), (rel.0 + c2.0, rel.1 + c2.1, rel.2 + c2.2)));
         assert!(close(
-            apply_preset_offset(s3.0, s3.1, s3.2, (0.0, 0.0, 0.0)),
-            q
+            (p - q.0, t - q.1, z - q.2),
+            (c2.0 - c1.0, c2.1 - c1.1, c2.2 - c1.2)
         ));
+        let (p, t, z, _) = recall_command(rel, 0.0, (0.0, 0.0, 0.0), true);
+        assert!(close((p, t, z), rel));
     }
 
+    /// PRESET-CONTROLLER-VS-UI: an OBSBOT software row never recalls as a hw slot, at any
+    /// offset (zero offset was the bug: TriggerPreset slot N-1 instead of stored + offset).
     #[test]
-    fn repeated_new_center_never_compounds() {
-        let q = (0.5, -0.2, 0.3);
-        let mut offset = (0.1, 0.05, 0.0);
-        let mut stored = preset_from_pose(q.0, q.1, q.2, offset);
-
-        let offsets = [
-            (0.2, 0.1, 0.0),
-            (-0.4, 0.3, 0.2),
-            (0.25, -0.1, 0.0),
-            (0.2, 0.1, 0.0),
-        ];
-        for next in offsets {
-            stored = rebase_preset(stored.0, stored.1, stored.2, offset, next).0;
-            assert!(close(
-                apply_preset_offset(stored.0, stored.1, stored.2, next),
-                q
-            ));
-            offset = next;
+    fn obsbot_software_row_never_uses_hw_slot() {
+        for offset in [(0.0, 0.0, 0.0), (0.2, 0.1, 0.0)] {
+            for focus in [0.0, 1.0, 3.0, 8.0] {
+                assert_eq!(recall_command((0.1, 0.1, 0.1), focus, offset, true).3, 0.0);
+            }
         }
-
-        assert!(close(stored, preset_from_pose(q.0, q.1, q.2, offset)));
-    }
-
-    #[test]
-    fn reset_at_zero_is_noop() {
-        let s = (0.3, -0.4, 0.2);
-        let (stored, clamped) = rebase_preset(s.0, s.1, s.2, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0));
-        assert_eq!(stored, s);
-        assert!(!clamped);
-    }
-
-    #[test]
-    fn rebase_clamps_out_of_range_recall() {
-        let (stored, clamped) = rebase_preset(0.9, 0.0, 0.0, (0.5, 0.0, 0.0), (0.0, 0.0, 0.0));
-        assert!((stored.0 - 1.0).abs() < EPS);
-        assert!(clamped);
+        assert_eq!(
+            recall_command((0.1, 0.1, 0.1), 3.0, (0.0, 0.0, 0.0), false).3,
+            3.0
+        );
     }
 
     /// B-032: New Center at one pose, then 3 presets saved at different poses
