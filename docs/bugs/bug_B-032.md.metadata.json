@@ -1,9 +1,9 @@
 {
   "bugId": "B-032",
   "title": "New Center offset only applied to first preset",
-  "status": "open",
+  "status": "fixed",
   "priority": "medium",
   "component": "preset_math / load_preset_for_active / frontend preset list",
   "createdAt": "2026-07-19",
-  "updatedAt": "2026-07-19"
+  "updatedAt": "2026-11-10"
 }

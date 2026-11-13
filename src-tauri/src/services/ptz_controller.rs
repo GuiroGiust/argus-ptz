@@ -56,6 +56,18 @@ fn process_axis(
     }
 }
 
+/// Controller tilt -> PTZ command tilt. Input already follows the tilt sign contract (stick up = +,
+/// see `input_service::tilt_from_source`); `invert_tilt` flips it exactly once.
+pub(crate) fn controller_tilt(joystick_tilt: f64, profile: &ControllerProfile) -> f64 {
+    process_axis(
+        joystick_tilt,
+        profile.invert_tilt,
+        profile.tilt_dead_zone,
+        profile.tilt_curve,
+        &profile.tilt_bezier,
+    )
+}
+
 /// Fallback if UI Speed scale is missing (matches frontend DEFAULT_SPEED_MULTIPLIER).
 const DEFAULT_SPEED_MULTIPLIER: f64 = 0.5;
 
@@ -470,13 +482,7 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
                 profile.pan_curve,
                 &profile.pan_bezier,
             );
-            let tilt = process_axis(
-                joystick.tilt,
-                profile.invert_tilt,
-                profile.tilt_dead_zone,
-                profile.tilt_curve,
-                &profile.tilt_bezier,
-            );
+            let tilt = controller_tilt(joystick.tilt, &profile);
             let zoom = process_axis(
                 joystick.zoom,
                 profile.invert_zoom,

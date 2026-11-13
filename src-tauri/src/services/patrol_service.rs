@@ -9,7 +9,6 @@ use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use crate::models::{AppError, CameraProtocol};
-use crate::services::preset_math::apply_preset_offset;
 use crate::state::AppState;
 
 type JoinHandle = tauri::async_runtime::JoinHandle<()>;
@@ -193,8 +192,12 @@ async fn recall_preset_for_patrol(
         )
     };
 
-    let (pan, tilt, zoom) =
-        apply_preset_offset(preset.pan, preset.tilt, preset.zoom, offset);
+    let (pan, tilt, zoom, focus) = crate::services::preset_math::recall_command(
+        (preset.pan, preset.tilt, preset.zoom),
+        preset.focus,
+        offset,
+        matches!(control.protocol, crate::models::CameraProtocol::ObsbotOsc),
+    );
 
     let factory = {
         let registry = state
@@ -214,7 +217,7 @@ async fn recall_preset_for_patrol(
         })?;
 
     transport
-        .recall_preset(pan, tilt, zoom, preset.focus)
+        .recall_preset(pan, tilt, zoom, focus)
         .await
         .map_err(|e| AppError::TransportError {
             camera: name,

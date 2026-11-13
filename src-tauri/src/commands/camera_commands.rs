@@ -128,6 +128,23 @@ pub async fn add_camera(
     Ok(source)
 }
 
+/// Config-dialog save. The dialog sends its open-time snapshot, so it must never own
+/// `preset_offset` or `presets` (New Center / Reset / preset Save may have changed them
+/// while it was open). Those two are taken from the stored camera; every other field
+/// saves from the payload as before. Unknown id -> CameraNotFound, as before.
+pub(crate) fn apply_dialog_update(
+    mgr: &mut crate::services::CameraManager,
+    mut source: CameraSource,
+) -> Result<CameraSource, AppError> {
+    source.video.protocol = normalize_video_protocol(&source.video.protocol);
+    if let Some(stored) = mgr.get_camera(&source.id) {
+        source.preset_offset = stored.preset_offset;
+        source.presets = stored.presets.clone();
+    }
+    mgr.update_camera(source.clone())?;
+    Ok(source)
+}
+
 #[tauri::command]
 pub async fn update_camera(
     app: AppHandle,
@@ -138,12 +155,8 @@ pub async fn update_camera(
         .camera_manager
         .write()
         .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-
-    let mut source = source;
-    source.video.protocol = normalize_video_protocol(&source.video.protocol);
-    mgr.update_camera(source.clone()).map_err(to_dto)?;
-
-    let _ = app.emit(crate::events::CAMERA_UPDATED, &source);
+    let saved = apply_dialog_update(&mut mgr, source).map_err(to_dto)?;
+    let _ = app.emit(crate::events::CAMERA_UPDATED, &saved);
     Ok(())
 }
 
@@ -437,56 +450,58 @@ pub async fn connect_camera(
     // Still re-emit status so FE optimistic "Connecting" cannot get stuck.
     if already_ready {
         let status_str = if was_streaming { "Streaming" } else { "Connected" };
+        state.reconnect_gate.set_auto_reconnect(uuid, true);
         emit_camera_status(&app, &id, status_str);
         tracing::debug!(id = %id, %status_str, "connect_camera: already ready — re-emit, skip probe");
         return Ok(());
     }
+
+    // Single-flight with the §8.4 reconnect loop: one connect/probe per camera at a time.
+    let Some(_flight) = state.reconnect_gate.try_begin(uuid) else {
+        tracing::debug!(id = %id, "connect_camera: connect/probe already in flight");
+        return Err(AppError::Internal("Connect already in progress".into()).to_dto());
+    };
 
     {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-        mgr.update_camera_status(&uuid, CameraConnectionStatus::Connecting);
+        mgr.mark_control_connecting(&uuid);
     }
     emit_camera_status(&app, &id, "Connecting");
 
     // Protocol None: control-ready without a transport (video-only).
     if matches!(control.protocol, CameraProtocol::None) {
-        let status = if was_streaming {
-            CameraConnectionStatus::Streaming
-        } else {
-            CameraConnectionStatus::Connected
-        };
-        let status_str = if was_streaming { "Streaming" } else { "Connected" };
-        {
+        let status = {
             let mut mgr = state
                 .camera_manager
                 .write()
                 .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-            mgr.update_camera_status(&uuid, status);
+            mgr.mark_control_connected(&uuid)
+        };
+        state.reconnect_gate.set_auto_reconnect(uuid, true);
+        if let Some(status) = status {
+            emit_camera_status(&app, &id, &format!("{status:?}"));
         }
-        emit_camera_status(&app, &id, status_str);
         tracing::info!(id = %id, "connect_camera: protocol None — Connected (no transport)");
         return Ok(());
     }
 
     match probe_control_connection(&control).await {
         Ok(msg) => {
-            let status = if was_streaming {
-                CameraConnectionStatus::Streaming
-            } else {
-                CameraConnectionStatus::Connected
-            };
-            let status_str = if was_streaming { "Streaming" } else { "Connected" };
-            {
+            // Preserve a CURRENT Streaming (start_video may finish during the probe).
+            let status = {
                 let mut mgr = state
                     .camera_manager
                     .write()
                     .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-                mgr.update_camera_status(&uuid, status);
+                mgr.mark_control_connected(&uuid)
+            };
+            state.reconnect_gate.set_auto_reconnect(uuid, true);
+            if let Some(status) = status {
+                emit_camera_status(&app, &id, &format!("{status:?}"));
             }
-            emit_camera_status(&app, &id, status_str);
             tracing::info!(id = %id, %msg, "connect_camera: ok");
             Ok(())
         }
@@ -535,6 +550,9 @@ pub async fn disconnect_camera(
         return Err(AppError::CameraNotFound(id).to_dto());
     }
 
+    // User Disconnect: never auto-reconnect (cleared under the manager write lock so an
+    // in-flight reconnect probe cannot write Connected over it).
+    state.reconnect_gate.set_auto_reconnect(uuid, false);
     mgr.update_camera_status(&uuid, CameraConnectionStatus::Disconnected);
     drop(mgr);
     emit_camera_status(&app, &id, "Disconnected");
@@ -787,6 +805,86 @@ mod live_pose_tests {
         assert_eq!((tracked.pan, tracked.tilt, tracked.zoom), readback);
     }
 
+    /// NC-LIVE: joystick moved a UVC head away from the last save pose; New Center
+    /// must capture where the camera is now, not the stale tracked pose.
+    #[tokio::test]
+    async fn new_center_uses_live_pose_over_stale_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState {
+            camera_manager: Arc::new(RwLock::new(CameraManager::new(dir.path().to_path_buf()))),
+            ..Default::default()
+        };
+        let cam = CameraSource {
+            id: Uuid::new_v4(),
+            control: ControlConnectionSettings {
+                protocol: CameraProtocol::Uvc,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let uuid = cam.id;
+        state.camera_manager.write().unwrap().add_camera(cam).unwrap();
+        state.set_last_pose(uuid, PtzPose { pan: -0.31, tilt: -0.30, zoom: 0.0 });
+        let live = (-0.46, -0.45, 0.0);
+        state.transport_registry.write().unwrap().register(
+            CameraProtocol::Uvc,
+            Arc::new(move |_s| {
+                Box::pin(async move {
+                    Ok(Box::new(PosedTransport(live)) as Box<dyn CameraTransport>)
+                })
+            }),
+        );
+
+        let pose = crate::commands::preset_commands::new_center_pose(&state, &uuid)
+            .await
+            .expect("pose");
+        assert_eq!((pose.pan, pose.tilt, pose.zoom), live);
+    }
+
+    /// SAVE-N-LIVE: controller "Preset Save N" after a UVC joystick jog must store
+    /// live - offset (B-032 frame), not the stale tracked pose.
+    #[tokio::test]
+    async fn save_n_stores_live_pose_minus_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState {
+            camera_manager: Arc::new(RwLock::new(CameraManager::new(dir.path().to_path_buf()))),
+            ..Default::default()
+        };
+        let cam = CameraSource {
+            id: Uuid::new_v4(),
+            control: ControlConnectionSettings {
+                protocol: CameraProtocol::Uvc,
+                ..Default::default()
+            },
+            preset_offset: (0.10, -0.05, 0.0),
+            ..Default::default()
+        };
+        let uuid = cam.id;
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.add_camera(cam).unwrap();
+            mgr.set_active_camera(uuid).unwrap();
+        }
+        state.set_last_pose(uuid, PtzPose { pan: -0.31, tilt: -0.30, zoom: 0.0 });
+        let live = (-0.46, -0.45, 0.0);
+        state.transport_registry.write().unwrap().register(
+            CameraProtocol::Uvc,
+            Arc::new(move |_s| {
+                Box::pin(async move {
+                    Ok(Box::new(PosedTransport(live)) as Box<dyn CameraTransport>)
+                })
+            }),
+        );
+
+        crate::services::button_action_service::save_preset_for_active(&state, 3)
+            .await
+            .unwrap();
+        let mgr = state.camera_manager.read().unwrap();
+        let p = mgr.get_camera(&uuid).unwrap().presets.iter().find(|p| p.number == 3).unwrap();
+        let want = crate::services::preset_math::preset_from_pose(-0.46, -0.45, 0.0, (0.10, -0.05, 0.0));
+        assert_eq!((p.pan, p.tilt, p.zoom), want);
+    }
+
     #[tokio::test]
     async fn no_factory_falls_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -795,5 +893,83 @@ mod live_pose_tests {
             ..Default::default()
         };
         assert!(capture_live_pose(&state, &Uuid::new_v4()).await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod dialog_update_tests {
+    use super::*;
+    use crate::services::CameraManager;
+
+    #[test]
+    fn dialog_save_keeps_stored_offset_and_presets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+
+        let stored = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "Old".into(),
+            preset_offset: (0.1, -0.2, 0.3),
+            presets: vec![CameraPreset {
+                id: Uuid::new_v4(),
+                number: 1,
+                name: "P1".into(),
+                pan: 0.5,
+                tilt: 0.25,
+                zoom: 0.4,
+                focus: 0.0,
+            }],
+            ..Default::default()
+        };
+        mgr.add_camera(stored.clone()).unwrap();
+
+        let payload = CameraSource {
+            source_name: "New".into(),
+            preset_offset: (0.0, 0.0, 0.0),
+            presets: vec![CameraPreset {
+                id: Uuid::new_v4(),
+                number: 1,
+                name: "P0".into(),
+                pan: -0.9,
+                tilt: 0.9,
+                zoom: 0.0,
+                focus: 0.0,
+            }],
+            ..stored.clone()
+        };
+
+        let saved = apply_dialog_update(&mut mgr, payload).unwrap();
+        let got = mgr.get_camera(&stored.id).unwrap();
+        assert_eq!(got.source_name, "New");
+        assert_eq!(got.preset_offset, (0.1, -0.2, 0.3));
+        assert_eq!(got.presets.len(), 1);
+        assert_eq!(got.presets[0].name, "P1");
+        assert_eq!(got.presets[0].pan, 0.5);
+        assert_eq!(got.presets[0].tilt, 0.25);
+
+        // The emitted payload keeps the stored offset/presets too.
+        assert_eq!(saved.preset_offset, (0.1, -0.2, 0.3));
+        assert_eq!(saved.presets.len(), 1);
+        assert_eq!(saved.presets[0].name, "P1");
+
+        // Reload from disk: CameraManager::new does not read, so use load().
+        let reloaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        let got = reloaded.get_camera(&stored.id).unwrap();
+        assert_eq!(got.source_name, "New");
+        assert_eq!(got.preset_offset, (0.1, -0.2, 0.3));
+        assert_eq!(got.presets.len(), 1);
+        assert_eq!(got.presets[0].name, "P1");
+    }
+
+    #[test]
+    fn dialog_save_unknown_camera_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+        let cam = CameraSource {
+            id: Uuid::new_v4(),
+            ..Default::default()
+        };
+        let err = apply_dialog_update(&mut mgr, cam).unwrap_err();
+        assert!(matches!(err, AppError::CameraNotFound(_)));
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use uuid::Uuid;
 
@@ -19,6 +19,54 @@ pub struct ManualPtzOverride {
     pub pan: f64,
     pub tilt: f64,
     pub zoom: f64,
+}
+
+/// Spec §8.4 runtime-only reconnect bookkeeping (never persisted; not part of `CameraSource`).
+/// `auto_reconnect`: cameras seen Connected/Streaming this session and not user-disconnected.
+/// `in_flight`: single-flight guard shared by `connect_camera` and the reconnect loop.
+/// Locks are held only for a set op, never across awaits or IO.
+#[derive(Default)]
+pub struct ReconnectGate {
+    auto_reconnect: Mutex<HashSet<Uuid>>,
+    in_flight: Mutex<HashSet<Uuid>>,
+}
+
+/// Held while a connect/probe runs; releases the camera's in-flight slot on drop.
+pub struct InFlight<'a> {
+    gate: &'a ReconnectGate,
+    id: Uuid,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        lock(&self.gate.in_flight).remove(&self.id);
+    }
+}
+
+fn lock(m: &Mutex<HashSet<Uuid>>) -> std::sync::MutexGuard<'_, HashSet<Uuid>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl ReconnectGate {
+    pub fn set_auto_reconnect(&self, id: Uuid, on: bool) {
+        let mut set = lock(&self.auto_reconnect);
+        if on {
+            set.insert(id);
+        } else {
+            set.remove(&id);
+        }
+    }
+
+    pub fn auto_reconnect(&self, id: &Uuid) -> bool {
+        lock(&self.auto_reconnect).contains(id)
+    }
+
+    /// `None` when a connect/probe for `id` is already in flight.
+    pub fn try_begin(&self, id: Uuid) -> Option<InFlight<'_>> {
+        // Release the set lock before building the guard (its Drop re-locks).
+        let inserted = lock(&self.in_flight).insert(id);
+        inserted.then(|| InFlight { gate: self, id })
+    }
 }
 
 pub struct AppState {
@@ -47,6 +95,7 @@ pub struct AppState {
     /// When false, PTZ loop and discrete camera actions are suppressed (not on Main Cameras,
     /// or Controller Remap is open).
     pub ptz_input_armed: Arc<AtomicBool>,
+    pub reconnect_gate: Arc<ReconnectGate>,
 }
 
 impl Default for AppState {
@@ -70,6 +119,7 @@ impl Default for AppState {
             video_manager: Arc::new(RwLock::new(VideoManager::new())),
             // Start armed; FE sets false when leaving Main Cameras / opening Remap.
             ptz_input_armed: Arc::new(AtomicBool::new(true)),
+            reconnect_gate: Arc::new(ReconnectGate::default()),
         }
     }
 }

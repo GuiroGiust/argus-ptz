@@ -11,6 +11,18 @@ import { EVENTS, type CameraConnectionStatus } from "../../lib/constants";
 import type { GridOverlay, MarginOverlay } from "../../stores/ui-store";
 import { useCameraCellSize } from "../../hooks/use-camera-cell-size";
 import { HeroOverlay } from "./hero-overlay";
+import {
+  startVideoSession,
+  stopVideoSession,
+  type VideoLease,
+} from "../../lib/video-lease";
+
+/** Release only this effect's lease. Stale is normal; any rejection is a real fault. */
+function releaseLease(cameraId: string, lease: VideoLease): void {
+  stopVideoSession(cameraId, lease).catch((err: unknown) => {
+    console.error(`[CameraFeed] ${cameraId}: stop_video failed for ${lease}:`, err);
+  });
+}
 
 /** Live stream health for the status dot (not stale persisted store status alone). */
 type StreamHealth = "connecting" | "live" | "error" | "stopped";
@@ -70,6 +82,12 @@ export function CameraFeed({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const videoSizeRef = useRef<{ w: number; h: number } | null>(null);
   const [, setVideoTick] = useState(0);
+  // Bumped once per backend recovery (Error -> Connected) to rerun the session effect.
+  const [sessionEpoch, setSessionEpoch] = useState(0);
+  // The mounted session's channel; video-error marks it ended so cleanup skips stop_video.
+  const sessionRef = useRef<{ cameraId: string; ended: boolean } | null>(null);
+  // True after Error / video-error / failed start_video until a restart, Streaming or Disconnected.
+  const recoveryPendingRef = useRef(false);
 
   useCameraCellSize(containerRef, {
     cameraId,
@@ -138,7 +156,13 @@ export function CameraFeed({
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     void listen<{ camera_id: string; message: string }>(EVENTS.VIDEO_ERROR, (e) => {
-      if (e.payload.camera_id !== cameraId) return;
+      // Tauri may still deliver to a callback after unlisten; ignore it once this effect ended.
+      if (cancelled || e.payload.camera_id !== cameraId) return;
+      // Backend already removed this session (VIDEO_ERROR precedes status Error).
+      const session = sessionRef.current;
+      if (!session || session.cameraId !== cameraId) return;
+      session.ended = true;
+      recoveryPendingRef.current = true;
       setHealth("error");
       setErrorMsg(e.payload.message || "Camera stream failed");
     }).then((u) => {
@@ -156,6 +180,9 @@ export function CameraFeed({
     if (!cameraId) return;
 
     let cancelled = false;
+    const session = { cameraId, ended: false };
+    sessionRef.current = session;
+    recoveryPendingRef.current = false;
     // Packed binary frames (004-B Option B) — not base64 JSON.
     const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
     let frameCount = 0;
@@ -167,13 +194,14 @@ export function CameraFeed({
     setErrorMsg(null);
 
     channel.onmessage = (raw) => {
-      if (cancelled || jpegDecodeBusy) return;
+      if (cancelled || session.ended || jpegDecodeBusy) return;
 
       const packet = parseBinaryFrame(raw);
       if (!packet || packet.data.length === 0) return;
       if (packet.camera_id && packet.camera_id !== cameraId) return;
 
       if (frameCount === 0) {
+        performance.mark(`cold_open:first_msg:${cameraId}`);
         setHealth("live");
       }
       frameCount++;
@@ -187,7 +215,7 @@ export function CameraFeed({
           createImageBitmap(blob)
             .then((bm) => {
               // Drop stale async decodes — prevents ImageBitmap leak under load.
-              if (cancelled || gen !== decodeGenRef.current) {
+              if (cancelled || session.ended || gen !== decodeGenRef.current) {
                 bm.close();
                 return;
               }
@@ -208,14 +236,23 @@ export function CameraFeed({
       latestFrameRef.current = packet;
     };
 
-    invoke("start_video", { cameraId, onFrame: channel })
-      .then(() => {
-        if (!cancelled && frameCount === 0) {
+    // The lease this effect's start returned; cleanup releases only this one.
+    let lease: VideoLease | null = null;
+    startVideoSession(cameraId, channel)
+      .then((owned) => {
+        if (cancelled) {
+          // Cleanup ran before start resolved: dispose the eventual lease exactly once.
+          if (!session.ended) releaseLease(cameraId, owned);
+          return;
+        }
+        lease = owned;
+        if (frameCount === 0) {
           setHealth("connecting");
         }
       })
       .catch((err) => {
         if (cancelled) return;
+        recoveryPendingRef.current = true;
         const msg =
           err && typeof err === "object" && "message" in err
             ? String((err as { message: string }).message)
@@ -236,9 +273,36 @@ export function CameraFeed({
         prevBitmapRef.current = null;
       }
       setHealth("stopped");
-      invoke("stop_video", { cameraId }).catch(() => {});
+      if (sessionRef.current === session) sessionRef.current = null;
+      // Ended (video-error): backend already dropped it. Rejected start: no lease, no stop.
+      if (!session.ended && lease !== null) releaseLease(cameraId, lease);
     };
-  }, [cameraId, syncCanvasSize, clearCanvas]);
+  }, [cameraId, sessionEpoch, syncCanvasSize, clearCanvas]);
+
+  // ── Recovery: restart the session once when the backend reports Error -> Connected ──
+  useEffect(() => {
+    if (!cameraId) return;
+    switch (status) {
+      case "Error":
+        recoveryPendingRef.current = true;
+        return;
+      case "Streaming":
+      case "Disconnected":
+        recoveryPendingRef.current = false;
+        return;
+      case "Connected":
+        if (!recoveryPendingRef.current) return;
+        recoveryPendingRef.current = false;
+        setSessionEpoch((n) => n + 1);
+        return;
+      case "Connecting":
+        return;
+      default: {
+        const _exhaustive: never = status;
+        return _exhaustive;
+      }
+    }
+  }, [cameraId, status]);
 
   // ── Mode only: Live ↔ Thumbnail without tearing down the session ──
   useEffect(() => {

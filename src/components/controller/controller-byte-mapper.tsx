@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen } from "@tauri-apps/api/event";
 import { useControllerStore } from "../../stores/controller-store";
 import { RawBytesGrid } from "./raw-bytes-grid";
 import { ByteCellPopover } from "./byte-cell-popover";
@@ -8,6 +8,7 @@ import { OverviewTable } from "./overview-table";
 import { HAT_NAMES_SET } from "../../lib/constants";
 import type { ControllerInfo, RawReportPayload, VendorProfile, MappingType, DpadEncoding } from "../../lib/constants";
 import { meanByteBaseline, restFromBaseline } from "../../lib/axis-rest";
+import { bindControllerRawReportListen } from "./controller-raw-report-listen";
 
 const COMMON_AXIS_NAMES = [
   "left_x", "left_y", "right_x", "right_y",
@@ -72,7 +73,6 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
   const [capturingRest, setCapturingRest] = useState(false);
   const [restCaptureMsg, setRestCaptureMsg] = useState<string | null>(null);
 
-  const unlistenRef = useRef<UnlistenFn | null>(null);
   const restSnapshotsRef = useRef<number[][]>([]);
   const capturingRestRef = useRef(false);
   const prevBytesRef = useRef<number[]>([]);
@@ -122,7 +122,6 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
       if (!selectedController?.has_vendor_profile) {
         if (!cancelled && selectedController?.axes && selectedController.axes.length > 0) {
           const preloaded: Record<number, NamedByteInfo> = {};
-          const preloadedBits: Record<string, { name: string; inverted: boolean }> = {};
           for (const ax of selectedController.axes) {
             if (preloaded[ax.byte_offset]) continue;
             if (HAT_NAMES_SET.has(ax.name)) {
@@ -145,39 +144,8 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
               bitSize: ax.bit_size,
             };
           }
-          // Pre-populate individual bits within each button byte
-          const axisOffsets = new Set(selectedController.axes.map((a) => a.byte_offset));
-          const btnOffsets = selectedController.button_byte_offsets ?? [];
-          for (const btnOff of btnOffsets) {
-            if (axisOffsets.has(btnOff)) continue;
-            for (let bit = 0; bit < 8; bit++) {
-              const key = `${btnOff}:${bit}`;
-              if (!preloadedBits[key]) {
-                preloadedBits[key] = {
-                  name: `btn_0x${btnOff.toString(16).padStart(2, "0").toUpperCase()}_b${bit}`,
-                  inverted: false,
-                };
-              }
-            }
-          }
-          // Fallback: if no button byte offsets from HID parser, try bytes adjacent to axes
-          if (Object.keys(preloadedBits).length === 0 && selectedController.axes.length > 0) {
-            const maxOff = Math.max(...selectedController.axes.map((a) => a.byte_offset));
-            for (let off = maxOff + 1; off <= maxOff + 3; off++) {
-              if (axisOffsets.has(off)) continue;
-              for (let bit = 0; bit < 8; bit++) {
-                const key = `${off}:${bit}`;
-                if (!preloadedBits[key]) {
-                  preloadedBits[key] = {
-                    name: `btn_0x${off.toString(16).padStart(2, "0").toUpperCase()}_b${bit}`,
-                    inverted: false,
-                  };
-                }
-              }
-            }
-          }
           setNamedAxes(preloaded);
-          setNamedBits(preloadedBits);
+          setNamedBits({});
           if (selectedController.axes[0].report_id !== 0) {
             setReportId(selectedController.axes[0].report_id);
           }
@@ -216,25 +184,6 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
               encoding: dpad.encoding ?? "hat",
               directionBits: dpad.direction_bits,
             };
-          }
-          // Also seed button entries from runtime-discovered button byte offsets,
-          // so users have starting points even when a vendor profile exists.
-          const profileAxisOffsets = new Set([
-            ...Object.values(profile.axes).map((d) => d.offset),
-            ...Object.values(profile.dpads ?? {}).map((d) => d.offset),
-          ]);
-          const btnOffsets = selectedController?.button_byte_offsets ?? [];
-          for (const btnOff of btnOffsets) {
-            if (profileAxisOffsets.has(btnOff)) continue;
-            for (let bit = 0; bit < 8; bit++) {
-              const key = `${btnOff}:${bit}`;
-              if (!loadedBits[key]) {
-                loadedBits[key] = {
-                  name: `btn_0x${btnOff.toString(16).padStart(2, "0").toUpperCase()}_b${bit}`,
-                  inverted: false,
-                };
-              }
-            }
           }
           setNamedAxes(loaded);
           setNamedBits(loadedBits);
@@ -341,34 +290,20 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
 
   // Subscribe to raw report event
   useEffect(() => {
-    let cancelled = false;
-    const setup = async () => {
-      const unlisten = await listen<RawReportPayload>("controller-raw-report", (e) => {
-        if (!cancelled && e.payload.controller_id === controllerId) {
-          handleRawReport(e.payload);
-        }
-      });
-      if (!cancelled) {
-        unlistenRef.current = unlisten;
-      } else {
-        unlisten();
-      }
-    };
-    setup().catch((err) => {
-      console.warn("ControllerByteMapper: listen failed", err);
+    const unbind = bindControllerRawReportListen({
+      loadingProfile,
+      controllerId,
+      onReport: handleRawReport,
+      listen,
     });
     return () => {
-      cancelled = true;
       if (rafRef.current != null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
-      if (unlistenRef.current) {
-        unlistenRef.current();
-        unlistenRef.current = null;
-      }
+      unbind();
     };
-  }, [controllerId, handleRawReport]);
+  }, [loadingProfile, controllerId, handleRawReport]);
 
   const namedOffsets = new Set(Object.keys(namedAxes).map(Number));
   const namedBitKeys = new Set(Object.keys(namedBits));

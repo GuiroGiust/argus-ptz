@@ -12,8 +12,8 @@ Log target `argus_ptz_lat`, all at INFO (on by default: the app's default filter
 - `stage="dispatch"` (ptz_controller loop): tick start (input snapshot) → pan/tilt +
   zoom send returned (move and stop sends). Fields: `n`, `p50_ms`, `p95_ms`, `max_ms`,
   `total`. Rolling window of 200; logged every 100 dispatches (~5 s of driving at 50 ms loop).
-  Note: input→tick wait adds 0–50 ms (PTZ_LOOP_INTERVAL); input timestamps are not
-  available until input_service work (#5) lands.
+  Note: input→tick wait adds 0–50 ms (PTZ_LOOP_INTERVAL); input timestamps are
+  available via `stage=input` (PR #16). Measure blocked (DS4 off).
 - `stage="visca_ack"` (visca_udp): send of a pan/tilt drive command → first VISCA
   ACK/completion/error reply on the same socket. Opt-in: env `ARGUS_PTZ_LAT_ACK=1`;
   samples every 10th drive command; ack wait timeout 150 ms (counted in field
@@ -51,5 +51,5 @@ Log target `argus_ptz_lat`, all at INFO (on by default: the app's default filter
 
 ## Status
 
-PTZ dispatch/ack instrumentation merged to main (PR #14), awaiting hardware measure.
-Input stage instrumented on branch task/INPUT-LAT, awaiting hardware measure.
+PTZ dispatch/ack instrumentation merged to main (PR #14). UVC dispatch 29.72 + mock ack 1.10 = 30.8ms; real visca still unmeasured.
+Input stage (`stage=input`) merged in PR #16; measure blocked (DS4 off).

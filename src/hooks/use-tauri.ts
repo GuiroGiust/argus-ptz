@@ -2,6 +2,13 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 
 import type { AppErrorDto, CameraSource, ControllerProfile, VendorProfile } from "../lib/constants";
 import type { ResolutionInfo, WebcamDeviceInfo } from "../lib/frame-packet";
+import {
+  startVideoSession,
+  stopVideoSession,
+  type StopVideoOutcome,
+  type VideoFrameChannel,
+  type VideoLease,
+} from "../lib/video-lease";
 
 export function useTauri() {
   async function getCameras(): Promise<CameraSource[]> {
@@ -270,13 +277,16 @@ export function useTauri() {
 
   async function startVideo(
     cameraId: string,
-    onFrame: Channel<ArrayBuffer | Uint8Array | number[]>,
-  ): Promise<void> {
-    return invoke("start_video", { cameraId, onFrame });
+    onFrame: VideoFrameChannel,
+  ): Promise<VideoLease> {
+    return startVideoSession(cameraId, onFrame);
   }
 
-  async function stopVideo(cameraId: string): Promise<void> {
-    return invoke("stop_video", { cameraId });
+  async function stopVideo(
+    cameraId: string,
+    lease: VideoLease,
+  ): Promise<StopVideoOutcome> {
+    return stopVideoSession(cameraId, lease);
   }
 
   async function startVideoPreview(

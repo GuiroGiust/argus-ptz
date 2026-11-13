@@ -1,10 +1,10 @@
 # EPIC-002 - Game Controller Integration & PTZ Loop
 
-**Status:** In Progress  
+**Status:** ✅ Complete  
 **Priority:** High  
 **Estimated Effort:** 2 weeks  
 **Dependencies:** EPIC-001  
-**Last Updated:** 2026-07-12
+**Last Updated:** 2026-11-10
 
 > **Poll Interval Decision (B-006 fix):** The HID poll interval was reduced from 10ms (100 Hz) to 50ms (20 Hz) to align with the PTZ control loop rate. Original 10ms was unnecessarily fast — the PTZ loop runs at 20 Hz (50ms) and the curve engine interpolation handles smooth motion. 50ms reduces CPU usage, USB/BT bus contention, and Tauri IPC event pressure with no perceptible difference in controller responsiveness. 20ms (non-Windows gilrs poll) left unchanged.
 
@@ -342,13 +342,13 @@ Windows uses raw HID polling via `hidapi` + Win32 `HidP_*`. Non-Windows uses `gi
 **So that** I can control movement speed independently from direction.
 
 **Acceptance Criteria:**
-- [ ] Two dropdowns added in Axis Configuration: "Pan/Tilt Speed Axis" and "Zoom Speed Axis".
-- [ ] Each dropdown is populated with all available axis names (HID-detected + VendorProfile keys).
-- [ ] Live value indicator shows the current raw axis value next to each speed selector.
-- [ ] Selected values persist in `ControllerProfile.pan_tilt_speed_axis` and `zoom_speed_axis`.
-- [ ] HID poller reads speed axis values from the active profile and populates `JoystickValues.pan_speed` and `zoom_speed`.
-- [ ] PTZ control loop applies speed values to command dispatch.
-- [ ] `cargo clippy` + `tsc --noEmit` pass.
+- [x] Two dropdowns added in Axis Configuration: "Pan/Tilt Speed Axis" and "Zoom Speed Axis".
+- [x] Each dropdown is populated with all available axis names (HID-detected + VendorProfile keys).
+- [x] Live value indicator shows the current raw axis value next to each speed selector.
+- [x] Selected values persist in `ControllerProfile.pan_tilt_speed_axis` and `zoom_speed_axis`.
+- [x] HID poller reads speed axis values from the active profile and populates `JoystickValues.pan_speed` and `zoom_speed`.
+- [x] PTZ control loop applies speed values to command dispatch.
+- [x] `cargo clippy` + `tsc --noEmit` pass.
 
 **Tasks:**
 

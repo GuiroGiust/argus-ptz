@@ -28,6 +28,7 @@ import {
 } from "../../lib/control-names";
 import { vendorRestForAxis } from "../../lib/axis-rest";
 import { effectiveSpeedMultiplierForAxis } from "../../lib/speed-multiplier";
+import { contractTiltFromAxis, vendorAxisInverted } from "../../lib/tilt-contract";
 
 const CURVE_OPTIONS: { value: CurveType; label: string }[] = [
   { value: "Linear", label: "Linear" },
@@ -72,6 +73,17 @@ function getAxisLiveValue(axisValues: JoystickValues, axisName: string): number 
     default:
       return 0;
   }
+}
+
+/** Tilt preview source with the TILT-A contract sign (stick up = +), pre-invertTilt.
+ *  HID path (named_axes populated): raw named value carries the Byte Map invert -> mirror Rust tilt_from_source.
+ *  gilrs path (named_axes empty): left_y/right_y fallbacks are already up = + -> pass through. */
+function tiltPreviewSource(axisValues: JoystickValues, tiltAxis: string, vendorProfile: VendorProfile | null): number {
+  if (!tiltAxis) return 0;
+  const raw = getAxisLiveValue(axisValues, tiltAxis);
+  const hasNamed = !!axisValues.named_axes && Object.keys(axisValues.named_axes).length > 0;
+  if (!hasNamed) return raw;
+  return contractTiltFromAxis(tiltAxis, raw, vendorAxisInverted(vendorProfile, tiltAxis));
 }
 
 /** Match backend `process_axis` invert + dead-zone (preview skips curves). */
@@ -125,7 +137,7 @@ function defaultProfile(): DialogProfile {
     panTiltSpeedAxis: "LEFT_STICK",
     zoomSpeedAxis: "Z_AXIS",
     invertPan: false,
-    invertTilt: true,
+    invertTilt: false,
     invertZoom: false,
     panDeadZone: 0.15,
     tiltDeadZone: 0.15,
@@ -1229,6 +1241,7 @@ export function ControllerRemapDialog() {
                 profile={profile}
                 axisOptions={axisOptions}
                 updateProfile={updateProfile}
+                vendorProfile={vendorProfile}
                 section="panTilt"
               />
 
@@ -1237,6 +1250,7 @@ export function ControllerRemapDialog() {
                 profile={profile}
                 axisOptions={axisOptions}
                 updateProfile={updateProfile}
+                vendorProfile={vendorProfile}
                 section="zoom"
               />
 
@@ -1544,11 +1558,13 @@ function LiveAxisContent({
   profile,
   axisOptions,
   updateProfile,
+  vendorProfile,
   section,
 }: {
   profile: DialogProfile;
   axisOptions: string[];
   updateProfile: (changes: Partial<DialogProfile>) => void;
+  vendorProfile: VendorProfile | null;
   section: "panTilt" | "zoom";
 }) {
   const axisValues = useControllerStore((s) => s.axisValues);
@@ -1583,7 +1599,7 @@ function LiveAxisContent({
             onDeadZoneChange={(v) => updateProfile({ tiltDeadZone: v })}
             disabled={false}
             liveValue={applyAxisConfig(
-              getAxisLiveValue(axisValues, profile.tiltAxis),
+              tiltPreviewSource(axisValues, profile.tiltAxis, vendorProfile),
               profile.invertTilt,
               profile.tiltDeadZone,
             )}
@@ -1705,7 +1721,7 @@ function JoystickPreviewGroup({
     profile.panDeadZone,
   );
   const tilt = applyAxisConfig(
-    getAxisLiveValue(axisValues, profile.tiltAxis),
+    tiltPreviewSource(axisValues, profile.tiltAxis, vendorProfile),
     profile.invertTilt,
     profile.tiltDeadZone,
   );

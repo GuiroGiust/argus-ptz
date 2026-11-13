@@ -3,7 +3,6 @@ use uuid::Uuid;
 
 use crate::models::{AppError, AppErrorDto, CameraPreset};
 use crate::models::PtzPose;
-use crate::services::preset_math::apply_preset_offset as offset_coords;
 use crate::state::AppState;
 
 type CmdResult<T> = Result<T, AppErrorDto>;
@@ -28,7 +27,7 @@ pub async fn apply_preset_offset(
     write_preset_offset(&app, &state, uuid, camera_id, (pan, tilt, zoom)).await
 }
 
-/// Capture current tracked pose as the calibration offset ("New Center").
+/// Capture current pose (live readback, else tracked) as the calibration offset ("New Center").
 /// On recall: `target = stored_preset + offset` (clamped).
 #[tauri::command]
 pub async fn set_preset_offset_from_current(
@@ -39,7 +38,7 @@ pub async fn set_preset_offset_from_current(
     let uuid = Uuid::parse_str(&camera_id)
         .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
 
-    let pose = state.get_last_pose(&uuid).ok_or_else(|| {
+    let pose = new_center_pose(&state, &uuid).await.ok_or_else(|| {
         AppError::Internal(
             "No tracked position yet — move the camera first, then set New Center".into(),
         )
@@ -61,6 +60,13 @@ pub async fn set_preset_offset_from_current(
     Ok(offset)
 }
 
+/// Pose New Center captures: hardware readback first (UVC joystick motion never updates
+/// the tracked pose, so it is stale), tracked pose only when readback is unavailable.
+pub(crate) async fn new_center_pose(state: &AppState, uuid: &Uuid) -> Option<PtzPose> {
+    let live = crate::commands::camera_commands::capture_live_pose(state, uuid).await;
+    live.or_else(|| state.get_last_pose(uuid))
+}
+
 /// Clear calibration offset to (0, 0, 0).
 #[tauri::command]
 pub async fn clear_preset_offset(
@@ -73,7 +79,30 @@ pub async fn clear_preset_offset(
     write_preset_offset(&app, &state, uuid, camera_id, (0.0, 0.0, 0.0)).await
 }
 
-/// Persist offset only. **Must not** create transports or send PTZ (config, not motion).
+/// Set the camera's preset offset (clamped to [-1, 1]); New Center / Reset / manual offset.
+/// PRESET-CENTER-MODEL: stored presets are relative to the center and are NOT rewritten,
+/// so every preset moves with the center. Persists via update_camera; returns the camera.
+pub(crate) fn set_offset_only(
+    mgr: &mut crate::services::CameraManager,
+    uuid: &Uuid,
+    camera_id: &str,
+    offset: (f64, f64, f64),
+) -> Result<crate::models::CameraSource, AppError> {
+    let mut camera = mgr
+        .get_camera(uuid)
+        .cloned()
+        .ok_or_else(|| AppError::CameraNotFound(camera_id.to_string()))?;
+    camera.preset_offset = (
+        offset.0.clamp(-1.0, 1.0),
+        offset.1.clamp(-1.0, 1.0),
+        offset.2.clamp(-1.0, 1.0),
+    );
+    mgr.update_camera(camera.clone())?;
+    Ok(camera)
+}
+
+/// Persist the offset only (presets untouched) and emit one CAMERA_UPDATED.
+/// **Must not** create transports or send PTZ (config, not motion).
 async fn write_preset_offset(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -81,24 +110,13 @@ async fn write_preset_offset(
     camera_id: String,
     offset: (f64, f64, f64),
 ) -> CmdResult<()> {
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-
-    let mut camera = mgr
-        .get_camera(&uuid)
-        .cloned()
-        .ok_or_else(|| AppError::CameraNotFound(camera_id).to_dto())?;
-
-    camera.preset_offset = (
-        offset.0.clamp(-1.0, 1.0),
-        offset.1.clamp(-1.0, 1.0),
-        offset.2.clamp(-1.0, 1.0),
-    );
-    // Disk + event only — no transport registry / send_ptz_*.
-    mgr.update_camera(camera.clone()).map_err(to_dto)?;
-    drop(mgr);
+    let camera = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        set_offset_only(&mut mgr, &uuid, &camera_id, offset).map_err(to_dto)?
+    };
 
     let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
     Ok(())
@@ -106,7 +124,7 @@ async fn write_preset_offset(
 
 /// Recall a preset with offset applied (used by UI and patrol).
 pub async fn recall_preset_with_offset(
-    state: &State<'_, AppState>,
+    state: &AppState,
     camera_id: &str,
     preset_number: u32,
 ) -> CmdResult<()> {
@@ -143,7 +161,13 @@ pub async fn recall_preset_with_offset(
         )
     };
 
-    let (pan, tilt, zoom) = offset_coords(preset.pan, preset.tilt, preset.zoom, offset);
+    // Same rule as controller Preset Load N and patrol (PRESET-CONTROLLER-VS-UI).
+    let (pan, tilt, zoom, focus) = crate::services::preset_math::recall_command(
+        (preset.pan, preset.tilt, preset.zoom),
+        preset.focus,
+        offset,
+        matches!(control.protocol, crate::models::CameraProtocol::ObsbotOsc),
+    );
 
     let factory = {
         let registry = state
@@ -166,7 +190,7 @@ pub async fn recall_preset_with_offset(
     state.seed_transport_pose(&uuid, transport.as_ref());
 
     transport
-        .recall_preset(pan, tilt, zoom, preset.focus)
+        .recall_preset(pan, tilt, zoom, focus)
         .await
         .map_err(|e| AppError::TransportError {
             camera: name,
@@ -225,9 +249,28 @@ pub async fn save_preset_v2(
     app: AppHandle,
     state: State<'_, AppState>,
     camera_id: String,
-    mut preset: CameraPreset,
+    preset: CameraPreset,
 ) -> CmdResult<CameraPreset> {
-    let uuid = Uuid::parse_str(&camera_id)
+    let (camera, preset) = save_preset_core(&state, &camera_id, preset).await?;
+    let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
+    let _ = app.emit(
+        "preset-saved",
+        &serde_json::json!({
+            "camera_id": camera_id,
+            "preset_number": preset.number,
+        }),
+    );
+    Ok(preset)
+}
+
+/// UI save without the event emits (testable without an AppHandle). Stores the live pose
+/// relative to the current center, like the controller's Preset Save N.
+pub(crate) async fn save_preset_core(
+    state: &AppState,
+    camera_id: &str,
+    mut preset: CameraPreset,
+) -> CmdResult<(crate::models::CameraSource, CameraPreset)> {
+    let uuid = Uuid::parse_str(camera_id)
         .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
 
     if preset.id.is_nil() {
@@ -237,10 +280,10 @@ pub async fn save_preset_v2(
         preset.name = format!("Preset {}", preset.number);
     }
 
-    let live = crate::commands::camera_commands::capture_live_pose(&state, &uuid).await;
+    let live = crate::commands::camera_commands::capture_live_pose(state, &uuid).await;
     if let Some(pose) = live.or_else(|| state.get_last_pose(&uuid)) {
         (preset.pan, preset.tilt, preset.zoom) =
-            stored_from_pose(&state, &uuid, &camera_id, pose)?;
+            stored_from_pose(state, &uuid, camera_id, pose)?;
     }
 
     let mut mgr = state
@@ -251,7 +294,7 @@ pub async fn save_preset_v2(
     let mut camera = mgr
         .get_camera(&uuid)
         .cloned()
-        .ok_or_else(|| AppError::CameraNotFound(camera_id.clone()).to_dto())?;
+        .ok_or_else(|| AppError::CameraNotFound(camera_id.to_string()).to_dto())?;
 
     // Auto-number: if number is 0, assign next free positive integer.
     if preset.number == 0 {
@@ -274,15 +317,71 @@ pub async fn save_preset_v2(
     }
 
     mgr.update_camera(camera.clone()).map_err(to_dto)?;
-    drop(mgr);
+    Ok((camera, preset))
+}
 
-    let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
-    let _ = app.emit(
-        "preset-saved",
-        &serde_json::json!({
-            "camera_id": camera_id,
-            "preset_number": preset.number,
-        }),
-    );
-    Ok(preset)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::CameraSource;
+    use crate::services::CameraManager;
+    use crate::services::preset_math::{apply_preset_offset, preset_from_pose};
+
+    const EPS: f64 = 1e-9;
+
+    fn close(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+        (a.0 - b.0).abs() < EPS && (a.1 - b.1).abs() < EPS && (a.2 - b.2).abs() < EPS
+    }
+
+    /// PRESET-CENTER-MODEL: save P at C1 -> New Center to C2 -> recall target == P_rel + C2;
+    /// Reset -> target == P_rel. Stored presets are never rewritten by an offset change.
+    #[test]
+    fn new_center_and_reset_move_presets_with_center() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+
+        let q = (0.2, -0.2, 0.3);
+        let c1 = (0.1, 0.05, 0.0);
+        let rel = preset_from_pose(q.0, q.1, q.2, c1);
+        let camera = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "Test Camera".into(),
+            preset_offset: c1,
+            presets: vec![CameraPreset {
+                id: Uuid::new_v4(),
+                number: 1,
+                name: "Preset 1".into(),
+                pan: rel.0,
+                tilt: rel.1,
+                zoom: rel.2,
+                focus: 0.0,
+            }],
+            ..Default::default()
+        };
+        let uuid = camera.id;
+        mgr.add_camera(camera).unwrap();
+        let target = |mgr: &CameraManager| {
+            let cam = mgr.get_camera(&uuid).unwrap();
+            let p = &cam.presets[0];
+            assert!(
+                close((p.pan, p.tilt, p.zoom), rel),
+                "stored preset rewritten"
+            );
+            apply_preset_offset(p.pan, p.tilt, p.zoom, cam.preset_offset)
+        };
+
+        let c2 = (-0.3, 0.2, 0.1);
+        set_offset_only(&mut mgr, &uuid, "test", c2).unwrap();
+        assert!(close(
+            target(&mgr),
+            (rel.0 + c2.0, rel.1 + c2.1, rel.2 + c2.2)
+        ));
+
+        set_offset_only(&mut mgr, &uuid, "test", (0.0, 0.0, 0.0)).unwrap();
+        assert_eq!(
+            mgr.get_camera(&uuid).unwrap().preset_offset,
+            (0.0, 0.0, 0.0)
+        );
+        assert!(close(target(&mgr), rel));
+    }
 }
