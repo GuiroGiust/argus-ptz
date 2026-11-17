@@ -209,7 +209,7 @@ Cross-check vs `SPECIFICATION-TAURI.md`. Core stories are done; open items below
 | **USB/UVC control transport** | Spec DONE | **Implemented** (Windows) | US-003-6 |
 | NDI control transport | Spec STUB | Not implemented | Future (not US-003-6) |
 | UVC control + video shared session | Design S2 | Deferred | Optional if dual-open blocks live PTZ |
-| Auto-reconnect 5s | Reliability NFR | Not verified as EPIC-003 | Ops polish |
+| Auto-reconnect 5s | Reliability NFR | Wired: loop spawned after load, aborted on close | — |
 
 ---
 

@@ -441,12 +441,12 @@ Windows uses raw HID polling via `hidapi` + Win32 `HidP_*`. Non-Windows uses `gi
 **So that** speed control feels precise and natural — small accidental trigger movements are filtered out, and the speed response follows a predictable curve.
 
 **Acceptance Criteria:**
-- [ ] `ControllerProfile` stores `pan_tilt_speed_dead_zone`, `pan_tilt_speed_curve`, `pan_tilt_speed_bezier`, `zoom_speed_dead_zone`, `zoom_speed_curve`, `zoom_speed_bezier` fields (defaults: dead_zone=0.0, curve=Linear, bezier=identity).
+- [x] `ControllerProfile` stores `pan_tilt_speed_dead_zone`, `pan_tilt_speed_curve`, `pan_tilt_speed_bezier`, `zoom_speed_dead_zone`, `zoom_speed_curve`, `zoom_speed_bezier` fields (defaults: dead_zone=0.0, curve=Linear, bezier=identity).
 - [ ] `derive_speed` and `derive_zoom_speed` in `ptz_controller.rs` apply dead zone filter (`abs(value) < dead_zone → 0.0`) and curve (Linear/Exponential/Bezier) to the raw speed axis value before multiplying by `default_speed`.
-- [ ] Speed axis dead zone uses the same [0, 0.5] range slider as control axes.
-- [ ] Speed axis curve selector offers Linear/Exponential/Bezier options with Bezier editor.
-- [ ] All new fields serialize through profile save/load roundtrip.
-- [ ] `cargo clippy` + `tsc --noEmit` pass.
+- [x] Speed axis dead zone uses the same [0, 0.5] range slider as control axes.
+- [x] Speed axis curve selector offers Linear/Exponential/Bezier options with Bezier editor.
+- [x] All new fields serialize through profile save/load roundtrip.
+- [x] `cargo clippy` + `tsc --noEmit` pass.
 
 **Tasks:**
 
