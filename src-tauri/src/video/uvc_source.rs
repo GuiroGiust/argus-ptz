@@ -15,7 +15,7 @@ use crate::events;
 use crate::models::{AppError, UvcSettings, VideoSourceConfig};
 
 use super::frame::{FramePacket, PixelFormat, RingBuffer1};
-use super::scale::{fit_inside, scale_rgba, should_decode_scale};
+use super::scale::{decode_scale_jpeg, jpeg_quality};
 use super::traits::{CaptureMode, VideoSource};
 
 /// Device capture modes MediaFoundation / UVC typically support.
@@ -672,46 +672,29 @@ impl VideoSource for UvcVideoSource {
                                 .as_millis() as u64;
 
                             // Small cells (≤640×480) still decode-scale when capture is
-                            // more than 125% of the request. Hero steps above that
-                            // — including maximize 960×540 / 1280×720 — stay MJPEG
-                            // so a larger cell does not grow an RGBA frame on this
-                            // thread and the tokio forwarder (B-034).
-                            let packet = if should_decode_scale(fw, fh, dw, dh) {
-                                match image::load_from_memory_with_format(
-                                    &jpeg,
-                                    image::ImageFormat::Jpeg,
-                                ) {
-                                    Ok(dyn_img) => {
-                                        let rgba = dyn_img.to_rgba8();
-                                        let (tw, th) = fit_inside(fw, fh, dw, dh);
-                                        let scaled = scale_rgba(rgba.as_raw(), fw, fh, tw, th);
-                                        FramePacket {
-                                            camera_id: cam_id.clone(),
-                                            width: tw,
-                                            height: th,
-                                            format: PixelFormat::Rgba8,
-                                            timestamp_ms: ts,
-                                            data: scaled,
-                                        }
-                                    }
-                                    Err(_) => FramePacket {
-                                        camera_id: cam_id.clone(),
-                                        width: fw,
-                                        height: fh,
-                                        format: PixelFormat::Jpeg,
-                                        timestamp_ms: ts,
-                                        data: jpeg,
-                                    },
-                                }
-                            } else {
-                                FramePacket {
+                            // more than 125% of the request, then re-encode as JPEG
+                            // (q70 thumbnail / q90 active, SPEC §8.3) on this capture
+                            // thread. Hero steps above that — including maximize
+                            // 960×540 / 1280×720 — pass the camera JPEG through (B-034).
+                            let quality =
+                                jpeg_quality(thumbnail_active.load(Ordering::Relaxed));
+                            let packet = match decode_scale_jpeg(&jpeg, fw, fh, dw, dh, quality) {
+                                Some((tw, th, small)) => FramePacket {
+                                    camera_id: cam_id.clone(),
+                                    width: tw,
+                                    height: th,
+                                    format: PixelFormat::Jpeg,
+                                    timestamp_ms: ts,
+                                    data: small,
+                                },
+                                None => FramePacket {
                                     camera_id: cam_id.clone(),
                                     width: fw,
                                     height: fh,
                                     format: PixelFormat::Jpeg,
                                     timestamp_ms: ts,
                                     data: jpeg,
-                                }
+                                },
                             };
                             ring.push(packet);
 

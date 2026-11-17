@@ -15,7 +15,7 @@ use crate::models::{AppError, VideoSourceConfig};
 
 use super::frame::{FramePacket, PixelFormat, RingBuffer1};
 use super::mjpeg_parse::{read_response_head, ChunkedReader, MultipartReader};
-use super::scale::{fit_inside, scale_rgba, should_decode_scale};
+use super::scale::{decode_scale_jpeg, jpeg_quality};
 use super::traits::{CaptureMode, VideoSource};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -78,8 +78,14 @@ fn open_stream(url: &str) -> io::Result<PartReader> {
 }
 
 /// Same packet rule as the UVC capture thread: pass JPEG through unless a
-/// small cell needs a decode-scale.
-fn make_packet(camera_id: &str, jpeg: Vec<u8>, dw: u32, dh: u32) -> Option<FramePacket> {
+/// small cell needs a decode-scale, which is re-encoded as JPEG at `quality`.
+fn make_packet(
+    camera_id: &str,
+    jpeg: Vec<u8>,
+    dw: u32,
+    dh: u32,
+    quality: u8,
+) -> Option<FramePacket> {
     let (fw, fh) = image::ImageReader::with_format(Cursor::new(&jpeg), image::ImageFormat::Jpeg)
         .into_dimensions()
         .ok()?;
@@ -87,19 +93,15 @@ fn make_packet(camera_id: &str, jpeg: Vec<u8>, dw: u32, dh: u32) -> Option<Frame
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    if should_decode_scale(fw, fh, dw, dh) {
-        if let Ok(img) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg) {
-            let rgba = img.to_rgba8();
-            let (tw, th) = fit_inside(fw, fh, dw, dh);
-            return Some(FramePacket {
-                camera_id: camera_id.to_string(),
-                width: tw,
-                height: th,
-                format: PixelFormat::Rgba8,
-                timestamp_ms,
-                data: scale_rgba(rgba.as_raw(), fw, fh, tw, th),
-            });
-        }
+    if let Some((tw, th, small)) = decode_scale_jpeg(&jpeg, fw, fh, dw, dh, quality) {
+        return Some(FramePacket {
+            camera_id: camera_id.to_string(),
+            width: tw,
+            height: th,
+            format: PixelFormat::Jpeg,
+            timestamp_ms,
+            data: small,
+        });
     }
     Some(FramePacket {
         camera_id: camera_id.to_string(),
@@ -168,7 +170,8 @@ impl VideoSource for MjpegHttpSource {
                     match reader.next_part() {
                         Ok(Some(jpeg)) => {
                             let (w, h) = (dw.load(Ordering::Relaxed), dh.load(Ordering::Relaxed));
-                            if let Some(packet) = make_packet(&cam_id, jpeg, w, h) {
+                            let quality = jpeg_quality(thumbnail.load(Ordering::Relaxed));
+                            if let Some(packet) = make_packet(&cam_id, jpeg, w, h, quality) {
                                 ring.push(packet);
                             }
                             if thumbnail.load(Ordering::Relaxed) {
@@ -260,5 +263,23 @@ mod tests {
         let mut src = MjpegHttpSource::new("c".into(), "http://127.0.0.1:9/x".into(), ring);
         assert!(src.start().is_err());
         assert!(src.stop().is_ok());
+    }
+
+    #[test]
+    fn make_packet_small_cell_is_scaled_jpeg_hero_passes_through() {
+        let rgba: Vec<u8> = (0..1280u32 * 720)
+            .flat_map(|i| [(i % 1280) as u8, (i / 1280 % 256) as u8, 128, 255])
+            .collect();
+        let cam = super::super::scale::encode_jpeg(&rgba, 1280, 720, 90).unwrap();
+
+        let small = make_packet("c", cam.clone(), 320, 180, 70).unwrap();
+        assert!(matches!(small.format, PixelFormat::Jpeg));
+        assert_eq!((small.width, small.height), (320, 180));
+        assert_ne!(small.data, cam);
+
+        let hero = make_packet("c", cam.clone(), 960, 540, 90).unwrap();
+        assert!(matches!(hero.format, PixelFormat::Jpeg));
+        assert_eq!((hero.width, hero.height), (1280, 720));
+        assert_eq!(hero.data, cam, "passthrough must stay byte-for-byte");
     }
 }

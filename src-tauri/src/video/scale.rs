@@ -1,3 +1,20 @@
+use image::codecs::jpeg::JpegEncoder;
+use image::{ExtendedColorType, ImageEncoder};
+
+/// JPEG quality for thumbnail-strip frames (SPEC §8.3).
+pub const JPEG_QUALITY_THUMBNAIL: u8 = 70;
+/// JPEG quality for an active (grid / hero) camera (SPEC §8.3).
+pub const JPEG_QUALITY_ACTIVE: u8 = 90;
+
+/// §8.3 quality for a decode-scaled frame: 70 in the thumbnail strip, else 90.
+pub fn jpeg_quality(thumbnail_active: bool) -> u8 {
+    if thumbnail_active {
+        JPEG_QUALITY_THUMBNAIL
+    } else {
+        JPEG_QUALITY_ACTIVE
+    }
+}
+
 /// Whether the camera's captured frame dimensions are large enough relative to desired
 /// to warrant a software downscale. Returns `true` when either dimension exceeds
 /// 125 % of the desired value.
@@ -75,6 +92,56 @@ pub fn scale_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     }
 
     dst
+}
+
+/// Encode RGBA8 pixels as a baseline JPEG. JPEG has no alpha, so alpha is
+/// dropped (same RGB8 encoder path as the NDI source).
+/// `rgba` length must equal `w * h * 4` and both dims must be non-zero.
+pub fn encode_jpeg(rgba: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| format!("encode_jpeg: {w}x{h} overflows"))?;
+    if w == 0 || h == 0 || rgba.len() != expected {
+        return Err(format!(
+            "encode_jpeg: {} bytes for {w}x{h} RGBA (want {expected})",
+            rgba.len()
+        ));
+    }
+    let mut rgb = Vec::with_capacity(expected / 4 * 3);
+    for px in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, quality)
+        .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Small-cell decode-scale (B-034) re-encoded as JPEG (SPEC §8.1/§8.3).
+///
+/// Returns `Some((w, h, jpeg))` when [`should_decode_scale`] is true and the
+/// decode, scale and encode all succeed. Returns `None` otherwise; the caller
+/// then passes the camera JPEG through unchanged.
+pub fn decode_scale_jpeg(
+    jpeg: &[u8],
+    fw: u32,
+    fh: u32,
+    dw: u32,
+    dh: u32,
+    quality: u8,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if !should_decode_scale(fw, fh, dw, dh) {
+        return None;
+    }
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+    let rgba = img.to_rgba8();
+    let (iw, ih) = rgba.dimensions();
+    let (tw, th) = fit_inside(iw, ih, dw, dh);
+    let scaled = scale_rgba(rgba.as_raw(), iw, ih, tw, th);
+    let out = encode_jpeg(&scaled, tw, th, quality).ok()?;
+    Some((tw, th, out))
 }
 
 #[cfg(test)]
@@ -232,5 +299,61 @@ mod tests {
         let src = make_rgba(4, 4);
         let result = std::panic::catch_unwind(|| scale_rgba(&src, 4, 4, 8, 8));
         assert!(result.is_err());
+    }
+
+    fn decoded_dims(jpeg: &[u8]) -> (u32, u32) {
+        let img = image::load_from_memory(jpeg).expect("valid jpeg");
+        (img.width(), img.height())
+    }
+
+    #[test]
+    fn encode_jpeg_thumbnail_q70_small_and_decodes() {
+        let rgba = make_rgba(320, 180);
+        let jpeg = encode_jpeg(&rgba, 320, 180, JPEG_QUALITY_THUMBNAIL).unwrap();
+        assert!(
+            jpeg.len() < 30 * 1024,
+            "q70 320x180 is {} bytes",
+            jpeg.len()
+        );
+        assert_eq!(decoded_dims(&jpeg), (320, 180));
+    }
+
+    #[test]
+    fn encode_jpeg_active_q90_decodes() {
+        let rgba = make_rgba(320, 180);
+        let jpeg = encode_jpeg(&rgba, 320, 180, JPEG_QUALITY_ACTIVE).unwrap();
+        assert_eq!(decoded_dims(&jpeg), (320, 180));
+    }
+
+    #[test]
+    fn encode_jpeg_rejects_bad_length() {
+        let rgba = make_rgba(320, 180);
+        assert!(encode_jpeg(&rgba[..rgba.len() - 1], 320, 180, 70).is_err());
+        assert!(encode_jpeg(&rgba, 321, 180, 70).is_err());
+        assert!(encode_jpeg(&[], 0, 0, 70).is_err());
+    }
+
+    #[test]
+    fn quality_follows_thumbnail_flag() {
+        assert_eq!(jpeg_quality(true), 70);
+        assert_eq!(jpeg_quality(false), 90);
+    }
+
+    #[test]
+    fn decode_scale_small_cell_emits_scaled_jpeg() {
+        let src = encode_jpeg(&make_rgba(1280, 720), 1280, 720, 90).unwrap();
+        let (w, h, out) = decode_scale_jpeg(&src, 1280, 720, 320, 180, 70).unwrap();
+        assert_eq!((w, h), (320, 180));
+        assert_eq!(decoded_dims(&out), (320, 180));
+        assert!(out.len() < 30 * 1024);
+    }
+
+    #[test]
+    fn decode_scale_skips_hero_and_bad_jpeg() {
+        let src = encode_jpeg(&make_rgba(1280, 720), 1280, 720, 90).unwrap();
+        // Maximize hero: no decode-scale, caller passes the camera JPEG through.
+        assert!(decode_scale_jpeg(&src, 1280, 720, 960, 540, 90).is_none());
+        // Undecodable bytes: caller passes them through as before.
+        assert!(decode_scale_jpeg(b"not a jpeg", 1280, 720, 320, 180, 70).is_none());
     }
 }
