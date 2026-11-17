@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn().mockResolvedValue([]),
+  invoke: vi.fn((command: string) => {
+    if (command === "load_vendor_profile") return Promise.resolve(null);
+    return Promise.resolve([]);
+  }),
   Channel: class {},
 }));
 
@@ -11,9 +14,22 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => {}),
 }));
 
+vi.mock("./controller-setup-wizard", () => ({
+  ControllerSetupWizard: ({
+    onComplete,
+  }: {
+    onComplete: (openByteMapper: boolean) => void;
+  }) => (
+    <button type="button" onClick={() => void onComplete(false)}>
+      Finish setup without Byte Map
+    </button>
+  ),
+}));
+
 import { ControllerRemapDialog } from "./controller-remap-dialog";
 import { useUiStore } from "../../stores/ui-store";
 import { useControllerStore } from "../../stores/controller-store";
+import type { ControllerInfo } from "../../lib/constants";
 
 function zeroAxisValues() {
   return {
@@ -37,6 +53,68 @@ function openNewProfile() {
   fireEvent.click(screen.getByRole("button", { name: "New" }));
 }
 
+const AXIS_LABELS = [
+  "Pan axis",
+  "Tilt axis",
+  "Pan/Tilt Speed axis",
+  "Zoom axis",
+  "Zoom Speed axis",
+];
+
+function openConfigSections() {
+  if (!screen.queryByRole("combobox", { name: "Pan axis" })) {
+    fireEvent.click(screen.getByRole("button", { name: "Pan/Tilt Configuration" }));
+  }
+  if (!screen.queryByRole("combobox", { name: "Zoom axis" })) {
+    fireEvent.click(screen.getByRole("button", { name: "Zoom Configuration" }));
+  }
+}
+
+function expectAllAxesEmpty() {
+  for (const name of AXIS_LABELS) {
+    const select = screen.getByRole("combobox", { name }) as HTMLSelectElement;
+    expect(select.value).toBe("");
+    expect(select.selectedOptions[0]?.textContent).toBe("—");
+  }
+}
+
+// The axis list is vendor-driven, so it is empty without a vendor profile.
+// Inject the target option so fireEvent.change can actually select it, then
+// let React's onChange update profile.<axis>.
+function chooseAxis(name: string, value: string) {
+  const select = screen.getByRole("combobox", { name }) as HTMLSelectElement;
+  const option = document.createElement("option");
+  option.value = value;
+  option.textContent = value;
+  select.appendChild(option);
+  fireEvent.change(select, { target: { value } });
+}
+
+function makeController(): ControllerInfo {
+  return {
+    id: "054C:09CC:test",
+    display_name: "Test Controller",
+    controller_type: "gamepad",
+    available_axes: ["left_x"],
+    button_count: 2,
+    axes: [
+      {
+        name: "left_x",
+        usage_page: 1,
+        usage: 0x30,
+        link_collection: 0,
+        report_id: 1,
+        logical_min: 0,
+        logical_max: 255,
+        bit_size: 8,
+        byte_offset: 1,
+      },
+    ],
+    has_vendor_profile: false,
+    button_byte_offsets: [7, 8, 9],
+  };
+}
+
 afterEach(() => {
   cleanup();
   useUiStore.getState().closeRemapDialog();
@@ -47,6 +125,48 @@ afterEach(() => {
     profiles: [],
   });
   vi.clearAllMocks();
+});
+
+describe("ControllerRemapDialog default axes", () => {
+  it("new profile axis selects show —", () => {
+    openNewProfile();
+    openConfigSections();
+    expectAllAxesEmpty();
+  });
+
+  it("New clears previously chosen axes back to —", () => {
+    openNewProfile();
+    fireEvent.click(screen.getByRole("button", { name: "Pan/Tilt Configuration" }));
+
+    chooseAxis("Pan axis", "LEFT_X");
+    const panSelect = screen.getByRole("combobox", { name: "Pan axis" }) as HTMLSelectElement;
+    expect(panSelect.value).toBe("LEFT_X");
+
+    fireEvent.click(screen.getByRole("button", { name: "New" }));
+    openConfigSections();
+    expectAllAxesEmpty();
+  });
+
+  it("finishing the setup wizard without a byte map resets axes to —", async () => {
+    useControllerStore.setState({ controllers: [makeController()] });
+
+    useUiStore.getState().openRemapDialog();
+    render(<ControllerRemapDialog />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Quick Setup" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Finish setup without Byte Map" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Finish setup without Byte Map" }),
+      ).toBeNull(),
+    );
+
+    openConfigSections();
+    expectAllAxesEmpty();
+  });
 });
 
 describe("ControllerRemapDialog tilt defaults and preview", () => {
@@ -70,6 +190,7 @@ describe("ControllerRemapDialog tilt defaults and preview", () => {
 
     openNewProfile();
     fireEvent.click(screen.getByRole("button", { name: "Pan/Tilt Configuration" }));
+    chooseAxis("Tilt axis", "LEFT_Y");
 
     const [, tiltInvert] = screen.getAllByRole("checkbox");
     if ("checked" in tiltInvert && tiltInvert.checked === true) {
@@ -101,6 +222,7 @@ describe("ControllerRemapDialog tilt defaults and preview", () => {
 
     openNewProfile();
     fireEvent.click(screen.getByRole("button", { name: "Pan/Tilt Configuration" }));
+    chooseAxis("Tilt axis", "LEFT_Y");
 
     const [, tiltInvert] = screen.getAllByRole("checkbox");
     expect(tiltInvert).toHaveProperty("checked", false);
@@ -129,6 +251,7 @@ describe("ControllerRemapDialog tilt defaults and preview", () => {
 
     openNewProfile();
     fireEvent.click(screen.getByRole("button", { name: "Pan/Tilt Configuration" }));
+    chooseAxis("Tilt axis", "LEFT_Y");
 
     expect(screen.getByText(/T -1\.00/)).toBeTruthy();
     expect(screen.getByTitle("Tilt: -1.000")).toBeTruthy();
@@ -146,6 +269,7 @@ describe("ControllerRemapDialog tilt defaults and preview", () => {
 
     openNewProfile();
     fireEvent.click(screen.getByRole("button", { name: "Pan/Tilt Configuration" }));
+    chooseAxis("Tilt axis", "LEFT_Y");
 
     expect(screen.getByText(/T \+1\.00/)).toBeTruthy();
     expect(screen.getByTitle("Tilt: 1.000")).toBeTruthy();
