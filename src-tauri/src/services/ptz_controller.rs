@@ -806,7 +806,7 @@ mod tests {
         };
         let unclamped =
             crate::services::curve_engine::apply_curve(0.5, CurveType::Bezier, bezier.clone());
-        assert!(unclamped > 1.0 || unclamped < 0.0, "unclamped={unclamped}");
+        assert!(!(0.0..=1.0).contains(&unclamped), "unclamped={unclamped}");
         let expected = unclamped.clamp(0.0, 1.0);
 
         let m = resolve_speed_mult(
