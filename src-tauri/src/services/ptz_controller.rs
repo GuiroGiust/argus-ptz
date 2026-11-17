@@ -132,6 +132,9 @@ fn lookup_rest(rests: &HashMap<String, f64>, axis_name: &str) -> f64 {
 /// 1. `default_mult` — Main Cameras Speed slider (or 0.5 fallback)
 /// 2. Controller speed axis — only when press is **above** dead zone (replaces default, does not multiply)
 ///
+/// When the controller speed axis is in use and press is above the dead zone, the returned
+/// mult is the clamped curve of press. Otherwise it is `default_mult`.
+///
 /// Then scaled by camera config only: `mult * camera_default_speed`.
 fn resolve_speed_mult(
     speed_axis: &str,
@@ -139,6 +142,8 @@ fn resolve_speed_mult(
     rests: &HashMap<String, f64>,
     dead_zone: f64,
     default_mult: f64,
+    curve: CurveType,
+    bezier: &BezierParams,
 ) -> f64 {
     let default_mult = default_mult.clamp(0.05, 1.0);
     if speed_axis.is_empty() {
@@ -149,7 +154,7 @@ fn resolve_speed_mult(
     if press <= dead_zone {
         default_mult
     } else {
-        press.clamp(0.0, 1.0)
+        crate::services::curve_engine::apply_curve(press, curve, bezier.clone()).clamp(0.0, 1.0)
     }
 }
 
@@ -166,6 +171,8 @@ fn derive_speed(
         rests,
         profile.pan_tilt_speed_dead_zone,
         ui_default_mult,
+        profile.pan_tilt_speed_curve,
+        &profile.pan_tilt_speed_bezier,
     );
     (mult * camera_default_speed.clamp(0.0, 1.0)).clamp(0.0, 1.0)
 }
@@ -183,6 +190,8 @@ fn derive_zoom_speed(
         rests,
         profile.zoom_speed_dead_zone,
         ui_default_mult,
+        profile.zoom_speed_curve,
+        &profile.zoom_speed_bezier,
     );
     (mult * camera_default_speed.clamp(0.0, 1.0)).clamp(0.0, 1.0)
 }
@@ -568,15 +577,47 @@ mod tests {
     fn speed_mult_default_or_controller_not_both() {
         let rests = HashMap::new();
         // Idle trigger (rest -1, raw -1) → default mult only
-        let m = resolve_speed_mult("lt", -1.0, &rests, 0.05, 0.5);
+        let m = resolve_speed_mult(
+            "lt",
+            -1.0,
+            &rests,
+            0.05,
+            0.5,
+            CurveType::Linear,
+            &BezierParams::default(),
+        );
         assert!((m - 0.5).abs() < 1e-9);
-        let m2 = resolve_speed_mult("lt", -1.0, &rests, 0.05, 0.75);
+        let m2 = resolve_speed_mult(
+            "lt",
+            -1.0,
+            &rests,
+            0.05,
+            0.75,
+            CurveType::Linear,
+            &BezierParams::default(),
+        );
         assert!((m2 - 0.75).abs() < 1e-9);
         // Full press → controller value, not default * press
-        let m3 = resolve_speed_mult("lt", 1.0, &rests, 0.05, 0.5);
+        let m3 = resolve_speed_mult(
+            "lt",
+            1.0,
+            &rests,
+            0.05,
+            0.5,
+            CurveType::Linear,
+            &BezierParams::default(),
+        );
         assert!((m3 - 1.0).abs() < 1e-9);
         // Unmapped axis → default only
-        let m4 = resolve_speed_mult("", 1.0, &rests, 0.05, 0.4);
+        let m4 = resolve_speed_mult(
+            "",
+            1.0,
+            &rests,
+            0.05,
+            0.4,
+            CurveType::Linear,
+            &BezierParams::default(),
+        );
         assert!((m4 - 0.4).abs() < 1e-9);
     }
 
@@ -584,7 +625,15 @@ mod tests {
     fn stick_center_rest_uses_default() {
         let rests = HashMap::new();
         // Stick rest at 0 → press 0 → default
-        let m = resolve_speed_mult("left_x", 0.0, &rests, 0.05, 0.5);
+        let m = resolve_speed_mult(
+            "left_x",
+            0.0,
+            &rests,
+            0.05,
+            0.5,
+            CurveType::Linear,
+            &BezierParams::default(),
+        );
         assert!((m - 0.5).abs() < 1e-9);
     }
 
@@ -592,5 +641,235 @@ mod tests {
     fn default_rest_heuristic() {
         assert!((default_rest_for_axis_name("lt") - (-1.0)).abs() < 1e-9);
         assert!((default_rest_for_axis_name("left_x") - 0.0).abs() < 1e-9);
+    }
+
+    fn non_identity_bezier() -> BezierParams {
+        BezierParams {
+            x1: 0.25,
+            y1: 0.05,
+            x2: 0.75,
+            y2: 0.6,
+        }
+    }
+
+    fn curve_oracle(press: f64, curve: CurveType, bezier: &BezierParams) -> f64 {
+        crate::services::curve_engine::apply_curve(press, curve, bezier.clone()).clamp(0.0, 1.0)
+    }
+
+    #[test]
+    fn speed_curve_linear_matches_today() {
+        let rests = HashMap::new();
+        let bezier = BezierParams::default();
+        let m0 = resolve_speed_mult(
+            "left_x",
+            0.0,
+            &rests,
+            0.0,
+            0.4,
+            CurveType::Linear,
+            &bezier,
+        );
+        assert!((m0 - 0.4).abs() < 1e-9, "press 0 falls back to default");
+        let m_half = resolve_speed_mult(
+            "left_x",
+            0.5,
+            &rests,
+            0.0,
+            0.4,
+            CurveType::Linear,
+            &bezier,
+        );
+        assert!((m_half - 0.5).abs() < 1e-9);
+        let m_one = resolve_speed_mult(
+            "left_x",
+            1.0,
+            &rests,
+            0.0,
+            0.4,
+            CurveType::Linear,
+            &bezier,
+        );
+        assert!((m_one - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn speed_curve_exponential() {
+        let rests = HashMap::new();
+        let bezier = BezierParams::default();
+        let m0 = resolve_speed_mult(
+            "left_x",
+            0.0,
+            &rests,
+            0.0,
+            0.4,
+            CurveType::Exponential,
+            &bezier,
+        );
+        assert!((m0 - 0.4).abs() < 1e-9, "press 0 falls back to default");
+
+        let expected_half = curve_oracle(0.5, CurveType::Exponential, &bezier);
+        assert!((expected_half - 0.5).abs() > 1e-9);
+        let m_half = resolve_speed_mult(
+            "left_x",
+            0.5,
+            &rests,
+            0.0,
+            0.4,
+            CurveType::Exponential,
+            &bezier,
+        );
+        assert!((m_half - expected_half).abs() < 1e-9);
+
+        let expected_one = curve_oracle(1.0, CurveType::Exponential, &bezier);
+        let m_one = resolve_speed_mult(
+            "left_x",
+            1.0,
+            &rests,
+            0.0,
+            0.4,
+            CurveType::Exponential,
+            &bezier,
+        );
+        assert!((m_one - expected_one).abs() < 1e-9);
+    }
+
+    #[test]
+    fn speed_curve_bezier() {
+        let rests = HashMap::new();
+        let bezier = non_identity_bezier();
+        let m0 = resolve_speed_mult(
+            "left_x",
+            0.0,
+            &rests,
+            0.0,
+            0.4,
+            CurveType::Bezier,
+            &bezier,
+        );
+        assert!((m0 - 0.4).abs() < 1e-9, "press 0 falls back to default");
+
+        let expected_half = curve_oracle(0.5, CurveType::Bezier, &bezier);
+        assert!((expected_half - 0.5).abs() > 1e-9);
+        let m_half = resolve_speed_mult(
+            "left_x",
+            0.5,
+            &rests,
+            0.0,
+            0.4,
+            CurveType::Bezier,
+            &bezier,
+        );
+        assert!((m_half - expected_half).abs() < 1e-9);
+
+        let expected_one = curve_oracle(1.0, CurveType::Bezier, &bezier);
+        let m_one = resolve_speed_mult(
+            "left_x",
+            1.0,
+            &rests,
+            0.0,
+            0.4,
+            CurveType::Bezier,
+            &bezier,
+        );
+        assert!((m_one - expected_one).abs() < 1e-9);
+    }
+
+    #[test]
+    fn speed_curve_dead_zone_boundary() {
+        let rests = HashMap::new();
+        let bezier = non_identity_bezier();
+        for curve in [
+            CurveType::Linear,
+            CurveType::Exponential,
+            CurveType::Bezier,
+        ] {
+            let at_boundary =
+                resolve_speed_mult("left_x", 0.05, &rests, 0.05, 0.4, curve, &bezier);
+            assert!(
+                (at_boundary - 0.4).abs() < 1e-9,
+                "curve {curve:?} at dead-zone boundary must fall back to default"
+            );
+
+            let expected = curve_oracle(0.5, curve, &bezier);
+            let above = resolve_speed_mult("left_x", 0.5, &rests, 0.05, 0.4, curve, &bezier);
+            assert!(
+                (above - expected).abs() < 1e-9,
+                "curve {curve:?} above dead zone uses curve output"
+            );
+            assert!((above - 0.4).abs() > 1e-9);
+        }
+    }
+
+    #[test]
+    fn speed_curve_output_clamped_to_unit_range() {
+        let rests = HashMap::new();
+        // y2 outside [0, 1] pushes the unclamped curve above 1; monotonicity only checks x.
+        let bezier = BezierParams {
+            x1: 0.25,
+            y1: 0.0,
+            x2: 0.75,
+            y2: 3.0,
+        };
+        let unclamped =
+            crate::services::curve_engine::apply_curve(0.5, CurveType::Bezier, bezier.clone());
+        assert!(unclamped > 1.0 || unclamped < 0.0, "unclamped={unclamped}");
+        let expected = unclamped.clamp(0.0, 1.0);
+
+        let m = resolve_speed_mult(
+            "left_x",
+            0.5,
+            &rests,
+            0.0,
+            0.4,
+            CurveType::Bezier,
+            &bezier,
+        );
+        assert!((0.0..=1.0).contains(&m));
+        assert!((m - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn derive_speed_uses_pan_tilt_curve() {
+        let profile = ControllerProfile {
+            pan_tilt_speed_axis: "left_x".to_string(),
+            pan_tilt_speed_curve: CurveType::Exponential,
+            zoom_speed_axis: "left_x".to_string(),
+            zoom_speed_curve: CurveType::Bezier,
+            zoom_speed_bezier: non_identity_bezier(),
+            ..Default::default()
+        };
+        let joystick = JoystickValues {
+            pan_speed: 0.5,
+            zoom_speed: 0.5,
+            ..Default::default()
+        };
+        let rests = HashMap::new();
+
+        let expected = curve_oracle(0.5, CurveType::Exponential, &BezierParams::default());
+        let m = derive_speed(&profile, &joystick, 1.0, &rests, 0.4);
+        assert!((m - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn derive_zoom_speed_uses_zoom_curve() {
+        let bezier = non_identity_bezier();
+        let profile = ControllerProfile {
+            pan_tilt_speed_axis: "left_x".to_string(),
+            pan_tilt_speed_curve: CurveType::Exponential,
+            zoom_speed_axis: "left_x".to_string(),
+            zoom_speed_curve: CurveType::Bezier,
+            zoom_speed_bezier: bezier.clone(),
+            ..Default::default()
+        };
+        let joystick = JoystickValues {
+            pan_speed: 0.5,
+            zoom_speed: 0.5,
+            ..Default::default()
+        };
+        let rests = HashMap::new();
+
+        let expected = curve_oracle(0.5, CurveType::Bezier, &bezier);
+        let m = derive_zoom_speed(&profile, &joystick, 1.0, &rests, 0.4);
+        assert!((m - expected).abs() < 1e-9);
     }
 }
