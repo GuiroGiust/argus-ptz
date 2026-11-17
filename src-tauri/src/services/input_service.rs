@@ -986,18 +986,26 @@ mod tests {
 
     use crate::services::ptz_controller::controller_tilt;
 
-    const DS4_V2_JSON: &str = include_str!("../../controller-profiles/054C_09CC.json");
-
     fn default_tilt_profile() -> ControllerProfile {
         ControllerProfile { tilt_axis: "LEFT_Y".into(), ..ControllerProfile::default() }
     }
 
     fn ds4_v2_mappings(left_y_inverted: bool) -> VendorMappings {
-        let mut v: serde_json::Value = serde_json::from_str(DS4_V2_JSON).unwrap();
-        if left_y_inverted {
-            v["axes"]["left_y"]["inverted"] = serde_json::json!(true);
-        }
-        let vp: VendorProfile = serde_json::from_value(v).unwrap();
+        let vp: VendorProfile = serde_json::from_value(serde_json::json!({
+            "name": "PS4 DualShock 4 v2",
+            "report_id": 17,
+            "axes": {
+                "left_y": {
+                    "offset": 4,
+                    "logical_min": 0,
+                    "logical_max": 255,
+                    "mapping_type": "axis",
+                    "inverted": left_y_inverted,
+                    "bit_size": 8
+                }
+            }
+        }))
+        .unwrap();
         VendorMappings::from_profile(Some(&vp))
     }
 
@@ -1030,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn bundled_ds4_byte_map_stick_up_is_positive_tilt() {
+    fn vendor_byte_map_stick_up_is_positive_tilt() {
         let p = default_tilt_profile();
         let vm = ds4_v2_mappings(false);
         assert!(!vm.axis_inverted("LEFT_Y"));

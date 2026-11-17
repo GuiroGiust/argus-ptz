@@ -28,20 +28,12 @@ const HID_USAGE_AXES: &[(u16, &str)] = &[
 
 const HAT_SWITCH_USAGE: u16 = 0x39;
 
-/// Bundled controller profile JSON embedded at compile time.
-/// Files on disk use underscore (`VID_PID.json`); map keys stay `VID:PID`.
-pub const BUNDLED_PROFILES: &[(&str, &str)] = &[
-    ("054C:05C4", include_str!("../../controller-profiles/054C_05C4.json")),
-    ("054C:09CC", include_str!("../../controller-profiles/054C_09CC.json")),
-];
-
-/// Load all vendor profiles from a directory of JSON files (named `VID_PID.json`),
-/// falling back to embedded profiles if the directory is missing or empty.
+/// Load all vendor profiles from a directory of JSON files (named `VID_PID.json`).
 /// Returns map keyed by `{VID}:{PID}` (underscores in the filename become colons).
+/// Returns an empty map if the directory is missing, unreadable, or has no profiles.
 pub fn load_vendor_profiles(dir: &Path) -> HashMap<String, VendorProfile> {
-    // Try loading from directory first (user-editable)
+    let mut profiles: HashMap<String, VendorProfile> = HashMap::new();
     if let Ok(read_dir) = fs::read_dir(dir) {
-        let mut profiles: HashMap<String, VendorProfile> = HashMap::new();
         for entry in read_dir.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -67,26 +59,12 @@ pub fn load_vendor_profiles(dir: &Path) -> HashMap<String, VendorProfile> {
                 }
             }
         }
-        if !profiles.is_empty() {
-            tracing::debug!("load_vendor_profiles: loaded {} profile(s) from '{}'", profiles.len(), dir.display());
-            return profiles;
-        }
     }
-
-    // Fall back to embedded profiles
-    let mut profiles: HashMap<String, VendorProfile> = HashMap::new();
-    for (key, json) in BUNDLED_PROFILES {
-        match serde_json::from_str::<VendorProfile>(json) {
-            Ok(profile) => {
-                tracing::info!("load_vendor_profiles: embedded '{}' [{}]", key, profile.name);
-                profiles.insert(key.to_string(), profile);
-            }
-            Err(e) => {
-                tracing::warn!("load_vendor_profiles: failed to parse embedded '{}': {}", key, e);
-            }
-        }
-    }
-    tracing::info!("load_vendor_profiles: using {} embedded profile(s)", profiles.len());
+    tracing::debug!(
+        "load_vendor_profiles: loaded {} profile(s) from '{}'",
+        profiles.len(),
+        dir.display()
+    );
     profiles
 }
 
