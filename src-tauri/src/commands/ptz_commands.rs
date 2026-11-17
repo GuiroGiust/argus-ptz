@@ -1,7 +1,8 @@
 use tauri::State;
 use uuid::Uuid;
 
-use crate::models::{AppError, AppErrorDto, CameraProtocol, PtzPose};
+use crate::models::{AppError, AppErrorDto, CameraProtocol, CameraSource, PtzPose};
+use crate::services::CameraManager;
 use crate::state::{AppState, ManualPtzOverride};
 
 type CmdResult<T> = Result<T, AppErrorDto>;
@@ -345,19 +346,126 @@ pub async fn import_cameras(
     state: State<'_, AppState>,
     json: String,
 ) -> CmdResult<usize> {
-    let sources: Vec<crate::models::CameraSource> = serde_json::from_str(&json)
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+    import_cameras_json(&mut mgr, &json)
+}
+
+fn import_cameras_json(mgr: &mut CameraManager, json: &str) -> CmdResult<usize> {
+    let sources: Vec<CameraSource> = serde_json::from_str(json)
         .map_err(|e| AppError::Internal(format!("Failed to parse: {e}")).to_dto())?;
 
-    let count = sources.len();
-    {
-        let mut mgr = state
-            .camera_manager
-            .write()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-        for source in sources {
-            let _ = mgr.add_camera(source);
+    let mut added_count = 0;
+    for source in sources {
+        let id = source.id;
+        match mgr.add_camera(source) {
+            Ok(()) => added_count += 1,
+            Err(err) => {
+                tracing::warn!(id = %id, reason = %err, "Skipped camera source during import");
+            }
         }
     }
 
-    Ok(count)
+    Ok(added_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{
+        CameraConnectionStatus, ControlConnectionSettings, UvcSettings, VideoConnectionSettings,
+    };
+
+    fn create_test_source(name: &str) -> CameraSource {
+        CameraSource {
+            id: Uuid::new_v4(),
+            source_name: name.to_string(),
+            video: VideoConnectionSettings::default(),
+            control: ControlConnectionSettings::default(),
+            uvc: UvcSettings::default(),
+            presets: Vec::new(),
+            preset_offset: (0.0, 0.0, 0.0),
+            status: CameraConnectionStatus::Disconnected,
+            is_active: false,
+        }
+    }
+
+    fn create_manager() -> (CameraManager, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let manager =
+            CameraManager::load(dir.path().to_path_buf()).expect("Failed to load manager");
+        (manager, dir)
+    }
+
+    fn to_json(sources: &[CameraSource]) -> String {
+        serde_json::to_string(sources).expect("Failed to serialize sources")
+    }
+
+    #[test]
+    fn test_import_two_distinct_sources() {
+        let (mut mgr, _dir) = create_manager();
+        let a = create_test_source("Camera A");
+        let b = create_test_source("Camera B");
+        let (a_id, b_id) = (a.id, b.id);
+        let json = to_json(&[a, b]);
+
+        assert_eq!(import_cameras_json(&mut mgr, &json).unwrap(), 2);
+        assert_eq!(mgr.camera_count(), 2);
+        assert!(mgr.get_camera(&a_id).is_some());
+        assert!(mgr.get_camera(&b_id).is_some());
+    }
+
+    #[test]
+    fn test_reimport_already_present_returns_zero() {
+        let (mut mgr, _dir) = create_manager();
+        let a = create_test_source("Camera A");
+        let b = create_test_source("Camera B");
+        let json = to_json(&[a, b]);
+
+        assert_eq!(import_cameras_json(&mut mgr, &json).unwrap(), 2);
+        assert_eq!(mgr.camera_count(), 2);
+
+        assert_eq!(import_cameras_json(&mut mgr, &json).unwrap(), 0);
+        assert_eq!(mgr.camera_count(), 2);
+    }
+
+    #[test]
+    fn test_mixed_import_counts_only_new_sources() {
+        let (mut mgr, _dir) = create_manager();
+        let a = create_test_source("Camera A");
+        let b = create_test_source("Camera B");
+        let (a_id, b_id) = (a.id, b.id);
+        mgr.add_camera(a).unwrap();
+
+        let json = to_json(&[
+            CameraSource {
+                id: a_id,
+                ..create_test_source("Camera A")
+            },
+            b,
+        ]);
+
+        assert_eq!(import_cameras_json(&mut mgr, &json).unwrap(), 1);
+        assert_eq!(mgr.camera_count(), 2);
+        assert!(mgr.get_camera(&b_id).is_some());
+    }
+
+    #[test]
+    fn test_parse_errors_do_not_mutate_manager() {
+        let (mut mgr, _dir) = create_manager();
+        mgr.add_camera(create_test_source("Existing")).unwrap();
+        assert_eq!(mgr.camera_count(), 1);
+
+        for json in ["not json", "{}", "123"] {
+            let err = import_cameras_json(&mut mgr, json).expect_err("expected parse error");
+            assert!(
+                err.message.contains("Failed to parse"),
+                "unexpected message: {}",
+                err.message
+            );
+            assert_eq!(mgr.camera_count(), 1);
+        }
+    }
 }
