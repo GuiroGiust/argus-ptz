@@ -111,9 +111,10 @@ pub fn run() {
 
     // Quiet high-volume HID discovery logs during cold start (use RUST_LOG=debug to see them).
     // File logs go to ~/.argus/logs (injected home), not the Tauri app log dir.
-    match crate::logging::init_logging(&crate::logging::user_home_dir()) {
-        Ok(guard) => crate::logging::install_guard(guard),
-        Err(e) => eprintln!("failed to initialize file logging: {e}"),
+    // File logs go to ~/.argus/logs (injected home), not the Tauri app log dir.
+    // Falls back to console-only if that dir can't be opened.
+    if let Some(guard) = crate::logging::init_logging(&crate::logging::user_home_dir()) {
+        crate::logging::install_guard(guard);
     }
 
     startup::log_milestone("tracing_ready");
