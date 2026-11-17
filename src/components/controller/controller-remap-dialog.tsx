@@ -131,11 +131,11 @@ function defaultProfile(): DialogProfile {
     panBezier: DEFAULT_BEZIER,
     tiltBezier: DEFAULT_BEZIER,
     zoomBezier: DEFAULT_BEZIER,
-    panAxis: "LEFT_X",
-    tiltAxis: "LEFT_Y",
-    zoomAxis: "Z_AXIS",
-    panTiltSpeedAxis: "LEFT_STICK",
-    zoomSpeedAxis: "Z_AXIS",
+    panAxis: "",
+    tiltAxis: "",
+    zoomAxis: "",
+    panTiltSpeedAxis: "",
+    zoomSpeedAxis: "",
     invertPan: false,
     invertTilt: false,
     invertZoom: false,
@@ -1456,11 +1456,13 @@ function AxisRow({
     <div className="flex items-center gap-3">
       <span className="w-12 text-sm text-content-primary font-medium shrink-0">{label}</span>
       <select
-        value={options.includes(axis) ? axis : (options[0] ?? axis)}
+        value={axis === "" || options.includes(axis) ? axis : (options[0] ?? axis)}
         onChange={(e) => onAxisChange(e.target.value)}
         disabled={d}
+        aria-label={`${label} axis`}
         className="flex-1 bg-surface-secondary border border-border rounded-md px-2.5 py-1.5 text-sm text-content-primary outline-none focus:border-accent transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
       >
+        <option value="">—</option>
         {options.map((o) => (
           <option key={o} value={o}>
             {o}
