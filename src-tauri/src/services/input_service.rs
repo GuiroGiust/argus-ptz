@@ -744,10 +744,10 @@ impl InputService {
     }
 
     pub fn is_running(&self) -> bool {
-        let flags = self.started.load(Ordering::SeqCst) || self.running.load(Ordering::SeqCst);
+        let running = self.started.load(Ordering::SeqCst) || self.running.load(Ordering::SeqCst);
         #[cfg(target_os = "windows")]
         {
-            flags
+            running
                 || self
                     .raw_poller
                     .lock()
@@ -756,7 +756,9 @@ impl InputService {
                     .unwrap_or(false)
         }
         #[cfg(not(target_os = "windows"))]
-        flags
+        {
+            running
+        }
     }
 }
 

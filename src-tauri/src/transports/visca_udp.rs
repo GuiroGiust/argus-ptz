@@ -31,10 +31,11 @@ struct AckProbe {
 }
 
 /// True if `payload` holds a VISCA ACK (`z0 4y FF`), completion (`z0 5y FF`) or error (`z0 6y ..`).
+/// `z` is the camera address + 8 (`9`..=`F`); `80` would be the controller itself.
 fn is_visca_reply(payload: &[u8]) -> bool {
     payload
         .windows(2)
-        .any(|w| w[0] & 0x8F == 0x80 && matches!(w[1] >> 4, 4..=6))
+        .any(|w| (0x90..=0xF0).contains(&w[0]) && w[0] & 0x0F == 0 && matches!(w[1] >> 4, 4..=6))
 }
 
 /// Sony VISCA-over-IP command payload type.
@@ -187,20 +188,24 @@ impl ViscaUdpTransport {
         Ok(())
     }
 
-    /// Receive one VISCA reply (8-byte frame or raw `9x .. FF`). Timeout and rejected datagrams soft-fail.
+    /// Receive one VISCA reply (8-byte frame or raw `9x .. FF`) within `timeout_ms`.
+    /// Rejected datagrams (junk, truncated, control) are skipped; timeout soft-fails.
     async fn recv_visca_payload(&self, timeout_ms: u64) -> TransportResult<Option<Vec<u8>>> {
         let mut buf = vec![0u8; 256];
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(timeout_ms),
-            self.socket.recv(&mut buf),
-        )
-        .await;
-
-        match result {
-            Ok(Ok(n)) if n > 0 => Ok(unframe_visca_ip(&buf[..n]).map(|p| p.to_vec())),
-            Ok(Ok(_)) => Ok(None),
-            Ok(Err(e)) => Err(AppError::UdpError(format!("VISCA UDP recv failed: {e}"))),
-            Err(_) => Ok(None), // timeout
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, self.socket.recv(&mut buf)).await {
+                Ok(Ok(n)) => {
+                    if let Some(payload) = unframe_visca_ip(&buf[..n]) {
+                        return Ok(Some(payload.to_vec()));
+                    }
+                }
+                Ok(Err(e)) => {
+                    return Err(AppError::UdpError(format!("VISCA UDP recv failed: {e}")))
+                }
+                Err(_) => return Ok(None), // timeout
+            }
         }
     }
 
@@ -524,6 +529,30 @@ mod tests {
         assert!(is_visca_reply(&[0x90, 0x60, 0x02, 0xFF]));
         assert!(!is_visca_reply(&[0x81, 0x01, 0x06, 0x01, 0xFF]));
         assert!(!is_visca_reply(&[]));
+        assert!(
+            !is_visca_reply(&[0x80, 0x41, 0xFF]),
+            "0x80 is the controller"
+        );
+        assert!(!is_visca_reply(&[0x80, 0x51, 0xFF]));
+        assert!(is_visca_reply(&[0xF0, 0x41, 0xFF]));
+    }
+
+    #[tokio::test]
+    async fn recv_skips_rejected_datagrams_until_reply() {
+        let (transport, listener) = setup().await;
+        let me = transport.socket.local_addr().expect("transport addr");
+        listener
+            .send_to(&[0x00, 0x11, 0x22], me)
+            .await
+            .expect("junk");
+        let mut truncated = frame_visca_ip(VISCA_IP_REPLY, 1, &[0x90, 0x41, 0xFF]);
+        truncated.pop();
+        listener.send_to(&truncated, me).await.expect("truncated");
+        let reply = frame_visca_ip(VISCA_IP_REPLY, 2, &[0x90, 0x51, 0xFF]);
+        listener.send_to(&reply, me).await.expect("reply");
+        let got = transport.recv_visca_payload(500).await.expect("recv");
+        assert_eq!(got.as_deref(), Some([0x90, 0x51, 0xFF].as_slice()));
+        assert_eq!(transport.recv_visca_payload(20).await.expect("recv"), None);
     }
 
     #[tokio::test]
