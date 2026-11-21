@@ -44,6 +44,7 @@ fn is_visca_ip_payload_type(first: u8, second: u8) -> bool {
 }
 
 /// ACK (`z0 4y FF`), completion (`z0 5y FF`), or error (`z0 6y … FF`).
+/// `z` is the camera address + 8 (`9`..=`F`); `80` would be the controller itself.
 fn is_visca_reply_payload(payload: &[u8]) -> bool {
     let Some((&addr, rest)) = payload.split_first() else {
         return false;
@@ -55,7 +56,8 @@ fn is_visca_reply_payload(payload: &[u8]) -> bool {
         return false;
     };
     terminator == 0xFF
-        && addr & 0x8F == 0x80
+        && (0x90..=0xF0).contains(&addr)
+        && addr & 0x0F == 0
         && matches!(kind >> 4, 4..=6)
         && body.iter().all(|byte| *byte < 0x80)
 }
@@ -433,6 +435,15 @@ mod tests {
         assert!(parse_at(&junk, "192.0.2.20").is_none());
         let buried = visca_over_ip_packet(0x0111, 1, &[0x00, 0x90, 0x41, 0xFF]);
         assert!(parse_at(&buried, "192.0.2.20").is_none());
+    }
+
+    #[test]
+    fn discovery_parse_rejects_controller_source_address() {
+        assert!(parse_at(&[0x80, 0x41, 0xFF], "192.0.2.20").is_none());
+        assert!(parse_at(&[0x80, 0x50, 0x00, 0xFF], "192.0.2.20").is_none());
+        let framed = visca_over_ip_packet(0x0111, 1, &[0x80, 0x51, 0xFF]);
+        assert!(parse_at(&framed, "192.0.2.20").is_none());
+        assert_camera(&[0xF0, 0x51, 0xFF]);
     }
 
     #[test]
