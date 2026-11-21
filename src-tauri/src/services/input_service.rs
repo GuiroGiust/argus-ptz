@@ -744,21 +744,19 @@ impl InputService {
     }
 
     pub fn is_running(&self) -> bool {
-        if self.started.load(Ordering::SeqCst) || self.running.load(Ordering::SeqCst) {
-            return true;
-        }
+        let flags = self.started.load(Ordering::SeqCst) || self.running.load(Ordering::SeqCst);
         #[cfg(target_os = "windows")]
         {
-            self.raw_poller
-                .lock()
-                .ok()
-                .map(|g| g.is_some())
-                .unwrap_or(false)
+            flags
+                || self
+                    .raw_poller
+                    .lock()
+                    .ok()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false)
         }
         #[cfg(not(target_os = "windows"))]
-        {
-            false
-        }
+        flags
     }
 }
 

@@ -21,7 +21,7 @@ function send(payload, rinfo) {
 }
 
 server.on("message", (msg, rinfo) => {
-  const payload = msg[0] === 0x01 && msg.length > 4 ? msg.slice(4) : msg;
+  const payload = msg[0] === 0x01 && msg.length >= 8 ? msg.slice(8) : msg;
 
   const hex = Array.from(payload)
     .map((b) => b.toString(16).padStart(2, "0"))
