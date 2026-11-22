@@ -203,13 +203,13 @@ Cross-check vs `SPECIFICATION-TAURI.md`. Core stories are done; open items below
 |------|-------------------|----------|-----------|
 | `CameraProtocol::None` | Enum in code + config | Implemented | — |
 | `test_control_connection` | Shared with `connect_camera` | Implemented | — |
-| Import / export cameras | Dialog “import/export” (§7.4) | Backend only; no config UI | Optional UX backlog |
+| Import / export cameras | Dialog “import/export” (§7.4) | Backend only; no config UI. Import returns the count of cameras actually added; sources whose id already exists are skipped with a warning (#28, `243dde6`; `import_cameras_json` in `src-tauri/src/commands/ptz_commands.rs` l356–372, test l435) | Optional UX backlog |
 | OBSBOT manual Kelvin WB + AI/tracking UI | Feature matrix | **US-003-7 implemented** (Kelvin + AI/tracking/lock) | Optional HW smoke |
 | OBSBOT live position query | Historical stretch idea | **Rejected** (slow + noisy) | Software pose only |
 | **USB/UVC control transport** | Spec DONE | **Implemented** (Windows) | US-003-6 |
 | NDI control transport | Spec STUB | Not implemented | Future (not US-003-6) |
 | UVC control + video shared session | Design S2 | Deferred | Optional if dual-open blocks live PTZ |
-| Auto-reconnect 5s | Reliability NFR | Not verified as EPIC-003 | Ops polish |
+| Auto-reconnect 5s | Reliability NFR | Wired: loop spawned after load, aborted on close | — |
 
 ---
 
