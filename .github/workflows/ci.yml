@@ -53,10 +53,10 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm test
 
-  # Mock-camera smoke. Push is limited to main (and, briefly, task/E2E-CI) so other
-  # branch pushes do not spend the runner minutes. Pull requests into main still run it.
+  # Mock-camera smoke. Push is limited to main so other branch pushes do not spend
+  # the runner minutes. Pull requests into main still run it.
   e2e-mock:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/task/E2E-CI'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
