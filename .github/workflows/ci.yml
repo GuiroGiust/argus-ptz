@@ -52,3 +52,61 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm test
+
+  # Mock-camera smoke. Push is limited to main so other branch pushes do not spend
+  # the runner minutes. Pull requests into main still run it.
+  e2e-mock:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # src-tauri/rust-toolchain.toml requests the Windows MSVC target. Override it so
+      # cargo on this job stays on the host toolchain.
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          cache-on-failure: true
+      - name: Restore tauri-driver
+        id: tauri-driver
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/tauri-driver
+          key: tauri-driver-${{ runner.os }}-${{ runner.arch }}-locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Apt, tauri-driver, npm (scripts/e2e/setup-box.sh)
+        run: bash scripts/e2e/setup-box.sh
+      - name: Save tauri-driver
+        if: steps.tauri-driver.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/tauri-driver
+          key: tauri-driver-${{ runner.os }}-${{ runner.arch }}-locked
+      # No desktop session: the portal name is registered and each WebKit window waits
+      # out its startup timeout. Drop the service file so the lookup fails immediately.
+      - name: Skip desktop portal hang
+        run: sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service
+      - name: Build e2e app
+        run: bash scripts/e2e/build.sh
+      - name: Mock smoke
+        run: bash scripts/e2e/run.sh
+        env:
+          E2E_LOGDIR: ${{ github.workspace }}/e2e-logs
+          GDK_BACKEND: x11
+          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+      - name: Upload e2e logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-mock-logs
+          path: e2e-logs
+          if-no-files-found: ignore
