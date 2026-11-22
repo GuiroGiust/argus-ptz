@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+    paths-ignore:
+      - "docs/**"
+      - ".task/**"
+      - "**/*.md"
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - ".task/**"
+      - "**/*.md"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-rust:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain from src-tauri/rust-toolchain.toml
+        shell: bash
+        run: cp src-tauri/rust-toolchain.toml rust-toolchain.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      # App enables no tauri custom-protocol feature, so debug cargo does not embed frontendDist.
+      - name: Clippy
+        working-directory: src-tauri
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        working-directory: src-tauri
+        shell: bash
+        run: cargo test --lib --bins
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test
