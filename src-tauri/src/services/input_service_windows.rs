@@ -1,7 +1,7 @@
 #![cfg(target_os = "windows")]
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -53,77 +53,17 @@ pub fn get_last_used_profile(app_handle: &AppHandle, vid_pid_key: &str) -> Optio
         .or_else(|| mapping.get(vid_pid_key).cloned())
 }
 
-/// Seed bundled controller-profiles into app data dir so users can edit them.
-fn seed_vendor_profiles(app_handle: &AppHandle) -> HashMap<String, VendorProfile> {
-    let profiles_dir = app_handle
+fn load_app_vendor_profiles(app_handle: &AppHandle) -> HashMap<String, VendorProfile> {
+    let Some(dir) = app_handle
         .path()
         .app_data_dir()
         .ok()
-        .map(|d| d.join("controller-profiles"));
-
-    let Some(ref dir) = profiles_dir else {
-        tracing::warn!("seed_vendor_profiles: no app data dir — using embedded profiles");
-        return hid_report_parser::load_vendor_profiles(Path::new(""));
+        .map(|d| d.join("controller-profiles"))
+    else {
+        tracing::warn!("load_app_vendor_profiles: no app data dir");
+        return HashMap::new();
     };
-
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        tracing::warn!("seed_vendor_profiles: create_dir_all failed ({e}) — using embedded profiles");
-        return hid_report_parser::load_vendor_profiles(Path::new(""));
-    }
-
-    // Write each embedded profile as its own JSON file (only if not already present)
-    // so users can edit them.  Use underscore in filename — colon (:) is the
-    // Alternate Data Stream separator on Windows NTFS.
-    for (name, json) in hid_report_parser::BUNDLED_PROFILES {
-        let safe_name = name.replace(':', "_");
-        let target = dir.join(format!("{safe_name}.json"));
-        if target.exists() {
-            continue;
-        }
-        // Prefer migrating a legacy colon-named / ADS copy if present; never delete it.
-        let legacy = dir.join(format!("{name}.json"));
-        let migrated = if legacy.exists() {
-            match std::fs::read(&legacy) {
-                Ok(bytes) => match std::fs::write(&target, &bytes) {
-                    Ok(()) => {
-                        tracing::info!(
-                            "seed_vendor_profiles: migrated legacy '{}' -> '{}'",
-                            name,
-                            safe_name
-                        );
-                        true
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "seed_vendor_profiles: migrate '{}' failed: {e}",
-                            name
-                        );
-                        false
-                    }
-                },
-                Err(e) => {
-                    tracing::warn!(
-                        "seed_vendor_profiles: read legacy '{}' failed: {e}",
-                        name
-                    );
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        if migrated {
-            continue;
-        }
-        if let Err(e) = std::fs::write(&target, json) {
-            tracing::warn!("seed_vendor_profiles: write '{}' failed: {e}", name);
-        } else {
-            tracing::info!("seed_vendor_profiles: wrote '{}' to app data", name);
-        }
-    }
-
-    // Now load from app data dir (which should have them)
-    hid_report_parser::load_vendor_profiles(dir)
+    hid_report_parser::load_vendor_profiles(&dir)
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -269,7 +209,7 @@ impl HidPoller {
             tracing::info!("HidPoller: thread started, id={:?}", thread_id);
 
             // Load vendor controller profiles (byte-offset fallbacks for PS4 etc.)
-            let mut vendor_profiles = seed_vendor_profiles(&app_handle);
+            let mut vendor_profiles = load_app_vendor_profiles(&app_handle);
             tracing::info!("HidPoller: loaded {} vendor profile(s)", vendor_profiles.len());
 
             // Create HidApi once — HidApi::new() can be slow on Windows
@@ -306,7 +246,7 @@ impl HidPoller {
 
                 // Reload vendor profiles from disk if save_vendor_profile wrote one
                 if vendor_profiles_dirty.swap(false, Ordering::SeqCst) {
-                    vendor_profiles = seed_vendor_profiles(&app_handle);
+                    vendor_profiles = load_app_vendor_profiles(&app_handle);
                     tracing::info!("HidPoller: reloaded {} vendor profile(s)", vendor_profiles.len());
                 }
 
@@ -472,7 +412,7 @@ impl HidPoller {
                     if let Some(rebuilt) = apply_vendor_reload(
                         &vendor_profiles_dirty,
                         &mut vendor_profiles,
-                        || seed_vendor_profiles(&app_handle),
+                        || load_app_vendor_profiles(&app_handle),
                         poll_list.as_mut_slice(),
                         |e| format!("{:04X}:{:04X}", e.vendor_id, e.product_id),
                         |e, vp| {
