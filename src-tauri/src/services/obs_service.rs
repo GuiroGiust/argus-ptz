@@ -314,4 +314,139 @@ mod tests {
             Some("Scene A")
         );
     }
+
+    /// Hello with no `/d/authentication` must Identify without an auth field,
+    /// even when a password is configured.
+    #[test]
+    fn identify_without_authentication_omits_auth_key() {
+        let hello = json!({
+            "op": 0,
+            "d": {
+                "obsWebSocketVersion": "5.5.2",
+                "rpcVersion": 1
+            }
+        });
+        let identify = build_identify(&hello, "unused-password").expect("no auth required");
+        assert_eq!(
+            identify,
+            json!({
+                "op": 1,
+                "d": {
+                    "rpcVersion": 1,
+                    "eventSubscriptions": 0
+                }
+            })
+        );
+        assert!(identify.pointer("/d/authentication").is_none());
+    }
+
+    #[test]
+    fn identify_auth_required_empty_password_is_err() {
+        let hello = json!({
+            "op": 0,
+            "d": {
+                "authentication": {
+                    "challenge": "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=",
+                    "salt": "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI="
+                }
+            }
+        });
+        let err = build_identify(&hello, "").expect_err("empty password");
+        let message = err.to_string();
+        assert!(message.contains("password"), "{message}");
+    }
+
+    #[test]
+    fn identify_missing_challenge_or_salt_is_err() {
+        let missing_challenge = json!({
+            "op": 0,
+            "d": {
+                "authentication": {
+                    "salt": "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI="
+                }
+            }
+        });
+        let err = build_identify(&missing_challenge, "supersecretpassword")
+            .expect_err("missing challenge");
+        let message = err.to_string();
+        assert!(message.contains("challenge"), "{message}");
+
+        let missing_salt = json!({
+            "op": 0,
+            "d": {
+                "authentication": {
+                    "challenge": "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY="
+                }
+            }
+        });
+        let err = build_identify(&missing_salt, "supersecretpassword").expect_err("missing salt");
+        let message = err.to_string();
+        assert!(message.contains("salt"), "{message}");
+
+        let non_string = json!({
+            "op": 0,
+            "d": {
+                "authentication": {
+                    "challenge": 1,
+                    "salt": null
+                }
+            }
+        });
+        let err = build_identify(&non_string, "supersecretpassword").expect_err("non-string fields");
+        let message = err.to_string();
+        assert!(message.contains("challenge"), "{message}");
+    }
+
+    /// obs-websocket v5 protocol, "Creating an authentication string".
+    /// Password `supersecretpassword`, salt and challenge from that section.
+    /// The docs do not publish the finished string. Computed with:
+    /// ```text
+    /// secret=$(printf '%s' 'supersecretpasswordlM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=' \
+    ///   | openssl dgst -sha256 -binary | base64)
+    /// printf '%s' "${secret}+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=" \
+    ///   | openssl dgst -sha256 -binary | base64
+    /// ```
+    /// secret = `H1IfVz1pSREUQzbFTVnX/Tyb+gMhMik5x7yUBCY0PTs=`
+    /// authentication = `1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4=`
+    #[test]
+    fn identify_protocol_docs_authentication_string() {
+        let hello = json!({
+            "op": 0,
+            "d": {
+                "obsWebSocketVersion": "5.5.2",
+                "rpcVersion": 1,
+                "authentication": {
+                    "challenge": "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=",
+                    "salt": "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI="
+                }
+            }
+        });
+        let identify = build_identify(&hello, "supersecretpassword").expect("identify");
+        assert_eq!(identify["op"], 1);
+        assert_eq!(identify["d"]["rpcVersion"], 1);
+        assert_eq!(identify["d"]["eventSubscriptions"], 0);
+        assert_eq!(
+            identify["d"]["authentication"],
+            "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4="
+        );
+    }
+
+    /// `printf '%s' 'abc' | openssl dgst -sha256 -binary | base64`
+    #[test]
+    fn base64_sha256_matches_openssl_abc() {
+        assert_eq!(
+            base64_sha256("abc"),
+            "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+        );
+    }
+
+    /// Intermediate secret from the protocol vector above:
+    /// `printf '%s' 'supersecretpasswordlM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=' | openssl dgst -sha256 -binary | base64`
+    #[test]
+    fn base64_sha256_protocol_secret() {
+        assert_eq!(
+            base64_sha256("supersecretpasswordlM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI="),
+            "H1IfVz1pSREUQzbFTVnX/Tyb+gMhMik5x7yUBCY0PTs="
+        );
+    }
 }
