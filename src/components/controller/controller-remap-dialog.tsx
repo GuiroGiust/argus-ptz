@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useUiStore } from "../../stores/ui-store";
 import { useControllerStore } from "../../stores/controller-store";
 import { useTauri } from "../../hooks/use-tauri";
+import { getErrorMessage } from "../../lib/error-message";
 import { JoystickPreview } from "../ptz/joystick-preview";
 import { BezierCurveEditor } from "./bezier-curve-editor";
 import { AxisValueIndicator } from "./axis-value-indicator";
@@ -504,7 +505,7 @@ export function ControllerRemapDialog() {
       await refreshProfiles();
       setTimeout(() => setSaveMsg(null), 1500);
     } catch (err: unknown) {
-      setError(String(err));
+      setError(getErrorMessage(err));
     }
   }
 
@@ -556,7 +557,7 @@ export function ControllerRemapDialog() {
         await setActiveProfile(controllerId, cp.name);
       }
     } catch (err: unknown) {
-      setError(String(err));
+      setError(getErrorMessage(err));
     }
   }
 

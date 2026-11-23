@@ -8,6 +8,7 @@ import {
 } from "../../lib/frame-packet";
 import { jpegBytesForDecode } from "./jpeg-decode";
 import { EVENTS, type CameraConnectionStatus } from "../../lib/constants";
+import { getErrorMessage } from "../../lib/error-message";
 import type { GridOverlay, MarginOverlay } from "../../stores/ui-store";
 import { useCameraCellSize } from "../../hooks/use-camera-cell-size";
 import { HeroOverlay } from "./hero-overlay";
@@ -253,10 +254,7 @@ export function CameraFeed({
       .catch((err) => {
         if (cancelled) return;
         recoveryPendingRef.current = true;
-        const msg =
-          err && typeof err === "object" && "message" in err
-            ? String((err as { message: string }).message)
-            : String(err);
+        const msg = getErrorMessage(err);
         console.error(`[CameraFeed] ${cameraId}:`, err);
         setHealth("error");
         setErrorMsg(msg);

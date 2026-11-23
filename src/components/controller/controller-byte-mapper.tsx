@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../../lib/error-message";
 import { listen } from "@tauri-apps/api/event";
 import { useControllerStore } from "../../stores/controller-store";
 import { RawBytesGrid } from "./raw-bytes-grid";
@@ -609,7 +610,7 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
         onProfileSaved();
       }, 1200);
     } catch (err: unknown) {
-      setSaveError(String(err));
+      setSaveError(getErrorMessage(err));
     } finally {
       setSaving(false);
     }
