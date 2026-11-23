@@ -340,7 +340,7 @@ impl TransportRegistry {
 1. **Tauri IPC Channel (`tauri::ipc::Channel<Vec<u8>>`)** — **Primary recommended approach for multi-camera support.** Rust pushes raw `Vec<u8>` (NV12/YUV) or pre-compressed JPEG via `tauri::ipc::Channel`. Zero base64 overhead, no JSON bloat. Start here — it handles multiple cameras with minimal overhead and is the easiest path to production quality.
 2. **WebCodecs API + shared memory** — progressive upgrade. Rust feeds raw frames via named pipe/shared memory. React decodes with `VideoDecoder`, renders to `<canvas>`. Hardware-accelerated.
 3. **getUserMedia** — single-camera preview only. Browser's native API. Useful for testing without Rust video pipeline.
-4. **JPEG base64 over Tauri Channel DTO** — **as-built interim** (`FramePacketDto.data_b64`, residual 004-4.6). Acceptable until multi-cam budgets fail; then follow [video-binary-ipc-design.md](./docs/architecture/video-binary-ipc-design.md) (TODO-Tauri-IPC-binary). Thumbnails may remain low-rate JPEG.
+4. The binary Channel wire format (`video/frame.rs` `to_binary_wire`, `src/lib/frame-packet.ts`) is as-built; the base64 DTO was removed 2026-11-22.
 
 ### 5.2 Frame Handling Rules
 
