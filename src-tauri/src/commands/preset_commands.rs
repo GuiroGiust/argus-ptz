@@ -254,6 +254,7 @@ pub async fn save_preset_v2(
 
 /// UI save without the event emits (testable without an AppHandle). Stores the live pose
 /// relative to the current center, like the controller's Preset Save N.
+/// A nil id is minted only for a new slot; an overwrite with a nil id keeps the stored id.
 pub(crate) async fn save_preset_core(
     state: &AppState,
     camera_id: &str,
@@ -262,9 +263,6 @@ pub(crate) async fn save_preset_core(
     let uuid = Uuid::parse_str(camera_id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
 
-    if preset.id.is_nil() {
-        preset.id = Uuid::new_v4();
-    }
     if preset.name.trim().is_empty() {
         preset.name = format!("Preset {}", preset.number);
     }
@@ -298,8 +296,15 @@ pub(crate) async fn save_preset_core(
         .iter_mut()
         .find(|p| p.number == preset.number)
     {
+        // Nil id on overwrite keeps the stored id. A non-nil client id replaces it.
+        if preset.id.is_nil() {
+            preset.id = existing.id;
+        }
         *existing = preset.clone();
     } else {
+        if preset.id.is_nil() {
+            preset.id = Uuid::new_v4();
+        }
         camera.presets.push(preset.clone());
         camera.presets.sort_by_key(|p| p.number);
     }
@@ -456,6 +461,156 @@ mod tests {
             .presets[0]
             .id;
         assert_eq!(stored_id, saved.id);
+    }
+
+    /// UI save sends a nil id for every slot (use-tauri omits `id`). Overwriting slot N
+    /// must keep the id already stored for that number.
+    #[tokio::test]
+    async fn save_preset_core_nil_id_overwrite_keeps_existing_id() {
+        let old_id = Uuid::new_v4();
+        let (state, _tmp, id) = state_with_camera(
+            vec![CameraPreset {
+                id: old_id,
+                number: 2,
+                name: "Old".into(),
+                pan: 0.1,
+                tilt: 0.2,
+                zoom: 0.3,
+                focus: 1.0,
+            }],
+            (0.0, 0.0, 0.0),
+        );
+        state.set_last_pose(id, pose(0.4, -0.5, 0.6));
+
+        let (_, saved) = save_preset_core(
+            &state,
+            &id.to_string(),
+            CameraPreset {
+                id: Uuid::nil(),
+                number: 2,
+                name: "Updated".into(),
+                focus: 0.25,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(saved.id, old_id);
+        assert_eq!(saved.name, "Updated");
+        assert_eq!(saved.focus, 0.25);
+        assert!(close((saved.pan, saved.tilt, saved.zoom), (0.4, -0.5, 0.6)));
+        let presets = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(&id)
+            .unwrap()
+            .presets
+            .clone();
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0].id, old_id);
+        assert_eq!(presets[0].number, 2);
+    }
+
+    /// No live readback and no tracked pose: a new slot and an overwrite both keep the
+    /// pan/tilt/zoom the client sent. `save_preset` and `save_preset_v2` share this path.
+    #[tokio::test]
+    async fn save_preset_core_without_pose_keeps_client_pan_tilt_zoom() {
+        let old_id = Uuid::new_v4();
+        let offset = (0.2, -0.1, 0.05);
+        let (state, _tmp, id) = state_with_camera(
+            vec![CameraPreset {
+                id: old_id,
+                number: 2,
+                name: "Old".into(),
+                pan: 0.9,
+                tilt: 0.9,
+                zoom: 0.9,
+                focus: 1.0,
+            }],
+            offset,
+        );
+        let protocol = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(&id)
+            .unwrap()
+            .control
+            .protocol
+            .clone();
+        assert!(
+            state
+                .transport_registry
+                .read()
+                .unwrap()
+                .get_factory(&protocol)
+                .is_none(),
+            "default control must have no transport factory"
+        );
+        assert!(state.get_last_pose(&id).is_none());
+
+        let client = (0.33, -0.44, 0.55);
+        let (_, created) = save_preset_core(
+            &state,
+            &id.to_string(),
+            CameraPreset {
+                id: Uuid::nil(),
+                number: 1,
+                name: "New".into(),
+                pan: client.0,
+                tilt: client.1,
+                zoom: client.2,
+                focus: 0.0,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            close((created.pan, created.tilt, created.zoom), client),
+            "new slot rewrote client pose"
+        );
+        assert!(!created.id.is_nil());
+
+        let overwrite = (0.11, 0.22, 0.33);
+        let (_, replaced) = save_preset_core(
+            &state,
+            &id.to_string(),
+            CameraPreset {
+                id: Uuid::nil(),
+                number: 2,
+                name: "Replaced".into(),
+                pan: overwrite.0,
+                tilt: overwrite.1,
+                zoom: overwrite.2,
+                focus: 0.5,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(replaced.id, old_id);
+        assert!(
+            close((replaced.pan, replaced.tilt, replaced.zoom), overwrite),
+            "overwrite rewrote client pose"
+        );
+        let stored = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(&id)
+            .unwrap()
+            .presets
+            .clone();
+        assert_eq!(
+            stored.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(stored.iter().find(|p| p.number == 2).unwrap().id, old_id);
+        assert!(close(
+            (stored[0].pan, stored[0].tilt, stored[0].zoom),
+            client
+        ));
     }
 
     #[tokio::test]

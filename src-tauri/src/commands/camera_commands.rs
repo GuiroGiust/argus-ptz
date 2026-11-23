@@ -689,84 +689,10 @@ pub async fn save_preset(
     app: AppHandle,
     state: State<'_, AppState>,
     camera_id: String,
-    mut preset: CameraPreset,
+    preset: CameraPreset,
 ) -> CmdResult<()> {
-    let uuid = Uuid::parse_str(&camera_id)
-        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
-
-    // Frontend may send nil UUID for new presets — assign a real id before persist.
-    if preset.id.is_nil() {
-        preset.id = Uuid::new_v4();
-    }
-    if preset.name.trim().is_empty() {
-        preset.name = format!("Preset {}", preset.number);
-    }
-
-    // Prefer a live hardware readback (VISCA inquiry, UVC GET_CUR); else software pose.
-    let live = capture_live_pose(&state, &uuid).await;
-    let captured_live = live.is_some();
-    if let Some(pose) = live {
-        (preset.pan, preset.tilt, preset.zoom) =
-            crate::commands::preset_commands::stored_from_pose(&state, &uuid, &camera_id, pose)?;
-        tracing::info!(
-            camera = %camera_id,
-            pan = pose.pan,
-            tilt = pose.tilt,
-            zoom = pose.zoom,
-            "save_preset: live pose readback"
-        );
-    }
-
-    if !captured_live {
-        if let Some(pose) = state.get_last_pose(&uuid) {
-            (preset.pan, preset.tilt, preset.zoom) =
-                crate::commands::preset_commands::stored_from_pose(
-                    &state, &uuid, &camera_id, pose,
-                )?;
-            tracing::info!(
-                camera = %camera_id,
-                pan = pose.pan,
-                tilt = pose.tilt,
-                zoom = pose.zoom,
-                "save_preset: captured last software PTZ pose"
-            );
-        } else if preset.pan.abs() < 1e-9 && preset.tilt.abs() < 1e-9 && preset.zoom.abs() < 1e-9 {
-            tracing::warn!(
-                camera = %camera_id,
-                "save_preset: no tracked pose yet — move the camera first, then save"
-            );
-        }
-    }
-
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-
-    let mut camera = mgr
-        .get_camera(&uuid)
-        .cloned()
-        .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(camera_id.clone())))?;
-
-    if let Some(existing) = camera
-        .presets
-        .iter_mut()
-        .find(|p| p.number == preset.number)
-    {
-        // Keep existing id on overwrite unless client sent a non-nil id.
-        if preset.id.is_nil() {
-            preset.id = existing.id;
-        }
-        *existing = preset.clone();
-    } else {
-        camera.presets.push(preset.clone());
-        camera.presets.sort_by_key(|p| p.number);
-    }
-
-    mgr.update_camera(camera.clone())
-        .map_err(AppErrorDto::from)?;
-    drop(mgr);
-
+    let (camera, preset) =
+        crate::commands::preset_commands::save_preset_core(&state, &camera_id, preset).await?;
     let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
     let _ = app.emit(
         "preset-saved",
