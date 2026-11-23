@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use tauri::AppHandle;
 use tauri::{Emitter, Manager};
 
+use crate::models::hotkeys::write_atomic;
 use crate::models::ActiveProfileChanged;
 use crate::models::AppError;
 use crate::models::AppErrorDto;
@@ -21,19 +22,6 @@ fn sanitize_name(name: &str) -> String {
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect::<String>()
-}
-
-/// Temp file then rename so a crash mid-write cannot truncate the previous JSON.
-/// If rename cannot replace an existing destination (Windows / OneDrive), fall
-/// back to a direct write and remove the temp file.
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, contents)?;
-    if fs::rename(&tmp_path, path).is_err() {
-        fs::write(path, contents)?;
-        fs::remove_file(&tmp_path).ok();
-    }
-    Ok(())
 }
 
 fn profiles_dir(app: &AppHandle) -> CmdResult<PathBuf> {

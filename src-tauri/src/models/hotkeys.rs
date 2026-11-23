@@ -214,13 +214,21 @@ pub fn load_hotkey_bindings(app_data_dir: &Path) -> Result<HotkeyBindingsFile, S
     Ok(file)
 }
 
-/// Temp file then rename so a crash mid-write cannot truncate the previous JSON.
-/// If rename cannot replace an existing destination (Windows / OneDrive), fall
-/// back to a direct write and remove the temp file.
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+/// Temp file, fsync, then rename, so a crash or power loss mid-write cannot
+/// truncate the previous JSON. On Windows, rename replaces an existing file but
+/// fails while another process holds it open (AV scan, OneDrive sync); then fall
+/// back to a direct write. Shared with controller_commands.rs.
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
     let tmp_path = path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, contents)?;
-    if std::fs::rename(&tmp_path, path).is_err() {
+    let mut tmp = std::fs::File::create(&tmp_path)?;
+    tmp.write_all(contents.as_bytes())?;
+    tmp.sync_all()?;
+    // Close before rename: an open handle blocks the rename on Windows.
+    drop(tmp);
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        tracing::warn!(path = %path.display(), error = %e, "atomic rename failed, writing in place");
         std::fs::write(path, contents)?;
         std::fs::remove_file(&tmp_path).ok();
     }
