@@ -39,9 +39,12 @@ jobs:
         working-directory: src-tauri
         shell: bash
         run: cargo test --lib --bins
-      # Warning only. --profile dev reuses the Clippy/Test artifacts; the bench
-      # profile inherits release thin-LTO and would rebuild the crate.
+      # Warning only, and only on main pushes and pull requests (same as e2e-mock).
+      # --profile dev reuses the Clippy/Test artifacts; the bench profile inherits
+      # release thin-LTO and would rebuild the crate. The summary is labeled so
+      # this loopback number is not read as a release budget.
       - name: Bench ptz_dispatch
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         working-directory: src-tauri
         shell: bash
         continue-on-error: true
@@ -53,7 +56,7 @@ jobs:
           status=${status:-1}
           line=$(grep -E 'ptz_dispatch loopback send->ack:.*p95=' "$log" | tail -n 1 || true)
           if [ -n "$line" ]; then
-            printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+            printf 'dev profile, loopback: %s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$status" -ne 0 ]; then
             echo "::warning::ptz_dispatch bench failed (exit ${status})"
