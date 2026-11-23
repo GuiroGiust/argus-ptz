@@ -11,7 +11,7 @@ type CmdResult<T> = Result<T, AppErrorDto>;
 
 /// Resolve UVC identity: explicit device fields win; else load from camera id / active.
 fn resolve_uvc_identity(
-    state: &State<'_, AppState>,
+    state: &AppState,
     camera_id: Option<String>,
     device_name: Option<String>,
     device_index: Option<u32>,
@@ -91,4 +91,172 @@ pub async fn set_uvc_image_prop(
     .await
     .map_err(|e| AppErrorDto::from(AppError::Internal(format!("join: {e}"))))?
     .map_err(AppErrorDto::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{
+        CameraSource, ControlConnectionSettings, UvcSettings, VideoConnectionSettings,
+    };
+    use crate::services::CameraManager;
+
+    fn loaded_state() -> (AppState, tempfile::TempDir) {
+        let state = AppState::default();
+        let tmpdir = tempfile::tempdir().unwrap();
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            *mgr = CameraManager::load(tmpdir.path().to_path_buf()).unwrap();
+        }
+        (state, tmpdir)
+    }
+
+    fn add_camera(
+        state: &AppState,
+        uvc_name: &str,
+        uvc_index: u32,
+        control_name: &str,
+        source_name: &str,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        let camera = CameraSource {
+            id,
+            source_name: "Camera 1".into(),
+            video: VideoConnectionSettings {
+                source_name: source_name.into(),
+                ..Default::default()
+            },
+            control: ControlConnectionSettings {
+                uvc_device_name: control_name.into(),
+                ..Default::default()
+            },
+            uvc: UvcSettings {
+                device_name: uvc_name.into(),
+                device_index: uvc_index,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .add_camera(camera)
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn trimmed_explicit_name_wins_over_camera() {
+        let (state, _tmp) = loaded_state();
+        let id = add_camera(&state, "FromUvc", 8, "FromCtrl", "FromSrc");
+
+        let got = resolve_uvc_identity(
+            &state,
+            Some(id.to_string()),
+            Some("  Explicit Cam  ".into()),
+            Some(3),
+        )
+        .unwrap();
+
+        assert_eq!(got, ("Explicit Cam".to_string(), 3));
+    }
+
+    #[test]
+    fn explicit_name_index_defaults_to_zero() {
+        let (state, _tmp) = loaded_state();
+
+        let got = resolve_uvc_identity(&state, None, Some("  Solo  ".into()), None).unwrap();
+
+        assert_eq!(got, ("Solo".to_string(), 0));
+    }
+
+    #[test]
+    fn index_only_blank_id_returns_empty_name() {
+        let (state, _tmp) = loaded_state();
+
+        let blank = resolve_uvc_identity(&state, Some("   ".into()), None, Some(4)).unwrap();
+        assert_eq!(blank, (String::new(), 4));
+
+        let empty =
+            resolve_uvc_identity(&state, Some(String::new()), Some("  ".into()), Some(7)).unwrap();
+        assert_eq!(empty, (String::new(), 7));
+
+        let missing = resolve_uvc_identity(&state, None, None, Some(2)).unwrap();
+        assert_eq!(missing, (String::new(), 2));
+    }
+
+    #[test]
+    fn id_and_index_overrides_camera_index() {
+        let (state, _tmp) = loaded_state();
+        let id = add_camera(&state, "UvcCam", 5, "CtrlCam", "SrcCam");
+
+        let got = resolve_uvc_identity(&state, Some(id.to_string()), None, Some(9)).unwrap();
+
+        assert_eq!(got, ("UvcCam".to_string(), 9));
+    }
+
+    #[test]
+    fn unknown_id_returns_camera_not_found() {
+        let (state, _tmp) = loaded_state();
+        let missing = Uuid::new_v4();
+
+        let err = resolve_uvc_identity(&state, Some(missing.to_string()), None, None).unwrap_err();
+
+        assert_eq!(err.code, "CameraNotFound");
+    }
+
+    #[test]
+    fn bad_uuid_returns_err() {
+        let (state, _tmp) = loaded_state();
+
+        let err = resolve_uvc_identity(&state, Some("not-a-uuid".into()), None, None);
+
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn no_id_and_no_active_camera_returns_no_active_camera() {
+        let (state, _tmp) = loaded_state();
+        add_camera(&state, "UvcCam", 1, "CtrlCam", "SrcCam");
+
+        let err = resolve_uvc_identity(&state, None, None, None).unwrap_err();
+
+        assert_eq!(err.code, "NoActiveCamera");
+    }
+
+    #[test]
+    fn name_fallback_order_is_uvc_then_control_then_source_name() {
+        let (state, _tmp) = loaded_state();
+
+        let uvc_id = add_camera(&state, "UvcCam", 5, "CtrlCam", "SrcCam");
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .set_active_camera(uvc_id)
+            .unwrap();
+        assert_eq!(
+            resolve_uvc_identity(&state, None, None, None).unwrap(),
+            ("UvcCam".to_string(), 5)
+        );
+
+        let control_id = add_camera(&state, "   ", 6, "CtrlCam", "SrcCam");
+        assert_eq!(
+            resolve_uvc_identity(&state, Some(control_id.to_string()), None, None).unwrap(),
+            ("CtrlCam".to_string(), 6)
+        );
+
+        let source_id = add_camera(&state, "", 7, "  ", "SrcCam");
+        assert_eq!(
+            resolve_uvc_identity(
+                &state,
+                Some(source_id.to_string()),
+                Some(String::new()),
+                None
+            )
+            .unwrap(),
+            ("SrcCam".to_string(), 7)
+        );
+    }
 }
