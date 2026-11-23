@@ -51,13 +51,6 @@ export function parseBinaryFrame(raw: unknown): FramePacket | null {
   const width = buf[8] | (buf[9] << 8);
   const height = buf[10] | (buf[11] << 8);
   // stride at 12..16 unused for JPEG
-  const ts =
-    buf[16] |
-    (buf[17] << 8) |
-    (buf[18] << 16) |
-    (buf[19] << 24) |
-    // full u64: use DataView for high bits
-    0;
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const timestamp_ms = Number(view.getBigUint64(16, true));
   const idLen = view.getUint32(24, true);
@@ -76,7 +69,7 @@ export function parseBinaryFrame(raw: unknown): FramePacket | null {
     width,
     height,
     format,
-    timestamp_ms: timestamp_ms || ts,
+    timestamp_ms,
     data,
   };
 }
