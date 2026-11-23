@@ -797,7 +797,7 @@ pub struct AppState {
 
 - `dispatch_button_action(action: String)` — runs a **Controller Remap** action name (exact `DEFAULT_ACTIONS` string). Shared by HID remap and PTZ panel buttons. For `ObsbotOsc`, maps focus/exposure/WB/reset/presets to WebCam OSC.
 
-**Events (Rust → React):** `controller-list-changed`, `controller-disconnected`*, `controller-axis-changed`, `controller-button-pressed`*, `controller-buttons-changed`*, `controller-raw-report`*, `active-profile-changed`, `camera-status-changed`, `camera-added`, `camera-removed`, `camera-updated`, `camera-selected`, `video-error`, `latency-sample`, `device-discovered`, `device-removed`, `discovery-stopped`, `patrol-progress`.
+**Events (Rust → React, 19 in `events.rs`):** `controller-list-changed`, `controller-disconnected`*, `controller-axis-changed`, `controller-button-pressed`*, `controller-buttons-changed`*, `controller-raw-report`*, `active-profile-changed`, `camera-status-changed`, `camera-added`, `camera-removed`, `camera-updated`, `camera-selected`, `video-error`, `latency-sample`, `device-discovered`, `device-removed`, `discovery-stopped`, `patrol-progress`, `ui-ptz-speed-changed`.
 
 \* Platform-gated in `events.rs`: `controller-disconnected` is non-Windows; `controller-button-pressed`, `controller-buttons-changed`, and `controller-raw-report` are Windows-only.
 

@@ -28,7 +28,7 @@ Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ri
 **US-004-1**
 - [x] `VideoSource` + `VideoManager` sessions  
 - [x] UVC capture on dedicated thread, ring size 1  
-- [x] Frames over Channel (afpk binary hot path; dto leftover → **US-004-4 / 4.6**)  
+- [x] Frames over Channel (afpk binary hot path → **US-004-4 / 4.6**)  
 - [x] Canvas rAF `CameraFeed`  
 - [x] Grid in AppShell  
 - [ ] First frame &lt;1s verified on hardware (**004-4.8-HW**)  
@@ -37,7 +37,7 @@ Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ri
 - [x] ResizeObserver → `set_camera_desired_resolution` (fix W×H → **004-4.2**)  
 - [x] Resolution path via re-open (software fallback → **004-4.5**)  
 - [x] Idle → Thumbnail pacing; active stays Live  
-- [ ] 4-cam &lt;250 MB verified (**004-4.8-HW**; afpk binary is the hot path, dto leftover — [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md))  
+- [ ] 4-cam &lt;250 MB verified (**004-4.8-HW**; afpk binary is the hot path — [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md))  
 
 **US-004-3**
 - [x] NDI video receive MVP is live; only RTMP is Coming Soon + architecture note  
