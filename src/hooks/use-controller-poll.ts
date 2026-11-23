@@ -23,7 +23,24 @@ function isDerivedStateTarget(controllerId: string): boolean {
   return !activeId || activeId === controllerId;
 }
 
+/** Latest hydrate per controller. A newer active-profile event, including clear, wins. */
+const hydrateGenerationByController = new Map<string, number>();
+
+function beginHydrate(controllerId: string): number {
+  const generation = (hydrateGenerationByController.get(controllerId) ?? 0) + 1;
+  hydrateGenerationByController.set(controllerId, generation);
+  return generation;
+}
+
+function isCurrentHydrate(controllerId: string, generation: number): boolean {
+  return (
+    hydrateGenerationByController.get(controllerId) === generation &&
+    isDerivedStateTarget(controllerId)
+  );
+}
+
 async function hydrateVendorAndSpeedAxes(controllerId: string, profileName: string | null) {
+  const generation = beginHydrate(controllerId);
   const { applyVendorProfileRests, setSpeedAxisNames, setButtonMappings } =
     useControllerStore.getState();
   if (!profileName) {
@@ -34,24 +51,24 @@ async function hydrateVendorAndSpeedAxes(controllerId: string, profileName: stri
   }
   try {
     const cp = await invoke<ControllerProfile>("load_controller_profile", { name: profileName });
-    if (!isDerivedStateTarget(controllerId)) return;
+    if (!isCurrentHydrate(controllerId, generation)) return;
     setSpeedAxisNames({
       panTilt: cp.pan_tilt_speed_axis ?? "",
       zoom: cp.zoom_speed_axis ?? "",
     });
     setButtonMappings(cp.mappings ?? []);
   } catch {
-    if (!isDerivedStateTarget(controllerId)) return;
+    if (!isCurrentHydrate(controllerId, generation)) return;
     setSpeedAxisNames({ panTilt: "", zoom: "" });
     setButtonMappings([]);
   }
   try {
     const vidPid = extractVidPid(controllerId);
     const vp = await invoke<VendorProfile>("load_vendor_profile", { vidPid });
-    if (!isDerivedStateTarget(controllerId)) return;
+    if (!isCurrentHydrate(controllerId, generation)) return;
     applyVendorProfileRests(vp);
   } catch {
-    if (!isDerivedStateTarget(controllerId)) return;
+    if (!isCurrentHydrate(controllerId, generation)) return;
     applyVendorProfileRests(null);
   }
 }

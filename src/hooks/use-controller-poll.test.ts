@@ -119,6 +119,23 @@ async function emit(event: string, payload: unknown) {
   });
 }
 
+function defer<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function settle<T>(resolve: (value: T) => void, value: T) {
+  await act(async () => {
+    resolve(value);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   h.handlers.clear();
@@ -535,6 +552,244 @@ describe("useControllerPoll", () => {
     });
 
     expect(useControllerStore.getState()).toMatchObject(bState);
+  });
+
+  it("keeps the newer profile mappings, speed axes, and rests when an older hydrate resolves later", async () => {
+    const mappingsB = [{ action: "Pan Left", primary_button: "X", secondary_button: null }];
+    const profileB = {
+      pan_tilt_speed_axis: "rx",
+      zoom_speed_axis: "ry",
+      mappings: mappingsB,
+    };
+    const vendorB: VendorProfile = {
+      name: "latest",
+      report_id: 1,
+      axes: { zoom: vendorAxis("axis", 0.4) },
+    };
+
+    const profileALoad = defer<typeof loadedProfile>();
+    const profileBLoad = defer<typeof profileB>();
+    const vendorLoads: Array<ReturnType<typeof defer<VendorProfile>>> = [];
+
+    h.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "load_controller_profile") {
+        if (args?.name === "ProfileA") return profileALoad.promise;
+        if (args?.name === "ProfileB") return profileBLoad.promise;
+      }
+      if (cmd === "load_vendor_profile") {
+        const load = defer<VendorProfile>();
+        vendorLoads.push(load);
+        return load.promise;
+      }
+      return undefined;
+    });
+
+    renderHook(() => useControllerPoll());
+    await flush();
+
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      profile_name: "ProfileA",
+    });
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      profile_name: "ProfileB",
+    });
+
+    await settle(profileBLoad.resolve, profileB);
+    expect(vendorLoads).toHaveLength(1);
+    await settle(vendorLoads[0].resolve, vendorB);
+
+    const vendorsBeforeLate = vendorLoads.length;
+    await settle(profileALoad.resolve, loadedProfile);
+    for (const load of vendorLoads.slice(vendorsBeforeLate)) {
+      await settle(load.resolve, vendorProfile);
+    }
+
+    const state = useControllerStore.getState();
+    expect(state.activeControllerId).toBe(CONTROLLER_ID);
+    expect(state.activeProfileId).toBe("ProfileB");
+    expect(state.speedAxisNames).toEqual({ panTilt: "rx", zoom: "ry" });
+    expect(state.buttonMappings).toEqual(mappingsB);
+    expect(state.vendorAxisRests).toEqual({ zoom: 0.4 });
+
+    await emit(EVENTS.CONTROLLER_BUTTONS_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      buttons: ["X"],
+    });
+    expect(useControllerStore.getState().lastCommand).toBe("Pan Left (X)");
+  });
+
+  it("ignores a late profile hydrate after the active profile is cleared", async () => {
+    const profileALoad = defer<typeof loadedProfile>();
+    const vendorLoads: Array<ReturnType<typeof defer<VendorProfile>>> = [];
+
+    h.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "load_controller_profile" && args?.name === "ProfileA") return profileALoad.promise;
+      if (cmd === "load_vendor_profile") {
+        const load = defer<VendorProfile>();
+        vendorLoads.push(load);
+        return load.promise;
+      }
+      return undefined;
+    });
+
+    renderHook(() => useControllerPoll());
+    await flush();
+
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      profile_name: "ProfileA",
+    });
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      profile_name: null,
+    });
+
+    expect(useControllerStore.getState()).toMatchObject({
+      activeControllerId: CONTROLLER_ID,
+      activeProfileId: null,
+      speedAxisNames: { panTilt: "", zoom: "" },
+      buttonMappings: [],
+      vendorAxisRests: {},
+    });
+
+    await settle(profileALoad.resolve, loadedProfile);
+    for (const load of vendorLoads) {
+      await settle(load.resolve, vendorProfile);
+    }
+
+    const state = useControllerStore.getState();
+    expect(state.activeControllerId).toBe(CONTROLLER_ID);
+    expect(state.activeProfileId).toBeNull();
+    expect(state.speedAxisNames).toEqual({ panTilt: "", zoom: "" });
+    expect(state.buttonMappings).toEqual([]);
+    expect(state.vendorAxisRests).toEqual({});
+
+    await emit(EVENTS.CONTROLLER_BUTTONS_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      buttons: ["A"],
+    });
+    expect(useControllerStore.getState().buttonMappings).toEqual([]);
+    expect(useControllerStore.getState().lastCommand).toBe("");
+  });
+
+  it("drops an in-flight vendor profile when a newer profile hydrate finishes first", async () => {
+    const mappingsB = [{ action: "Pan Left", primary_button: "X", secondary_button: null }];
+    const profileB = {
+      pan_tilt_speed_axis: "rx",
+      zoom_speed_axis: "ry",
+      mappings: mappingsB,
+    };
+    const vendorB: VendorProfile = {
+      name: "latest",
+      report_id: 1,
+      axes: { zoom: vendorAxis("axis", 0.4) },
+    };
+
+    const profileALoad = defer<typeof loadedProfile>();
+    const profileBLoad = defer<typeof profileB>();
+    const vendorLoads: Array<ReturnType<typeof defer<VendorProfile>>> = [];
+
+    h.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "load_controller_profile") {
+        if (args?.name === "ProfileA") return profileALoad.promise;
+        if (args?.name === "ProfileB") return profileBLoad.promise;
+      }
+      if (cmd === "load_vendor_profile") {
+        const load = defer<VendorProfile>();
+        vendorLoads.push(load);
+        return load.promise;
+      }
+      return undefined;
+    });
+
+    renderHook(() => useControllerPoll());
+    await flush();
+
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      profile_name: "ProfileA",
+    });
+    await settle(profileALoad.resolve, loadedProfile);
+    expect(vendorLoads).toHaveLength(1);
+
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      profile_name: "ProfileB",
+    });
+    await settle(profileBLoad.resolve, profileB);
+    expect(vendorLoads).toHaveLength(2);
+    await settle(vendorLoads[1].resolve, vendorB);
+    await settle(vendorLoads[0].resolve, vendorProfile);
+
+    const state = useControllerStore.getState();
+    expect(state.activeProfileId).toBe("ProfileB");
+    expect(state.speedAxisNames).toEqual({ panTilt: "rx", zoom: "ry" });
+    expect(state.buttonMappings).toEqual(mappingsB);
+    expect(state.vendorAxisRests).toEqual({ zoom: 0.4 });
+  });
+
+  it("does not let a rejected older profile load clear a newer profile", async () => {
+    const mappingsB = [{ action: "Pan Left", primary_button: "X", secondary_button: null }];
+    const profileB = {
+      pan_tilt_speed_axis: "rx",
+      zoom_speed_axis: "ry",
+      mappings: mappingsB,
+    };
+    const vendorB: VendorProfile = {
+      name: "latest",
+      report_id: 1,
+      axes: { zoom: vendorAxis("axis", 0.4) },
+    };
+    const profileALoad = defer<typeof loadedProfile>();
+    const vendorLoads: Array<ReturnType<typeof defer<VendorProfile>>> = [];
+
+    h.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "load_controller_profile") {
+        if (args?.name === "ProfileA") return profileALoad.promise;
+        if (args?.name === "ProfileB") return profileB;
+      }
+      if (cmd === "load_vendor_profile") {
+        const load = defer<VendorProfile>();
+        vendorLoads.push(load);
+        return load.promise;
+      }
+      return undefined;
+    });
+
+    renderHook(() => useControllerPoll());
+    await flush();
+
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      profile_name: "ProfileA",
+    });
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      profile_name: "ProfileB",
+    });
+
+    expect(vendorLoads).toHaveLength(1);
+    await settle(vendorLoads[0].resolve, vendorB);
+
+    const vendorsBeforeReject = vendorLoads.length;
+    await act(async () => {
+      profileALoad.reject(new Error("profile missing"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    for (const load of vendorLoads.slice(vendorsBeforeReject)) {
+      await act(async () => {
+        load.reject(new Error("vendor missing"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    }
+
+    const state = useControllerStore.getState();
+    expect(state.activeProfileId).toBe("ProfileB");
+    expect(state.speedAxisNames).toEqual({ panTilt: "rx", zoom: "ry" });
+    expect(state.buttonMappings).toEqual(mappingsB);
+    expect(state.vendorAxisRests).toEqual({ zoom: 0.4 });
   });
 
   it("leaves the controller list unchanged when list_controllers rejects", async () => {
