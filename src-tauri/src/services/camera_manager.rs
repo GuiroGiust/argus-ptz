@@ -43,14 +43,21 @@ impl CameraManager {
         let mut manager = Self::new(data_dir);
 
         if persist_path.exists() {
-            let content = std::fs::read_to_string(&persist_path)
-                .map_err(|e| AppError::Internal(format!("Failed to read camera data: {e}")))?;
             // One bad entry used to fail the whole file. lib.rs then swaps in an empty
             // manager on this same path, and the next save overwrites every camera.
-            let sources = match parse_camera_sources(&content) {
+            // Bytes, not a String: a torn write can end mid UTF-8 char, and that must
+            // be quarantined like any other unreadable file.
+            let parsed = std::fs::read(&persist_path)
+                .map_err(|e| AppError::Internal(format!("Failed to read camera data: {e}")))
+                .and_then(|bytes| parse_camera_sources(&bytes));
+            let sources = match parsed {
                 Ok(parsed) => {
+                    // A failed backup must not fail the load, for the same reason: keep
+                    // the good cameras rather than hand lib.rs an Err.
                     if parsed.skipped > 0 {
-                        backup_skipped_entries(&persist_path, parsed.skipped)?;
+                        if let Err(e) = backup_skipped_entries(&persist_path, parsed.skipped) {
+                            warn!(error = %e, "Loading remaining cameras without a backup");
+                        }
                     }
                     parsed.sources
                 }
@@ -273,8 +280,8 @@ struct ParsedCameraSources {
 
 /// Parse a camera file entry by entry. A truncated document is an error. A single
 /// unreadable entry is skipped so the cameras around it still load.
-fn parse_camera_sources(content: &str) -> Result<ParsedCameraSources, AppError> {
-    let values: Vec<serde_json::Value> = serde_json::from_str(content)
+fn parse_camera_sources(content: &[u8]) -> Result<ParsedCameraSources, AppError> {
+    let values: Vec<serde_json::Value> = serde_json::from_slice(content)
         .map_err(|e| AppError::Internal(format!("Failed to parse camera data: {e}")))?;
 
     let mut sources = Vec::with_capacity(values.len());
@@ -703,6 +710,21 @@ mod tests {
         let backups = corrupt_backups(dir.path());
         assert_eq!(backups.len(), 1, "expected one .corrupt-* backup");
         assert_eq!(std::fs::read(&backups[0]).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn invalid_utf8_is_quarantined_and_load_returns_err() {
+        let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let data_dir = dir.path().to_path_buf();
+        // Torn write ending inside a multi-byte char.
+        let original: &[u8] = b"[{\"source_name\": \"C\xC3";
+        std::fs::write(data_dir.join("CameraSources.json"), original).unwrap();
+
+        assert!(CameraManager::load(data_dir.clone()).is_err());
+        assert!(!data_dir.join("CameraSources.json").exists());
+        let backups = corrupt_backups(dir.path());
+        assert_eq!(backups.len(), 1, "expected one .corrupt-* backup");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
     }
 
     #[test]
