@@ -5,7 +5,9 @@
 //! Settings persist to `{app_data}/ObsSettings.json` when a path is configured.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -17,6 +19,12 @@ use crate::models::AppError;
 
 /// Filename under the app data directory.
 pub const OBS_SETTINGS_FILE: &str = "ObsSettings.json";
+
+/// One OBS WebSocket round trip. A half-open host must not hang a camera select.
+const OBS_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Stable [`AppError::Internal`] payload when [`OBS_REQUEST_TIMEOUT`] elapses.
+const OBS_REQUEST_TIMED_OUT: &str = "OBS request timed out";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ObsSettings {
@@ -44,6 +52,12 @@ pub struct ObsService {
     settings: Mutex<ObsSettings>,
     /// App data path for `ObsSettings.json` (set during Tauri setup).
     persist_path: std::sync::Mutex<Option<PathBuf>>,
+    /// Monotonic camera-select generation. A switch sends only while it is still latest.
+    select_seq: AtomicU64,
+    /// One scene switch at a time, so an older select cannot land after a newer one.
+    switch_lock: Mutex<()>,
+    /// Milliseconds for [`OBS_REQUEST_TIMEOUT`]. Tests shorten this.
+    request_timeout_ms: AtomicU64,
 }
 
 impl Default for ObsService {
@@ -51,6 +65,9 @@ impl Default for ObsService {
         Self {
             settings: Mutex::new(ObsSettings::default_local()),
             persist_path: std::sync::Mutex::new(None),
+            select_seq: AtomicU64::new(0),
+            switch_lock: Mutex::new(()),
+            request_timeout_ms: AtomicU64::new(OBS_REQUEST_TIMEOUT.as_millis() as u64),
         }
     }
 }
@@ -123,15 +140,30 @@ impl ObsService {
             .cloned();
 
         let Some(scene_name) = scene else {
-            tracing::debug!(
-                camera_id,
-                camera_name,
-                "OBS: no scene mapping for camera"
-            );
+            tracing::debug!(camera_id, camera_name, "OBS: no scene mapping for camera");
             return Ok(());
         };
 
-        set_current_program_scene(&settings, &scene_name).await
+        // Bump before waiting so a select that arrives during connect or while
+        // queued supersedes this one. The send is skipped when that happens.
+        let generation = self.select_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let timeout = self.request_timeout();
+        let _guard = self.switch_lock.lock().await;
+        if self.select_seq.load(Ordering::SeqCst) != generation {
+            tracing::debug!(
+                camera_id,
+                camera_name,
+                scene = %scene_name,
+                "OBS: stale camera select skipped"
+            );
+            return Ok(());
+        }
+
+        let select_seq = &self.select_seq;
+        set_current_program_scene(&settings, &scene_name, timeout, || {
+            select_seq.load(Ordering::SeqCst) == generation
+        })
+        .await
     }
 
     pub async fn test_connection(&self) -> Result<String, AppError> {
@@ -139,35 +171,82 @@ impl ObsService {
         if settings.host.trim().is_empty() {
             return Err(AppError::Internal("OBS host is empty".into()));
         }
-        let resp = obs_request(&settings, "GetVersion", json!({})).await?;
+        let resp = obs_request(
+            &settings,
+            "GetVersion",
+            json!({}),
+            self.request_timeout(),
+            || true,
+        )
+        .await?
+        .ok_or_else(|| AppError::Internal("OBS request produced no response".into()))?;
         let name = resp
             .pointer("/responseData/obsVersion")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
         Ok(format!("OK — OBS {name}"))
     }
+
+    fn request_timeout(&self) -> Duration {
+        Duration::from_millis(self.request_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    fn set_request_timeout(&self, timeout: Duration) {
+        self.request_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
 }
 
 async fn set_current_program_scene(
     settings: &ObsSettings,
     scene_name: &str,
+    timeout: Duration,
+    still_current: impl Fn() -> bool,
 ) -> Result<(), AppError> {
-    obs_request(
+    let sent = obs_request(
         settings,
         "SetCurrentProgramScene",
         json!({ "sceneName": scene_name }),
+        timeout,
+        still_current,
     )
     .await?;
+    if sent.is_none() {
+        tracing::debug!(scene = %scene_name, "OBS: stale camera select skipped");
+        return Ok(());
+    }
     tracing::info!(scene = %scene_name, "OBS scene set");
     Ok(())
 }
 
 /// One-shot WebSocket request/response for OBS WebSocket 5.
+///
+/// `None` means the caller asked not to send (a newer camera select arrived).
 async fn obs_request(
     settings: &ObsSettings,
     request_type: &str,
     request_data: Value,
-) -> Result<Value, AppError> {
+    timeout: Duration,
+    still_current: impl Fn() -> bool,
+) -> Result<Option<Value>, AppError> {
+    match tokio::time::timeout(
+        timeout,
+        obs_request_inner(settings, request_type, request_data, still_current),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(AppError::Internal(OBS_REQUEST_TIMED_OUT.to_string())),
+    }
+}
+
+async fn obs_request_inner(
+    settings: &ObsSettings,
+    request_type: &str,
+    request_data: Value,
+    still_current: impl Fn() -> bool,
+) -> Result<Option<Value>, AppError> {
     let url = format!("ws://{}:{}", settings.host.trim(), settings.port);
     let (ws, _) = connect_async(&url)
         .await
@@ -177,9 +256,7 @@ async fn obs_request(
 
     let hello = next_json(&mut read).await?;
     if hello.get("op").and_then(|v| v.as_i64()) != Some(0) {
-        return Err(AppError::Internal(format!(
-            "Unexpected OBS hello: {hello}"
-        )));
+        return Err(AppError::Internal(format!("Unexpected OBS hello: {hello}")));
     }
 
     let identify = build_identify(&hello, &settings.password)?;
@@ -193,6 +270,10 @@ async fn obs_request(
         return Err(AppError::Internal(format!(
             "OBS identify failed: {identified}"
         )));
+    }
+
+    if !still_current() {
+        return Ok(None);
     }
 
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -228,7 +309,7 @@ async fn obs_request(
                     "OBS request error code={code} {comment}"
                 )));
             }
-            return Ok(msg.get("d").cloned().unwrap_or(msg));
+            return Ok(Some(msg.get("d").cloned().unwrap_or(msg)));
         }
     }
 
@@ -289,6 +370,16 @@ pub type SharedObsService = Arc<ObsService>;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
     use super::*;
 
     #[test]
@@ -392,7 +483,8 @@ mod tests {
                 }
             }
         });
-        let err = build_identify(&non_string, "supersecretpassword").expect_err("non-string fields");
+        let err =
+            build_identify(&non_string, "supersecretpassword").expect_err("non-string fields");
         let message = err.to_string();
         assert!(message.contains("challenge"), "{message}");
     }
@@ -448,5 +540,266 @@ mod tests {
             base64_sha256("supersecretpasswordlM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI="),
             "H1IfVz1pSREUQzbFTVnX/Tyb+gMhMik5x7yUBCY0PTs="
         );
+    }
+
+    fn enabled_settings(port: u16) -> ObsSettings {
+        let mut settings = ObsSettings::default_local();
+        settings.enabled = true;
+        settings.host = "127.0.0.1".into();
+        settings.port = port;
+        settings
+    }
+
+    async fn read_text<S>(read: &mut S) -> Result<String, String>
+    where
+        S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        while let Some(msg) = read.next().await {
+            match msg.map_err(|e| e.to_string())? {
+                Message::Text(text) => return Ok(text),
+                Message::Close(_) => return Err("OBS mock closed".into()),
+                _ => {}
+            }
+        }
+        Err("OBS mock stream ended".into())
+    }
+
+    /// OBS WebSocket 5 handshake: Hello, Identify, Identified, then one request.
+    async fn serve_obs_v5(sock: TcpStream, scenes: Arc<Mutex<Vec<String>>>) -> Result<(), String> {
+        let ws = accept_async(sock)
+            .await
+            .map_err(|e| format!("accept: {e}"))?;
+        let (mut write, mut read) = ws.split();
+        let hello = json!({
+            "op": 0,
+            "d": { "obsWebSocketVersion": "5.5.0", "rpcVersion": 1 }
+        });
+        write
+            .send(Message::Text(hello.to_string()))
+            .await
+            .map_err(|e| format!("hello: {e}"))?;
+
+        let _identify = read_text(&mut read).await?;
+        let identified = json!({
+            "op": 2,
+            "d": { "negotiatedRpcVersion": 1 }
+        });
+        write
+            .send(Message::Text(identified.to_string()))
+            .await
+            .map_err(|e| format!("identified: {e}"))?;
+
+        // A superseded select closes the socket instead of sending a request.
+        let request_text = match read_text(&mut read).await {
+            Ok(text) => text,
+            Err(_) => return Ok(()),
+        };
+        let request: Value =
+            serde_json::from_str(&request_text).map_err(|e| format!("request json: {e}"))?;
+        let request_type = request
+            .pointer("/d/requestType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if request_type == "SetCurrentProgramScene" {
+            let scene = request
+                .pointer("/d/requestData/sceneName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            scenes.lock().await.push(scene);
+        }
+        let request_id = request
+            .pointer("/d/requestId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let response = json!({
+            "op": 7,
+            "d": {
+                "requestType": request_type,
+                "requestId": request_id,
+                "requestStatus": { "result": true, "code": 100 }
+            }
+        });
+        write
+            .send(Message::Text(response.to_string()))
+            .await
+            .map_err(|e| format!("response: {e}"))?;
+        Ok(())
+    }
+
+    /// First accepted socket delays its WebSocket handshake so a second select can pass it.
+    async fn spawn_slow_first_obs() -> (
+        u16,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Notify>,
+        Arc<Mutex<Option<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let scenes = Arc::new(Mutex::new(Vec::new()));
+        let accepted = Arc::new(Notify::new());
+        let server_error = Arc::new(Mutex::new(None));
+        let scenes_bg = scenes.clone();
+        let accepted_bg = accepted.clone();
+        let server_error_bg = server_error.clone();
+        tokio::spawn(async move {
+            let mut first = true;
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let slow = first;
+                first = false;
+                let scenes_bg = scenes_bg.clone();
+                let accepted_bg = accepted_bg.clone();
+                let server_error_bg = server_error_bg.clone();
+                tokio::spawn(async move {
+                    if slow {
+                        accepted_bg.notify_one();
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                    if let Err(e) = serve_obs_v5(sock, scenes_bg).await {
+                        *server_error_bg.lock().await = Some(e);
+                    }
+                });
+            }
+        });
+        (port, scenes, accepted, server_error)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rapid_select_slow_then_fast_lands_latest_scene() {
+        let (port, scenes, accepted, server_error) = spawn_slow_first_obs().await;
+        let svc = Arc::new(ObsService::default());
+        let mut settings = enabled_settings(port);
+        settings
+            .scene_by_camera
+            .insert("cam-a".into(), "Scene A".into());
+        settings
+            .scene_by_camera
+            .insert("cam-b".into(), "Scene B".into());
+        svc.set_settings(settings).await;
+
+        let svc_a = Arc::clone(&svc);
+        let select_a =
+            tokio::spawn(async move { svc_a.on_camera_selected("cam-a", "Cam A").await });
+        tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+            .await
+            .expect("mock OBS did not accept the first select");
+
+        let select_b = svc.on_camera_selected("cam-b", "Cam B").await;
+        let select_a = tokio::time::timeout(Duration::from_secs(3), select_a)
+            .await
+            .expect("select A hung")
+            .expect("select A task");
+        select_a.expect("select A");
+        select_b.expect("select B");
+
+        let recorded = scenes.lock().await.clone();
+        let server_error = server_error.lock().await.clone();
+        assert!(
+            server_error.is_none(),
+            "mock OBS failed: {}",
+            server_error.as_deref().unwrap_or("")
+        );
+        // A stays in the handshake while B is selected, so the stale SetCurrentProgramScene
+        // is skipped and only Scene B is applied. B last would also meet the contract.
+        assert_eq!(
+            recorded,
+            vec!["Scene B".to_string()],
+            "latest select must be the only program scene; got {recorded:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn silent_tcp_obs_errors_within_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _sock = sock;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+
+        let svc = ObsService::default();
+        // Shorter than the production 3s budget so the test does not wait it out.
+        svc.set_request_timeout(Duration::from_millis(200));
+        let mut settings = enabled_settings(port);
+        settings
+            .scene_by_camera
+            .insert("cam-a".into(), "Scene A".into());
+        svc.set_settings(settings).await;
+
+        let started = Instant::now();
+        let select = tokio::time::timeout(
+            Duration::from_secs(2),
+            svc.on_camera_selected("cam-a", "Cam A"),
+        )
+        .await;
+        assert_obs_timeout(select, started.elapsed());
+
+        let started = Instant::now();
+        let probe = tokio::time::timeout(Duration::from_secs(2), svc.test_connection()).await;
+        assert_obs_timeout(probe, started.elapsed());
+    }
+
+    fn assert_obs_timeout<T: std::fmt::Debug>(
+        result: Result<Result<T, AppError>, tokio::time::error::Elapsed>,
+        elapsed: Duration,
+    ) {
+        let err = result
+            .expect("OBS call hung on a silent host")
+            .expect_err("silent OBS must return an error");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "error arrived too late: {elapsed:?}"
+        );
+        match err {
+            AppError::Internal(message) => assert_eq!(message, "OBS request timed out"),
+            other => panic!("expected Internal timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_or_unmapped_does_not_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                accepts_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                drop(sock);
+            }
+        });
+
+        let svc = ObsService::default();
+        let mut settings = enabled_settings(port);
+        settings.enabled = false;
+        settings
+            .scene_by_camera
+            .insert("cam-a".into(), "Scene A".into());
+        svc.set_settings(settings).await;
+        svc.on_camera_selected("cam-a", "Cam A")
+            .await
+            .expect("disabled select is ok");
+
+        let mut settings = svc.get_settings().await;
+        settings.enabled = true;
+        settings.scene_by_camera.clear();
+        svc.set_settings(settings).await;
+        svc.on_camera_selected("cam-a", "Cam A")
+            .await
+            .expect("unmapped select is ok");
+        svc.on_camera_selected("cam-a", "Cam A")
+            .await
+            .expect("name-only select with no mapping is ok");
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(accepts.load(AtomicOrdering::SeqCst), 0);
     }
 }
