@@ -86,7 +86,7 @@ impl ViscaSerialTransport {
         Ok(())
     }
 
-    /// Read one VISCA message ending in `0xFF` (timeout → None).
+    /// Read one VISCA message ending in `0xFF`; on timeout returns `None` if no bytes arrived, or `Some(partial)` if bytes arrived without `0xFF` (pinned by `read_visca_frame_partial_then_timeout_returns_partial`).
     async fn read_visca_message(&self, timeout_ms: u64) -> TransportResult<Option<Vec<u8>>> {
         let mut port = self.port.lock().await;
         read_visca_frame(&mut *port, timeout_ms)
