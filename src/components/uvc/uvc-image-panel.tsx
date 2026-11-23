@@ -101,7 +101,9 @@ export function UvcImagePanel({
         };
       });
     } catch (e) {
-      setError(getErrorMessage(e));
+      const message = getErrorMessage(e);
+      await load();
+      setError(message);
     } finally {
       setBusyId(null);
     }
@@ -204,6 +206,21 @@ export function UvcImagePanel({
                   });
                 }}
                 onPointerUp={(e) => {
+                  const v = Number((e.target as HTMLInputElement).value);
+                  void setProp(p, v, false);
+                }}
+                onKeyUp={(e) => {
+                  const key = e.key;
+                  const commits =
+                    key === "ArrowLeft" ||
+                    key === "ArrowRight" ||
+                    key === "ArrowUp" ||
+                    key === "ArrowDown" ||
+                    key === "PageUp" ||
+                    key === "PageDown" ||
+                    key === "Home" ||
+                    key === "End";
+                  if (!commits) return;
                   const v = Number((e.target as HTMLInputElement).value);
                   void setProp(p, v, false);
                 }}
