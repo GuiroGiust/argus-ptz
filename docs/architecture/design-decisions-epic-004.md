@@ -2,7 +2,7 @@
 
 **Created:** 2026-07-12  
 **Last Updated:** 2026-07-16  
-**Status:** As-built MVP + residual (base64 interim; binary design separate)
+**Status:** As-built MVP + residual (afpk binary superseded former base64 interim; binary design separate)
 
 This document records **what shipped in US-004-1…3**, intentional trade-offs, and **open revisions** tracked under residual tasks `004-4.x` in `docs/active-tasks/`.
 
@@ -22,7 +22,7 @@ This design document tracks **fatal trade-offs** during EPIC-004’s active impl
 | 004-4.3   | **Completed — Forwarder cancel** (Arc<AtomicBool> on VideoSession, remove-first) |
 | 004-4.4   | **Completed — Status + error events** (structured payload + AppHandle for video errors) |
 | 004-4.5   | **Completed — Software scale fallback** (threshold + `image` JPEG decode + `scale_rgba`) |
-| 004-4.6   | **Completed — Base64 interim transport** |
+| 004-4.6   | **Completed — Superseded by afpk binary transport (SPEC §5.8; former base64 interim removed)** |
 | 004-4.7   | **Completed — Real get_webcam_resolutions** (camera formats, fallback, dedupe) |
 | 004-4.8   | **Completed — Manual verification scaffold** |
 | 004-4.8-HW | **Open — Operator HW budgets** (`task_004_4.8_hw.md`) |
