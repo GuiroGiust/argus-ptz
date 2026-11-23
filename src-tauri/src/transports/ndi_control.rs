@@ -16,14 +16,8 @@ pub struct NdiControlTransport {
 
 impl NdiControlTransport {
     pub async fn from_settings(settings: &ControlConnectionSettings) -> TransportResult<Self> {
-        // Reuse ip_address or serial_port? Prefer dedicated field via serial_port legacy
-        // is wrong. Use ip_address empty and put name in serial_port is bad.
-        // ControlConnectionSettings: use ip_address unused for NDI — put source in
-        // serial_port was wrong. Check with_uvc — for NDI we store name in
-        // control.serial_port? Better: use ip_address as source name when protocol Ndi,
-        // or read from a free field.
-        // Convention: for Ndi control, `ip_address` holds the NDI source name
-        // (UI fills it from video.source_name). Fallback: serial_port.
+        // For NDI control, `ip_address` holds the NDI source name.
+        // `serial_port` is the fallback when `ip_address` is blank.
         let name = if !settings.ip_address.trim().is_empty() {
             settings.ip_address.trim().to_string()
         } else {
@@ -206,5 +200,55 @@ impl CameraTransport for NdiControlTransport {
 
     async fn send_command(&self, command: Vec<u8>) -> TransportResult<()> {
         self.send_async(command, 0).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(ip_address: &str, serial_port: &str) -> ControlConnectionSettings {
+        ControlConnectionSettings {
+            ip_address: ip_address.to_string(),
+            serial_port: serial_port.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn from_settings_trims_ip_address() {
+        let transport = NdiControlTransport::from_settings(&settings("  CAM A  ", ""))
+            .await
+            .expect("ip_address source name");
+        assert_eq!(transport.source_name, "CAM A");
+    }
+
+    #[tokio::test]
+    async fn from_settings_blank_ip_falls_back_to_serial_port() {
+        let transport = NdiControlTransport::from_settings(&settings("   ", "CAM B"))
+            .await
+            .expect("serial_port fallback");
+        assert_eq!(transport.source_name, "CAM B");
+    }
+
+    #[tokio::test]
+    async fn from_settings_ip_address_wins_over_serial_port() {
+        let transport = NdiControlTransport::from_settings(&settings("CAM A", "CAM B"))
+            .await
+            .expect("ip_address precedence");
+        assert_eq!(transport.source_name, "CAM A");
+    }
+
+    #[tokio::test]
+    async fn from_settings_blank_or_whitespace_names_are_internal_error() {
+        for (ip_address, serial_port) in [("", ""), ("   ", " \t ")] {
+            let err = NdiControlTransport::from_settings(&settings(ip_address, serial_port))
+                .await
+                .expect_err("blank source name");
+            assert!(
+                matches!(err, AppError::Internal(_)),
+                "expected Internal, got {err:?}"
+            );
+        }
     }
 }
