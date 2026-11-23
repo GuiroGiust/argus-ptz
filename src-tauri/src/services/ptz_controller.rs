@@ -293,12 +293,6 @@ impl Default for PtzController {
     }
 }
 
-fn abort_handle(handle: &mut Option<JoinHandle>) {
-    if let Some(handle) = handle.take() {
-        handle.abort();
-    }
-}
-
 impl PtzController {
     pub fn start(&self, app_handle: AppHandle) {
         self.start_with(move |running| run_loop(app_handle, running));
@@ -323,8 +317,11 @@ impl PtzController {
         let token = RunToken::armed();
         let running = Arc::clone(&token.running);
         let previous = std::mem::replace(&mut gate.token, token);
+        // Cooperative exit, no abort: aborting mid-tick could cut a serial
+        // `write_all` mid-frame or skip the zoom half of a stop. The old loop
+        // checks its token right after its next interval tick and exits.
         previous.cancel();
-        abort_handle(&mut gate.handle);
+        gate.handle.take();
         // Spawn while the gate is held so stop cannot miss this handle.
         gate.handle = Some(tauri::async_runtime::spawn(spawn_body(running)));
     }
@@ -333,7 +330,7 @@ impl PtzController {
         let mut gate = self.gate.lock().unwrap();
         gate.token.cancel();
         gate.claimed.store(false, Ordering::SeqCst);
-        abort_handle(&mut gate.handle);
+        gate.handle.take();
     }
 
     pub fn is_running(&self) -> bool {
@@ -358,6 +355,9 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
 
     while running.load(Ordering::SeqCst) {
         interval.tick().await;
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
         let tick_start = Instant::now();
 
         let (joystick, profile, active_camera, manual, ui_speed_scale, armed) = {
@@ -936,9 +936,8 @@ mod tests {
         assert!((m - expected).abs() < 1e-9);
     }
 
-    /// Longer than one PTZ tick so a loop blocked in its sleep only exits
-    /// early when `stop` / the next `start` aborts the task.
-    const BLOCKED_FOR: Duration = Duration::from_millis(1_000);
+    /// Fake loop tick, well under one real tick so exit stays inside `EXIT_WITHIN`.
+    const FAKE_TICK: Duration = Duration::from_millis(10);
     const EXIT_WITHIN: Duration = PTZ_LOOP_INTERVAL;
 
     struct LiveGuard {
@@ -975,7 +974,7 @@ mod tests {
             async move {
                 let _guard = LiveGuard::enter(live, on_exit);
                 while running.load(Ordering::SeqCst) {
-                    tokio::time::sleep(BLOCKED_FOR).await;
+                    tokio::time::sleep(FAKE_TICK).await;
                 }
             }
         });
