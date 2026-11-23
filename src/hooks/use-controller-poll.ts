@@ -17,6 +17,12 @@ function extractVidPid(controllerId: string): string {
   return controllerId;
 }
 
+/** Derived rests/axes/mappings are global. With no active controller, keep applying them. */
+function isDerivedStateTarget(controllerId: string): boolean {
+  const activeId = useControllerStore.getState().activeControllerId;
+  return !activeId || activeId === controllerId;
+}
+
 async function hydrateVendorAndSpeedAxes(controllerId: string, profileName: string | null) {
   const { applyVendorProfileRests, setSpeedAxisNames, setButtonMappings } =
     useControllerStore.getState();
@@ -28,20 +34,24 @@ async function hydrateVendorAndSpeedAxes(controllerId: string, profileName: stri
   }
   try {
     const cp = await invoke<ControllerProfile>("load_controller_profile", { name: profileName });
+    if (!isDerivedStateTarget(controllerId)) return;
     setSpeedAxisNames({
       panTilt: cp.pan_tilt_speed_axis ?? "",
       zoom: cp.zoom_speed_axis ?? "",
     });
     setButtonMappings(cp.mappings ?? []);
   } catch {
+    if (!isDerivedStateTarget(controllerId)) return;
     setSpeedAxisNames({ panTilt: "", zoom: "" });
     setButtonMappings([]);
   }
   try {
     const vidPid = extractVidPid(controllerId);
     const vp = await invoke<VendorProfile>("load_vendor_profile", { vidPid });
+    if (!isDerivedStateTarget(controllerId)) return;
     applyVendorProfileRests(vp);
   } catch {
+    if (!isDerivedStateTarget(controllerId)) return;
     applyVendorProfileRests(null);
   }
 }
@@ -126,6 +136,8 @@ export function useControllerPoll() {
   // Backend auto-activate on connect/restart (and clear on disconnect).
   useTauriEvent<ActiveProfilePayload>("active-profile-changed", (payload) => {
     applyActiveProfileEvent(payload.controller_id, payload.profile_name);
+    const activeId = useControllerStore.getState().activeControllerId;
+    if (activeId && payload.controller_id !== activeId) return;
     void hydrateVendorAndSpeedAxes(payload.controller_id, payload.profile_name);
   });
 
