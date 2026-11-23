@@ -10,15 +10,15 @@
 
 ## Description
 
-Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ring buffer size 1**, Tauri IPC **Channel** (afpk binary hot path; `FramePacketDto` leftover only), and canvas **`CameraFeed`** (`requestAnimationFrame`, no per-frame React state). Per-cell resolution via ResizeObserver + camera re-open; idle thumbnail pacing (≤2 FPS); NDI video receive MVP is live; only RTMP is Coming Soon.
+Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ring buffer size 1**, Tauri IPC **Channel** (afpk binary hot path; no legacy DTO), and canvas **`CameraFeed`** (`requestAnimationFrame`, no per-frame React state). Per-cell resolution via ResizeObserver + camera re-open; idle thumbnail pacing (≤2 FPS); NDI video receive MVP is live; only RTMP is Coming Soon.
 
 ## MVP delivered (US-004-1 … US-004-3)
 
 | Area | As-built |
 |------|----------|
-| `video/` | `traits`, `frame` (+ ring), `manager`, `uvc_source`, `scale` (unused hot path), stubs |
+| `video/` | `traits`, `frame` (+ ring), `manager`, `uvc_source`, `scale` (decode-scale on small cells: `mjpeg_source.rs:18`, `uvc_source.rs:18`), stubs |
 | Commands | `start_video`, `stop_video`, `list_webcam_devices`, `get_webcam_resolutions`, `set_camera_desired_resolution`, `set_camera_capture_mode` |
-| UI | `CameraFeed`, `CameraGrid`, `useCameraCellSize`, `useOperatorIdle`; NDI/RTMP disabled in form |
+| UI | `CameraFeed`, `CameraGrid`, `useCameraCellSize`, `useOperatorIdle`; NDI enabled, RTMP disabled (Coming Soon) in form |
 | Lifecycle | **Self-managed** per feed (not store-orchestrated) — see design decision §2 |
 | Scale | **Camera re-open** to Closest MJPEG; `scale_rgba` tested only |
 | Transport | **JSON Channel** (integer array for bytes) — **not** final binary path |
@@ -80,11 +80,11 @@ Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ri
 - [x] Stopping video cancels the Channel forwarder promptly (no orphan tasks)  
 - [x] Camera status reflects Streaming/Error; `video-error` emitted on fatal capture failure  
 - [x] When device Closest res still exceeds desired by threshold, software scale (or equivalent) reduces payload  
-- [x] Live frames use afpk binary on the hot path (`FramePacketDto` leftover only)  
+- [x] Live frames use afpk binary on the hot path (`to_binary_wire` → `parseBinaryFrame`, no DTO conversion)  
 - [x] `get_webcam_resolutions` returns device-backed formats when available  
 - [x] Manual verification **scaffold** recorded (`docs/verification/epic-004-residual.md`)
 - [ ] **Hardware** measurements recorded (**004-4.8-HW**) — first frame, 1/4-cam memory, idle thumbnail
-- [x] Binary IPC design documented (TODO-Tauri-IPC-binary → [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md)); afpk binary is the hot path, dto leftover
+- [x] Binary IPC design documented (TODO-Tauri-IPC-binary → [video-binary-ipc-design.md](../architecture/video-binary-ipc-design.md)); afpk binary is the hot path (no legacy DTO)
 
 ### Residual tasks (execution order)
 
