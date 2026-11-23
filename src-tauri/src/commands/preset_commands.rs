@@ -312,7 +312,7 @@ pub(crate) async fn save_preset_core(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::CameraSource;
+    use crate::models::{CameraSource, ControlConnectionSettings, PtzPose};
     use crate::services::preset_math::{apply_preset_offset, preset_from_pose};
     use crate::services::CameraManager;
 
@@ -372,5 +372,316 @@ mod tests {
             (0.0, 0.0, 0.0)
         );
         assert!(close(target(&mgr), rel));
+    }
+
+    /// Default control protocol has no transport factory, so `capture_live_pose` is
+    /// `None` and `save_preset_core` stores `set_last_pose`.
+    fn state_with_camera(
+        presets: Vec<CameraPreset>,
+        offset: (f64, f64, f64),
+    ) -> (AppState, tempfile::TempDir, Uuid) {
+        let state = AppState::default();
+        let tmpdir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let camera = CameraSource {
+            id,
+            source_name: "Camera 1".into(),
+            control: ControlConnectionSettings::default(),
+            presets,
+            preset_offset: offset,
+            ..Default::default()
+        };
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            *mgr = CameraManager::load(tmpdir.path().to_path_buf()).unwrap();
+            mgr.add_camera(camera).unwrap();
+        }
+        (state, tmpdir, id)
+    }
+
+    fn pose(pan: f64, tilt: f64, zoom: f64) -> PtzPose {
+        PtzPose { pan, tilt, zoom }
+    }
+
+    fn preset_at(number: u32, name: &str) -> CameraPreset {
+        CameraPreset {
+            id: Uuid::new_v4(),
+            number,
+            name: name.into(),
+            pan: 0.0,
+            tilt: 0.0,
+            zoom: 0.0,
+            focus: 0.0,
+        }
+    }
+
+    fn stored_numbers(state: &AppState, id: &Uuid) -> Vec<u32> {
+        state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(id)
+            .unwrap()
+            .presets
+            .iter()
+            .map(|p| p.number)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn save_preset_core_nil_id_gets_a_new_uuid() {
+        let (state, _tmp, id) = state_with_camera(vec![], (0.0, 0.0, 0.0));
+        state.set_last_pose(id, pose(0.1, 0.0, 0.0));
+
+        let (_, saved) = save_preset_core(
+            &state,
+            &id.to_string(),
+            CameraPreset {
+                id: Uuid::nil(),
+                number: 1,
+                name: "Wide".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!saved.id.is_nil());
+        let stored_id = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(&id)
+            .unwrap()
+            .presets[0]
+            .id;
+        assert_eq!(stored_id, saved.id);
+    }
+
+    #[tokio::test]
+    async fn save_preset_core_blank_name_becomes_preset_n() {
+        let (state, _tmp, id) = state_with_camera(vec![], (0.0, 0.0, 0.0));
+        state.set_last_pose(id, pose(0.1, 0.0, 0.0));
+
+        let (_, saved) = save_preset_core(
+            &state,
+            &id.to_string(),
+            CameraPreset {
+                id: Uuid::new_v4(),
+                number: 4,
+                name: "  \t ".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(saved.number, 4);
+        assert_eq!(saved.name, "Preset 4");
+    }
+
+    #[tokio::test]
+    async fn save_preset_core_number_zero_assigns_max_plus_one_and_renames() {
+        let (state, _tmp, id) = state_with_camera(
+            vec![preset_at(2, "Preset 2"), preset_at(4, "Preset 4")],
+            (0.0, 0.0, 0.0),
+        );
+        state.set_last_pose(id, pose(0.1, 0.0, 0.0));
+
+        let (_, saved) = save_preset_core(
+            &state,
+            &id.to_string(),
+            CameraPreset {
+                id: Uuid::new_v4(),
+                number: 0,
+                name: String::new(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(saved.number, 5);
+        assert_eq!(saved.name, "Preset 5");
+        assert_eq!(stored_numbers(&state, &id), vec![2, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn save_preset_core_same_number_replaces_without_duplicating() {
+        let old_id = Uuid::new_v4();
+        let (state, _tmp, id) = state_with_camera(
+            vec![
+                preset_at(1, "Preset 1"),
+                CameraPreset {
+                    id: old_id,
+                    number: 2,
+                    name: "Old".into(),
+                    pan: 0.9,
+                    tilt: 0.9,
+                    zoom: 0.9,
+                    focus: 1.0,
+                },
+            ],
+            (0.0, 0.0, 0.0),
+        );
+        state.set_last_pose(id, pose(0.15, -0.25, 0.35));
+        let new_id = Uuid::new_v4();
+
+        let (_, saved) = save_preset_core(
+            &state,
+            &id.to_string(),
+            CameraPreset {
+                id: new_id,
+                number: 2,
+                name: "Replaced".into(),
+                focus: 0.5,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(saved.id, new_id);
+        assert_eq!(saved.name, "Replaced");
+        assert_eq!(stored_numbers(&state, &id), vec![1, 2]);
+        let presets = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(&id)
+            .unwrap()
+            .presets
+            .clone();
+        assert!(presets.iter().all(|p| p.id != old_id));
+        assert_eq!(presets.iter().filter(|p| p.number == 2).count(), 1);
+        assert!(close(
+            (saved.pan, saved.tilt, saved.zoom),
+            (0.15, -0.25, 0.35)
+        ));
+    }
+
+    #[tokio::test]
+    async fn save_preset_core_inserts_presets_sorted_by_number() {
+        let (state, _tmp, id) = state_with_camera(
+            vec![preset_at(5, "Preset 5"), preset_at(1, "Preset 1")],
+            (0.0, 0.0, 0.0),
+        );
+        state.set_last_pose(id, pose(0.0, 0.0, 0.0));
+
+        save_preset_core(&state, &id.to_string(), preset_at(3, "Preset 3"))
+            .await
+            .unwrap();
+
+        assert_eq!(stored_numbers(&state, &id), vec![1, 3, 5]);
+    }
+
+    /// B-032: a live/last pose is stored in the New Center frame (`pose - offset`),
+    /// so recall (`stored + offset`) does not apply the offset a second time.
+    #[tokio::test]
+    async fn save_preset_core_stores_last_pose_relative_to_offset() {
+        let offset = (0.2, -0.1, 0.0);
+        let (state, _tmp, id) = state_with_camera(vec![], offset);
+        let protocol = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(&id)
+            .unwrap()
+            .control
+            .protocol
+            .clone();
+        assert!(
+            state
+                .transport_registry
+                .read()
+                .unwrap()
+                .get_factory(&protocol)
+                .is_none(),
+            "default control must have no transport factory"
+        );
+
+        let live = pose(0.55, -0.35, 0.4);
+        state.set_last_pose(id, live);
+        let expected = preset_from_pose(live.pan, live.tilt, live.zoom, offset);
+
+        let (_, saved) = save_preset_core(
+            &state,
+            &id.to_string(),
+            CameraPreset {
+                id: Uuid::new_v4(),
+                number: 1,
+                name: "Preset 1".into(),
+                pan: live.pan,
+                tilt: live.tilt,
+                zoom: live.zoom,
+                focus: 0.0,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            close((saved.pan, saved.tilt, saved.zoom), expected),
+            "stored {:?} != preset_from_pose {:?}",
+            (saved.pan, saved.tilt, saved.zoom),
+            expected
+        );
+        assert!(
+            !close(
+                (saved.pan, saved.tilt, saved.zoom),
+                (live.pan, live.tilt, live.zoom)
+            ),
+            "offset was not removed from the stored pose"
+        );
+        let persisted = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(&id)
+            .unwrap()
+            .presets[0]
+            .clone();
+        assert!(close(
+            (persisted.pan, persisted.tilt, persisted.zoom),
+            expected
+        ));
+    }
+
+    #[tokio::test]
+    async fn save_preset_core_bad_uuid_and_unknown_camera_return_stable_codes() {
+        let (state, _tmp, _id) = state_with_camera(vec![], (0.0, 0.0, 0.0));
+
+        let bad = save_preset_core(&state, "not-a-uuid", CameraPreset::default())
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code, "Internal");
+
+        let missing = Uuid::new_v4();
+        let unknown = save_preset_core(&state, &missing.to_string(), preset_at(1, "Preset 1"))
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.code, "CameraNotFound");
+    }
+
+    #[test]
+    fn set_offset_only_clamps_pan_and_tilt_to_unit_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        let id = Uuid::new_v4();
+        mgr.add_camera(CameraSource {
+            id,
+            source_name: "Camera 1".into(),
+            control: ControlConnectionSettings::default(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let camera = set_offset_only(&mut mgr, &id, &id.to_string(), (2.0, -2.0, 0.5)).unwrap();
+
+        assert!(close(camera.preset_offset, (1.0, -1.0, 0.5)));
+        assert!(close(
+            mgr.get_camera(&id).unwrap().preset_offset,
+            (1.0, -1.0, 0.5)
+        ));
     }
 }
