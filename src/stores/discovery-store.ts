@@ -8,6 +8,10 @@ import { getErrorMessage } from "../lib/error-message";
 // Belt-and-suspenders fallback timer: if the DISCOVERY_STOPPED event is missed,
 // the frontend still clears scanning after timeoutMs + grace.
 let stopTimer: ReturnType<typeof setTimeout> | null = null;
+// Set only by the fallback timer so a late "not running" rejection is not shown.
+let fallbackStop = false;
+
+const DISCOVERY_NOT_RUNNING = "Discovery is not running";
 
 function clearStopTimer() {
   if (stopTimer !== null) {
@@ -52,6 +56,7 @@ export const useDiscoveryStore = create<DiscoveryStore>()(
         if (timeoutMs && timeoutMs > 0) {
           stopTimer = setTimeout(() => {
             stopTimer = null;
+            fallbackStop = true;
             void useDiscoveryStore.getState().stopScan();
           }, timeoutMs + 1000);
         }
@@ -65,17 +70,25 @@ export const useDiscoveryStore = create<DiscoveryStore>()(
     },
 
     stopScan: async () => {
+      const fromFallback = fallbackStop;
+      fallbackStop = false;
       clearStopTimer();
+      let nextError: string | undefined;
       try {
         await invoke("stop_discovery");
-        set((state) => {
-          state.scanning = false;
-        });
       } catch (err) {
-        set((state) => {
-          state.error = getErrorMessage(err);
-        });
+        const message = getErrorMessage(err);
+        // The scan thread already exited; the fallback stop is expected to fail.
+        if (!(fromFallback && message === DISCOVERY_NOT_RUNNING)) {
+          nextError = message;
+        }
       }
+      set((state) => {
+        state.scanning = false;
+        if (nextError !== undefined) {
+          state.error = nextError;
+        }
+      });
     },
 
     addDevice: (device) =>
@@ -105,6 +118,7 @@ export const useDiscoveryStore = create<DiscoveryStore>()(
 
     cleanup: () => {
       clearStopTimer();
+      fallbackStop = false;
     },
   })),
 );

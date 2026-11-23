@@ -54,3 +54,68 @@ describe("discovery store errors", () => {
     expect(useDiscoveryStore.getState().error).not.toBe("[object Object]");
   });
 });
+
+const notRunning = {
+  code: "Internal",
+  message: "Discovery is not running",
+  detail: null,
+};
+
+describe("discovery stop fallback", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    useDiscoveryStore.getState().cleanup();
+    vi.useRealTimers();
+  });
+
+  it("clears scanning without an error when the fallback stop is rejected as not running", async () => {
+    h.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "stop_discovery") throw notRunning;
+      return undefined;
+    });
+
+    await useDiscoveryStore.getState().startScan(5000);
+
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+    expect(h.invoke).toHaveBeenCalledWith("start_discovery", { timeoutMs: 5000 });
+    expect(useDiscoveryStore.getState().scanning).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(5999);
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+    expect(h.invoke).toHaveBeenLastCalledWith("stop_discovery");
+    expect(useDiscoveryStore.getState().scanning).toBe(false);
+    expect(useDiscoveryStore.getState().error).toBeNull();
+  });
+
+  it("user stop rejection clears scanning and keeps the error", async () => {
+    useDiscoveryStore.setState({ scanning: true, error: null });
+    h.invoke.mockRejectedValue(notRunning);
+
+    await useDiscoveryStore.getState().stopScan();
+
+    expect(h.invoke).toHaveBeenCalledWith("stop_discovery");
+    expect(useDiscoveryStore.getState().scanning).toBe(false);
+    expect(useDiscoveryStore.getState().error).toBe("Discovery is not running");
+  });
+
+  it("setScanning(false) clears the fallback timer so stop_discovery is not invoked late", async () => {
+    h.invoke.mockResolvedValue(undefined);
+
+    await useDiscoveryStore.getState().startScan(5000);
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+
+    useDiscoveryStore.getState().setScanning(false);
+    await vi.advanceTimersByTimeAsync(6000);
+
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+    expect(h.invoke.mock.calls.some((call) => call[0] === "stop_discovery")).toBe(false);
+    expect(useDiscoveryStore.getState().scanning).toBe(false);
+  });
+});
