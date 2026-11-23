@@ -816,7 +816,87 @@ fn should_poll_axis(multi_report_ids: bool, axis_report_id: u8, buffer_report_id
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_hid_value, should_poll_axis};
+    use std::collections::HashMap;
+    use std::fs;
+
+    use crate::models::VendorProfile;
+
+    use super::{
+        load_vendor_profiles, normalize_hid_value, preferred_report_id, should_poll_axis,
+        DiscoveredAxis,
+    };
+
+    fn vendor_profile(report_id: u8) -> VendorProfile {
+        VendorProfile {
+            name: "Test Pad".into(),
+            report_id,
+            axes: HashMap::new(),
+            dpads: HashMap::new(),
+        }
+    }
+
+    fn discovered_axis(name: &'static str, report_id: u8) -> DiscoveredAxis {
+        DiscoveredAxis {
+            name,
+            usage_page: 0x01,
+            usage: 0x30,
+            link_collection: 0,
+            report_id,
+            logical_min: 0,
+            logical_max: 255,
+            bit_size: 8,
+            byte_offset: 1,
+            hat_direction: None,
+        }
+    }
+
+    #[test]
+    fn load_vendor_profiles_keeps_one_valid_vid_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = r#"{
+            "name": "DualShock 4",
+            "report_id": 1,
+            "axes": {
+                "left_x": { "offset": 1, "logical_min": 0, "logical_max": 255 }
+            }
+        }"#;
+        fs::write(dir.path().join("054C_09CC.json"), profile).unwrap();
+        fs::write(dir.path().join("bad.json"), "{not json").unwrap();
+        fs::write(dir.path().join("x.txt"), "ignore me").unwrap();
+
+        let profiles = load_vendor_profiles(dir.path());
+        assert_eq!(profiles.len(), 1);
+        let loaded = profiles.get("054C:09CC").expect("VID:PID key");
+        assert_eq!(loaded.name, "DualShock 4");
+        assert_eq!(loaded.report_id, 1);
+    }
+
+    #[test]
+    fn load_vendor_profiles_missing_dir_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-profiles");
+        assert!(load_vendor_profiles(&missing).is_empty());
+    }
+
+    #[test]
+    fn preferred_report_id_vendor_nonzero_wins() {
+        let vp = vendor_profile(3);
+        let axes = [discovered_axis("z", 2), discovered_axis("left_x", 1)];
+        assert_eq!(preferred_report_id(Some(&vp), &axes), Some(3));
+    }
+
+    #[test]
+    fn preferred_report_id_zero_vendor_uses_first_stick_axis() {
+        let vp = vendor_profile(0);
+        let axes = [discovered_axis("z", 2), discovered_axis("left_x", 1)];
+        assert_eq!(preferred_report_id(Some(&vp), &axes), Some(1));
+    }
+
+    #[test]
+    fn preferred_report_id_none_without_vendor_or_stick() {
+        let axes = [discovered_axis("z", 2), discovered_axis("lt", 4)];
+        assert_eq!(preferred_report_id(None, &axes), None);
+    }
 
     #[test]
     fn poll_all_axes_when_single_report_id() {
