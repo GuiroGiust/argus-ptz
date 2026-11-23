@@ -419,6 +419,124 @@ describe("useControllerPoll", () => {
     expect(state.lastCommand).toBe("Zoom In");
   });
 
+  it("leaves the active controller's derived state unchanged when another controller's profile is cleared", async () => {
+    useControllerStore.setState({
+      activeControllerId: CONTROLLER_ID,
+      activeProfileId: PROFILE_NAME,
+      speedAxisNames: { panTilt: "lt", zoom: "rt" },
+      buttonMappings: profileMappings,
+      vendorAxisRests: { pan: 0.15 },
+      lastButtons: "A",
+      lastCommand: "Zoom In",
+    });
+
+    renderHook(() => useControllerPoll());
+    await flush();
+
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: otherPad.id,
+      profile_name: null,
+    });
+
+    expect(invoked("load_controller_profile")).toHaveLength(0);
+    expect(invoked("load_vendor_profile")).toHaveLength(0);
+
+    const state = useControllerStore.getState();
+    expect(state.activeControllerId).toBe(CONTROLLER_ID);
+    expect(state.activeProfileId).toBe(PROFILE_NAME);
+    expect(state.speedAxisNames).toEqual({ panTilt: "lt", zoom: "rt" });
+    expect(state.buttonMappings).toEqual(profileMappings);
+    expect(state.vendorAxisRests).toEqual({ pan: 0.15 });
+    expect(state.lastButtons).toBe("A");
+    expect(state.lastCommand).toBe("Zoom In");
+  });
+
+  it("does not let a controller profile load overwrite state after the active controller changes", async () => {
+    const profileB = {
+      pan_tilt_speed_axis: "rx",
+      zoom_speed_axis: "ry",
+      mappings: [{ action: "Pan Left", primary_button: "X", secondary_button: null }],
+    };
+    const vendorB: VendorProfile = {
+      name: "other",
+      report_id: 1,
+      axes: { zoom: vendorAxis("axis", 0.4) },
+    };
+    const bState = {
+      activeControllerId: otherPad.id,
+      activeProfileId: "ProfileB",
+      speedAxisNames: { panTilt: "rx", zoom: "ry" },
+      buttonMappings: profileB.mappings,
+      vendorAxisRests: { zoom: 0.4 },
+    };
+
+    function defer<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    }
+
+    const profileA = defer<typeof loadedProfile>();
+    const vendorADuringProfile = defer<VendorProfile>();
+    const vendorAAfterSwitch = defer<VendorProfile>();
+    let vendorPhase: "with-profile" | "after-switch" = "with-profile";
+
+    h.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "load_controller_profile") {
+        if (args?.name === "ProfileA") {
+          return vendorPhase === "with-profile" ? profileA.promise : loadedProfile;
+        }
+        if (args?.name === "ProfileB") return profileB;
+      }
+      if (cmd === "load_vendor_profile") {
+        if (args?.vidPid === "054C:09CC") {
+          return vendorPhase === "with-profile" ? vendorADuringProfile.promise : vendorAAfterSwitch.promise;
+        }
+        if (args?.vidPid === "054C:05C4") return vendorB;
+      }
+      return undefined;
+    });
+
+    renderHook(() => useControllerPoll());
+    await flush();
+
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      profile_name: "ProfileA",
+    });
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: otherPad.id,
+      profile_name: "ProfileB",
+    });
+
+    await act(async () => {
+      profileA.resolve(loadedProfile);
+      vendorADuringProfile.resolve(vendorProfile);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(useControllerStore.getState()).toMatchObject(bState);
+
+    vendorPhase = "after-switch";
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: CONTROLLER_ID,
+      profile_name: "ProfileA",
+    });
+    await emit(EVENTS.ACTIVE_PROFILE_CHANGED, {
+      controller_id: otherPad.id,
+      profile_name: "ProfileB",
+    });
+
+    await act(async () => {
+      vendorAAfterSwitch.resolve(vendorProfile);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(useControllerStore.getState()).toMatchObject(bState);
+  });
+
   it("leaves the controller list unchanged when list_controllers rejects", async () => {
     useControllerStore.setState({ controllers: [pad] });
     h.invoke.mockImplementation(async (cmd: string) => {
