@@ -159,3 +159,100 @@ impl AppState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::{lock, ReconnectGate};
+
+    #[test]
+    fn try_begin_holds_slot_until_guard_drops() {
+        let gate = ReconnectGate::default();
+        let id = Uuid::new_v4();
+
+        let guard = gate.try_begin(id).expect("slot starts free");
+        assert!(
+            gate.try_begin(id).is_none(),
+            "second try_begin is refused while the guard is alive"
+        );
+        drop(guard);
+        assert!(
+            gate.try_begin(id).is_some(),
+            "slot is free again after the guard drops"
+        );
+    }
+
+    #[test]
+    fn try_begin_distinct_ids_are_independent() {
+        let gate = ReconnectGate::default();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+
+        let guard_a = gate.try_begin(a).expect("a starts free");
+        let guard_b = gate.try_begin(b).expect("b is free while a is held");
+        assert!(gate.try_begin(a).is_none(), "a stays held");
+        drop(guard_a);
+        assert!(gate.try_begin(a).is_some(), "a freed without releasing b");
+        assert!(gate.try_begin(b).is_none(), "b still held");
+        drop(guard_b);
+    }
+
+    #[test]
+    fn set_auto_reconnect_toggles() {
+        let gate = ReconnectGate::default();
+        let id = Uuid::new_v4();
+
+        assert!(!gate.auto_reconnect(&id), "default is off");
+        gate.set_auto_reconnect(id, true);
+        assert!(gate.auto_reconnect(&id));
+        gate.set_auto_reconnect(id, false);
+        assert!(!gate.auto_reconnect(&id));
+    }
+
+    #[test]
+    fn set_auto_reconnect_off_unknown_is_noop() {
+        let gate = ReconnectGate::default();
+        let unknown = Uuid::new_v4();
+        let kept = Uuid::new_v4();
+
+        gate.set_auto_reconnect(kept, true);
+        gate.set_auto_reconnect(unknown, false);
+        assert!(!gate.auto_reconnect(&unknown));
+        assert!(gate.auto_reconnect(&kept), "other ids stay flagged");
+    }
+
+    #[test]
+    fn guard_drop_after_panic_frees_poisoned_slot() {
+        let gate = ReconnectGate::default();
+        let id = Uuid::new_v4();
+
+        let panicked = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = gate.try_begin(id).expect("slot starts free");
+                    // Poison `in_flight` while the guard is still alive. Drop then
+                    // runs on the outer unwind and must take the poisoned lock
+                    // (`lock`'s `unwrap_or_else(into_inner)`).
+                    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _held = lock(&gate.in_flight);
+                        panic!("poison in_flight");
+                    }));
+                    assert!(poisoned.is_err(), "panic while holding in_flight");
+                    panic!("drop guard during unwind");
+                })
+                .join()
+                .is_err()
+        });
+
+        assert!(panicked, "scoped thread panicked with the guard held");
+        assert!(
+            gate.in_flight.lock().is_err(),
+            "in_flight mutex stays poisoned after the guard drop"
+        );
+        assert!(
+            gate.try_begin(id).is_some(),
+            "poisoned drop still released the slot"
+        );
+    }
+}
