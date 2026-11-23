@@ -80,11 +80,10 @@ export function resolveButtonCommand(
 
 /** Normalize button mapping fields for storage / matching. */
 export function normalizeButtonMapping<T extends ButtonMappingLike>(m: T): T {
+  const secondary = m.secondary_button ? normalizeControlName(m.secondary_button) : "";
   return {
     ...m,
     primary_button: m.primary_button ? normalizeControlName(m.primary_button) : "",
-    secondary_button: m.secondary_button
-      ? normalizeControlName(m.secondary_button)
-      : null,
+    secondary_button: secondary || null,
   };
 }
