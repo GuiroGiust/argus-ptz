@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -241,43 +242,99 @@ fn load_vendor_rests(app: &AppHandle, controller_id: &str) -> HashMap<String, f6
     map
 }
 
-pub struct PtzController {
+/// Cancel flag for one PTZ run.
+///
+/// Each successful start installs a fresh `Arc`. The previous loop keeps the
+/// old one, so a start in the same tick cannot store `true` into a loop that
+/// is already supposed to exit.
+struct RunToken {
     running: Arc<AtomicBool>,
-    handle: Mutex<Option<JoinHandle>>,
+}
+
+impl RunToken {
+    fn armed() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn idle() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn cancel(&self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+struct PtzLoopGate {
+    /// Single-winner claim. Separate from [`RunToken`] so start never
+    /// writes `true` into the flag the previous loop is watching.
+    claimed: AtomicBool,
+    token: RunToken,
+    handle: Option<JoinHandle>,
+}
+
+pub struct PtzController {
+    gate: Mutex<PtzLoopGate>,
 }
 
 impl Default for PtzController {
     fn default() -> Self {
         Self {
-            running: Arc::new(AtomicBool::new(false)),
-            handle: Mutex::new(None),
+            gate: Mutex::new(PtzLoopGate {
+                claimed: AtomicBool::new(false),
+                token: RunToken::idle(),
+                handle: None,
+            }),
         }
     }
 }
 
 impl PtzController {
     pub fn start(&self, app_handle: AppHandle) {
-        if self.is_running() {
+        self.start_with(move |running| run_loop(app_handle, running));
+    }
+
+    /// Spawn at most one loop. `spawn_body` receives that run's cancel flag
+    /// and returns the future to spawn. Tests pass a fake body so they do not
+    /// need an [`AppHandle`].
+    pub(crate) fn start_with<Fut, F>(&self, spawn_body: F)
+    where
+        F: FnOnce(Arc<AtomicBool>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut gate = self.gate.lock().unwrap();
+        if gate
+            .claimed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
-
-        let running = self.running.clone();
-        running.store(true, Ordering::SeqCst);
-
-        let handle = tauri::async_runtime::spawn(async move {
-            run_loop(app_handle, running).await;
-        });
-
-        *self.handle.lock().unwrap() = Some(handle);
+        let token = RunToken::armed();
+        let running = Arc::clone(&token.running);
+        let previous = std::mem::replace(&mut gate.token, token);
+        // Cooperative exit, no abort: aborting mid-tick could cut a serial
+        // `write_all` mid-frame or skip the zoom half of a stop. The old loop
+        // checks its token right after its next interval tick and exits.
+        previous.cancel();
+        gate.handle.take();
+        // Spawn while the gate is held so stop cannot miss this handle.
+        gate.handle = Some(tauri::async_runtime::spawn(spawn_body(running)));
     }
 
     pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
-        self.handle.lock().unwrap().take();
+        let mut gate = self.gate.lock().unwrap();
+        gate.token.cancel();
+        gate.claimed.store(false, Ordering::SeqCst);
+        gate.handle.take();
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.gate.lock().unwrap().claimed.load(Ordering::SeqCst)
     }
 }
 
@@ -298,6 +355,9 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
 
     while running.load(Ordering::SeqCst) {
         interval.tick().await;
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
         let tick_start = Instant::now();
 
         let (joystick, profile, active_camera, manual, ui_speed_scale, armed) = {
@@ -557,6 +617,9 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Barrier;
+
     use super::*;
 
     #[test]
@@ -871,5 +934,175 @@ mod tests {
         let expected = curve_oracle(0.5, CurveType::Bezier, &bezier);
         let m = derive_zoom_speed(&profile, &joystick, 1.0, &rests, 0.4);
         assert!((m - expected).abs() < 1e-9);
+    }
+
+    /// Fake loop tick, well under one real tick so exit stays inside `EXIT_WITHIN`.
+    const FAKE_TICK: Duration = Duration::from_millis(10);
+    const EXIT_WITHIN: Duration = PTZ_LOOP_INTERVAL;
+
+    struct LiveGuard {
+        live: Arc<AtomicUsize>,
+        on_exit: Option<Arc<AtomicBool>>,
+    }
+
+    impl LiveGuard {
+        fn enter(live: Arc<AtomicUsize>, on_exit: Option<Arc<AtomicBool>>) -> Self {
+            live.fetch_add(1, Ordering::SeqCst);
+            Self { live, on_exit }
+        }
+    }
+
+    impl Drop for LiveGuard {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+            if let Some(flag) = &self.on_exit {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn start_loop(
+        ctl: &PtzController,
+        calls: &Arc<AtomicUsize>,
+        live: &Arc<AtomicUsize>,
+        on_exit: Option<Arc<AtomicBool>>,
+    ) {
+        let calls = Arc::clone(calls);
+        let live = Arc::clone(live);
+        ctl.start_with(move |running| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let _guard = LiveGuard::enter(live, on_exit);
+                while running.load(Ordering::SeqCst) {
+                    tokio::time::sleep(FAKE_TICK).await;
+                }
+            }
+        });
+    }
+
+    async fn wait_live(live: &AtomicUsize, want: usize, bound: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            if live.load(Ordering::SeqCst) == want {
+                return true;
+            }
+            if start.elapsed() > bound {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_start_runs_exactly_one_loop() {
+        let ctl = Arc::new(PtzController::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let ctl = Arc::clone(&ctl);
+            let calls = Arc::clone(&calls);
+            let live = Arc::clone(&live);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                start_loop(&ctl, &calls, &live, None);
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "two concurrent starts must spawn one loop"
+        );
+        assert!(
+            wait_live(&live, 1, Duration::from_millis(500)).await,
+            "live={}",
+            live.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        ctl.stop();
+    }
+
+    #[tokio::test]
+    async fn stop_then_start_old_loop_exits_within_one_tick() {
+        let ctl = PtzController::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let old_exited = Arc::new(AtomicBool::new(false));
+
+        start_loop(&ctl, &calls, &live, Some(Arc::clone(&old_exited)));
+        assert!(
+            wait_live(&live, 1, Duration::from_millis(500)).await,
+            "first loop did not start"
+        );
+
+        ctl.stop();
+        start_loop(&ctl, &calls, &live, None);
+
+        let start = Instant::now();
+        while !old_exited.load(Ordering::SeqCst) && start.elapsed() < EXIT_WITHIN {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            old_exited.load(Ordering::SeqCst),
+            "previous loop still running after one tick ({}ms)",
+            start.elapsed().as_millis()
+        );
+        assert!(
+            wait_live(&live, 1, Duration::from_millis(500)).await,
+            "expected one live loop, live={}",
+            live.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        assert!(ctl.is_running());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        ctl.stop();
+    }
+
+    #[tokio::test]
+    async fn stop_clears_running_flag_and_loop() {
+        let ctl = PtzController::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        start_loop(&ctl, &calls, &live, None);
+        assert!(
+            wait_live(&live, 1, Duration::from_millis(500)).await,
+            "loop did not start"
+        );
+
+        ctl.stop();
+        assert!(!ctl.is_running());
+        assert!(
+            wait_live(&live, 0, EXIT_WITHIN).await,
+            "loop still live after stop, live={}",
+            live.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn second_sequential_start_is_noop() {
+        let ctl = PtzController::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        start_loop(&ctl, &calls, &live, None);
+        start_loop(&ctl, &calls, &live, None);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            wait_live(&live, 1, Duration::from_millis(500)).await,
+            "live={}",
+            live.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        assert!(ctl.is_running());
+        ctl.stop();
     }
 }
