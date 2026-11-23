@@ -38,6 +38,89 @@ mod protocol_tests {
         assert_eq!(normalize_video_protocol("Ndi"), "Ndi");
         assert_eq!(normalize_video_protocol("NDI"), "Ndi");
     }
+
+    #[test]
+    fn normalizes_usb_webcam_rtmp_none_and_unknown() {
+        assert_eq!(normalize_video_protocol(" usb "), "Uvc");
+        assert_eq!(normalize_video_protocol("USB"), "Uvc");
+        assert_eq!(normalize_video_protocol("WEBCAM"), "Uvc");
+        assert_eq!(normalize_video_protocol(" Webcam "), "Uvc");
+        assert_eq!(normalize_video_protocol("rtmp"), "Rtmp");
+        assert_eq!(normalize_video_protocol(" RTMP "), "Rtmp");
+        assert_eq!(normalize_video_protocol("none"), "None");
+        assert_eq!(normalize_video_protocol("NONE"), "None");
+        // Unknown tokens keep their trimmed spelling.
+        assert_eq!(normalize_video_protocol("Foo"), "Foo");
+        assert_eq!(normalize_video_protocol("  Foo  "), "Foo");
+    }
+
+    #[test]
+    fn whitespace_only_collapses_to_uvc() {
+        assert_eq!(normalize_video_protocol("   "), "Uvc");
+        assert_eq!(normalize_video_protocol("\t"), "Uvc");
+        assert_eq!(normalize_video_protocol(" \n "), "Uvc");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_control_settings;
+    use crate::models::{CameraProtocol, ControlConnectionSettings};
+
+    fn sample(protocol: CameraProtocol, port: u16) -> ControlConnectionSettings {
+        ControlConnectionSettings {
+            protocol,
+            ip_address: "10.1.2.3".into(),
+            port,
+            serial_port: "COM4".into(),
+            default_pan_tilt_speed: 0.42,
+            default_zoom_speed: 0.77,
+            uvc_device_name: "Face Cam".into(),
+            uvc_device_index: 3,
+        }
+    }
+
+    fn assert_only_port_may_change(input: &ControlConnectionSettings, port: u16) {
+        let out = resolve_control_settings(input);
+        assert_eq!(out.protocol, input.protocol);
+        assert_eq!(out.ip_address, input.ip_address);
+        assert_eq!(out.serial_port, input.serial_port);
+        assert_eq!(
+            out.default_pan_tilt_speed.to_bits(),
+            input.default_pan_tilt_speed.to_bits()
+        );
+        assert_eq!(
+            out.default_zoom_speed.to_bits(),
+            input.default_zoom_speed.to_bits()
+        );
+        assert_eq!(out.uvc_device_name, input.uvc_device_name);
+        assert_eq!(out.uvc_device_index, input.uvc_device_index);
+        assert_eq!(out.port, port);
+    }
+
+    #[test]
+    fn port_zero_visca_udp_defaults_to_52381() {
+        assert_only_port_may_change(&sample(CameraProtocol::ViscaUdp, 0), 52381);
+    }
+
+    #[test]
+    fn port_zero_obsbot_osc_defaults_to_16284() {
+        assert_only_port_may_change(&sample(CameraProtocol::ObsbotOsc, 0), 16284);
+    }
+
+    #[test]
+    fn port_zero_uvc_and_none_stay_zero() {
+        assert_only_port_may_change(&sample(CameraProtocol::Uvc, 0), 0);
+        assert_only_port_may_change(&sample(CameraProtocol::None, 0), 0);
+    }
+
+    #[test]
+    fn nonzero_port_is_kept() {
+        assert_only_port_may_change(&sample(CameraProtocol::ViscaUdp, 1259), 1259);
+        assert_only_port_may_change(&sample(CameraProtocol::ObsbotOsc, 9000), 9000);
+        assert_only_port_may_change(&sample(CameraProtocol::Uvc, 1), 1);
+        assert_only_port_may_change(&sample(CameraProtocol::None, 80), 80);
+    }
 }
 
 #[tauri::command]
