@@ -3,6 +3,8 @@
 //! On Windows, reports **self + descendant processes** (WebView2 GPU/renderer
 //! children) so Task Manager “WebView2” peaks are not invisible to the in-app meter.
 
+use std::collections::HashSet;
+
 use serde::Serialize;
 
 use crate::models::AppErrorDto;
@@ -43,9 +45,45 @@ pub fn get_process_memory() -> CmdResult<ProcessMemoryDto> {
     }
 }
 
+/// Pids in the subtree of `self_pid`, including `self_pid`.
+/// `pairs` are `(pid, ppid)` edges from a process snapshot.
+///
+/// The Windows snapshot walk is the production caller. Off Windows the
+/// helpers stay compiled for unit tests; `dead_code` is allowed there so
+/// `cargo clippy --all-targets -D warnings` does not flag them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn descendant_pids(self_pid: u32, pairs: &[(u32, u32)]) -> HashSet<u32> {
+    use std::collections::{HashMap, VecDeque};
+
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, ppid) in pairs {
+        children.entry(ppid).or_default().push(pid);
+    }
+
+    let mut tree = HashSet::new();
+    let mut q = VecDeque::new();
+    tree.insert(self_pid);
+    q.push_back(self_pid);
+    while let Some(pid) = q.pop_front() {
+        if let Some(kids) = children.get(&pid) {
+            for &k in kids {
+                if tree.insert(k) {
+                    q.push_back(k);
+                }
+            }
+        }
+    }
+    tree
+}
+
+/// Bytes to mebibytes, one decimal place (same rounding as the memory gate).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn round_mib(bytes: u64) -> f64 {
+    ((bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0
+}
+
 #[cfg(windows)]
 fn windows_tree_memory() -> CmdResult<ProcessMemoryDto> {
-    use std::collections::{HashMap, HashSet, VecDeque};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -95,13 +133,10 @@ fn windows_tree_memory() -> CmdResult<ProcessMemoryDto> {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..std::mem::zeroed()
         };
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
-                children
-                    .entry(entry.th32ParentProcessID)
-                    .or_default()
-                    .push(entry.th32ProcessID);
+                pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
                 }
@@ -109,20 +144,7 @@ fn windows_tree_memory() -> CmdResult<ProcessMemoryDto> {
         }
         let _ = CloseHandle(snap);
 
-        // BFS descendants of self.
-        let mut tree: HashSet<u32> = HashSet::new();
-        let mut q = VecDeque::new();
-        tree.insert(self_pid);
-        q.push_back(self_pid);
-        while let Some(pid) = q.pop_front() {
-            if let Some(kids) = children.get(&pid) {
-                for &k in kids {
-                    if tree.insert(k) {
-                        q.push_back(k);
-                    }
-                }
-            }
-        }
+        let tree = descendant_pids(self_pid, &pairs);
 
         let mut tree_ws = self_ws;
         let mut count = 1u32;
@@ -136,15 +158,56 @@ fn windows_tree_memory() -> CmdResult<ProcessMemoryDto> {
             }
         }
 
-        let round = |b: u64| ((b as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
-
         Ok(ProcessMemoryDto {
-            working_set_mb: round(self_ws),
-            private_mb: round(self_priv),
-            tree_working_set_mb: round(tree_ws),
+            working_set_mb: round_mib(self_ws),
+            private_mb: round_mib(self_priv),
+            tree_working_set_mb: round_mib(tree_ws),
             process_count: count,
             platform: "windows".into(),
             note: "tree_working_set_mb includes WebView2 child processes (compare to Task Manager total for Argus + WebView2)".into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descendant_pids_self_only() {
+        assert_eq!(descendant_pids(7, &[]), HashSet::from([7]));
+    }
+
+    #[test]
+    fn descendant_pids_includes_grandchildren() {
+        // self=1, child=2, grandchild=3
+        let pairs = [(2, 1), (3, 2)];
+        assert_eq!(descendant_pids(1, &pairs), HashSet::from([1, 2, 3]));
+    }
+
+    #[test]
+    fn descendant_pids_excludes_unrelated() {
+        let pairs = [(2, 1), (3, 2), (9, 8), (8, 40)];
+        let tree = descendant_pids(1, &pairs);
+        assert_eq!(tree, HashSet::from([1, 2, 3]));
+        assert!(!tree.contains(&8) && !tree.contains(&9) && !tree.contains(&40));
+    }
+
+    #[test]
+    fn descendant_pids_cycle_terminates() {
+        // a=1 -> b=2 -> a
+        let pairs = [(2, 1), (1, 2)];
+        assert_eq!(descendant_pids(1, &pairs), HashSet::from([1, 2]));
+    }
+
+    #[test]
+    fn round_mib_one_mib() {
+        assert_eq!(round_mib(1024 * 1024), 1.0);
+    }
+
+    #[test]
+    fn round_mib_one_and_half_mib_plus_one_byte() {
+        let one_and_half_plus = (1024 * 1024) + (512 * 1024) + 1;
+        assert_eq!(round_mib(one_and_half_plus), 1.5);
     }
 }
