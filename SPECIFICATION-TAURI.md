@@ -311,7 +311,7 @@ impl TransportRegistry {
 | OBSBOT OSC | `ObsbotOscTransport` | DONE | `rosc` + UDP port 16284, gimbal PTZ, 50ms debounce; extra OSC builders unit-tested |
 | None (no control) | — | DONE | No factory; `connect_camera` → Connected without socket; PTZ loop skips |
 | **USB/UVC Control** | `UvcControlTransport` | **DONE** (Windows) | DirectShow `IAMCameraControl` pan/tilt/zoom; non-Windows stub. Story **US-003-6**. Design: [docs/architecture/uvc-control-transport.md](./docs/architecture/uvc-control-transport.md) |
-| NDI Control | `NdiTransport` | STUB | Future C FFI or sidecar via `tauri-plugin-shell` (separate from UVC control) |
+| NDI Control | `NdiControlTransport` | implemented (ndi_control.rs), hw-unverified | Windows NDI PTZ via active video receiver or short-lived receiver; registered for `CameraProtocol::Ndi` (separate from UVC control) |
 
 ### 4.4 Protocol Feature Matrix
 
@@ -368,7 +368,7 @@ pub trait VideoSource: Send + Sync {
 
 - **Option A (recommended):** C++/CLI sidecar process. Package existing NDIWrapper as standalone exe, launch via `tauri-plugin-shell`, JSON-RPC over stdin/stdout.
 - **Option B:** C FFI DLL + Rust `bindgen`. Thin C wrapper over NDI C SDK. No process boundary.
-- Frontend: NDI selectors disabled with "Coming Soon" placeholder until integrated.
+- Frontend: NDI video receive and **NDI PTZ control** are selectable; control is implemented (`ndi_control.rs`), hw-unverified (Windows only). RTMP remains "Coming Soon".
 
 ### 5.5 RTMP
 

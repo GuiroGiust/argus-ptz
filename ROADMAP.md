@@ -98,7 +98,7 @@ A cross-platform desktop application for independent control of multiple PTZ cam
 ### Residual delivered: US-003-6 UVC / USB PTZ Control Transport
 * **Status:** Implemented 2026-07-16 (Windows DirectShow `IAMCameraControl` MVP).
 * **Docs:** [EPIC-003](./docs/epics/EPIC-003-Discovery-Protocols.md) · [uvc-control-transport.md](./docs/architecture/uvc-control-transport.md)
-* **Follow-up (optional):** shared UVC video+control session if dual-open blocks live PTZ; NDI **control** remains a separate stub.
+* **Follow-up (optional):** shared UVC video+control session if dual-open blocks live PTZ. NDI **control** is implemented (`ndi_control.rs`), hw-unverified (Windows only).
 
 ---
 

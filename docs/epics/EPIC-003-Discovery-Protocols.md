@@ -4,15 +4,15 @@
 **Priority:** Medium  
 **Estimated Effort:** 2 weeks (+ residual polish) + ~1 week UVC control  
 **Dependencies:** EPIC-001  
-**Last Updated:** 2026-07-16 (US-003-7 stretch planned)  
-**Verified against code:** 2026-07-16 (core + US-003-6 Windows MVP)
+**Last Updated:** 2026-11-23 (NDI control status sync)
+**Verified against code:** 2026-07-16 (core + US-003-6 Windows MVP); 2026-11-23 (NDI control)
 
 ## Description
 This epic implements background device discovery for network cameras (VISCA UDP broadcast scans on port 52381), local serial ports, and UVC webcams. It expands camera control transports with VISCA over Serial, OBSBOT OSC (UDP port 16284), and **UVC USB PTZ** (`IAMCameraControl` on Windows). It also delivers the 3-column Camera Configuration Dialog (discovery, video, control), including residual completeness work (Add Camera reliability, real Test Connection, control protocol **None**).
 
 **Not in this epic (see EPIC-004):** live grid video pipeline, multi-cam resolution/idle, NDI **video**.  
 **Not in this epic (see EPIC-005):** presets UI/patrols/latency dashboard/OBS WebSocket.  
-**Not implemented here:** NDI **control** transport (remains separate stub). Shared UVC video+control session (design S2) is optional follow-up.
+**Separate follow-up:** NDI **control** transport is implemented (`ndi_control.rs`), hw-unverified (Windows only). Shared UVC video+control session (design S2) is optional follow-up.
 
 ## Implementation status (as-built)
 
@@ -207,7 +207,7 @@ Cross-check vs `SPECIFICATION-TAURI.md`. Core stories are done; open items below
 | OBSBOT manual Kelvin WB + AI/tracking UI | Feature matrix | **US-003-7 implemented** (Kelvin + AI/tracking/lock) | Optional HW smoke |
 | OBSBOT live position query | Historical stretch idea | **Rejected** (slow + noisy) | Software pose only |
 | **USB/UVC control transport** | Spec DONE | **Implemented** (Windows) | US-003-6 |
-| NDI control transport | Spec STUB | Not implemented | Future (not US-003-6) |
+| NDI control transport | Spec: implemented (`ndi_control.rs`), hw-unverified | Implemented (Windows), hw-unverified | Separate follow-up (not US-003-6) |
 | UVC control + video shared session | Design S2 | Deferred | Optional if dual-open blocks live PTZ |
 | Auto-reconnect 5s | Reliability NFR | Wired: loop spawned after load, aborted on close | — |
 
