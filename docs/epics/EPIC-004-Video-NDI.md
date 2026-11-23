@@ -17,7 +17,7 @@ Live UVC video in the camera grid via **nokhwa** (dedicated `std::thread`), **ri
 | Area | As-built |
 |------|----------|
 | `video/` | `traits`, `frame` (+ ring), `manager`, `uvc_source`, `scale` (unused hot path), stubs |
-| Commands | `start_video`, `stop_video`, `list_webcam_devices`, `get_webcam_resolutions` (stub list), `set_camera_desired_resolution`, `set_camera_capture_mode` |
+| Commands | `start_video`, `stop_video`, `list_webcam_devices`, `get_webcam_resolutions`, `set_camera_desired_resolution`, `set_camera_capture_mode` |
 | UI | `CameraFeed`, `CameraGrid`, `useCameraCellSize`, `useOperatorIdle`; NDI/RTMP disabled in form |
 | Lifecycle | **Self-managed** per feed (not store-orchestrated) — see design decision §2 |
 | Scale | **Camera re-open** to Closest MJPEG; `scale_rgba` tested only |
