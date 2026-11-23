@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../../lib/error-message";
 
 interface ProcessMemoryDto {
   working_set_mb: number;
@@ -41,7 +42,7 @@ export function ProcessMemoryPanel() {
       setMem(m);
       setError(null);
     } catch (e) {
-      setError(String(e));
+      setError(getErrorMessage(e));
     } finally {
       setSampling(false);
     }

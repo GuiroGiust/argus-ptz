@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { immer } from "zustand/middleware/immer";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../lib/error-message";
 import type { HotkeyChord } from "../lib/hotkeys";
 import { canonicalizeChord, defaultHotkeyBindings } from "../lib/hotkeys";
 
@@ -81,7 +82,7 @@ export const useHotkeyStore = create<HotkeyStore>()(
           state.bindings = defaultHotkeyBindings();
           state.loaded = true;
           state.loading = false;
-          state.error = String(e);
+          state.error = getErrorMessage(e);
         });
       }
     },

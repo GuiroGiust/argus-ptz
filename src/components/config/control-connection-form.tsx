@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../../lib/error-message";
 import type { CameraProtocol, ControlConnectionSettings, UvcSettings } from "../../lib/constants";
 import { DEFAULTS } from "../../lib/constants";
 
@@ -54,7 +55,7 @@ export function ControlConnectionForm({
       setSerialPorts(list ?? []);
     } catch (e) {
       setSerialPorts([]);
-      setPortsError(String(e));
+      setPortsError(getErrorMessage(e));
     } finally {
       setPortsLoading(false);
     }

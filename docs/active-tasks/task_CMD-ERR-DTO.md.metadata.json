@@ -1,0 +1,10 @@
+{
+  "taskId": "task_CMD-ERR-DTO",
+  "epicId": "CMD-ERR-DTO",
+  "storyId": "CMD-ERR-DTO",
+  "status": "in_review",
+  "priority": "high",
+  "createdAt": "2026-11-23T00:00:00Z",
+  "updatedAt": "2026-11-23T00:00:00Z",
+  "assignedSkill": "tauri-rust-architect"
+}

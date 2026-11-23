@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { getErrorMessage } from "../../lib/error-message";
 import { useHotkeyStore } from "../../stores/hotkey-store";
 import {
   applyModifierKeyState,
@@ -61,7 +62,7 @@ export function HotkeysPanel() {
             : `${formatChord(chord)} → ${action}`,
         );
       } catch (e) {
-        setStatus(String(e));
+        setStatus(getErrorMessage(e));
       } finally {
         setBusy(false);
         setRecordingAction(null);
@@ -98,7 +99,7 @@ export function HotkeysPanel() {
             setStatus(`Cleared binding for ${action}`);
             setRecordingAction(null);
           })
-          .catch((err) => setStatus(String(err)))
+          .catch((err) => setStatus(getErrorMessage(err)))
           .finally(() => setBusy(false));
         return;
       }
@@ -132,7 +133,7 @@ export function HotkeysPanel() {
       setStatus("Defaults restored");
       setPendingConflict(null);
     } catch (e) {
-      setStatus(String(e));
+      setStatus(getErrorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -260,7 +261,7 @@ export function HotkeysPanel() {
                       onClick={() => {
                         void clearBinding(action)
                           .then(() => setStatus(`Cleared ${action}`))
-                          .catch((err) => setStatus(String(err)));
+                          .catch((err) => setStatus(getErrorMessage(err)));
                       }}
                       className="shrink-0 rounded px-2 py-1 text-xs border border-border text-content-secondary hover:border-red-500/60 hover:text-red-400 disabled:opacity-30 transition-colors"
                       title="Clear binding"

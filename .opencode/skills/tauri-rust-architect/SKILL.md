@@ -47,13 +47,13 @@ You are an expert Tauri 2 + Rust architect. Your role is to guide the implementa
 ## 4. Structured Error Handling
 
 - **Error Hierarchy:** Define all domain errors under a unified custom `AppError` enum using the `thiserror` crate.
-- **IPC Propagation:** Convert backend Rust errors to serializable frontend Data Transfer Objects (`AppErrorDto`) before returning across Tauri command boundaries. Always call `.to_dto()` inside command handlers:
+- **IPC Propagation:** Convert backend Rust errors to serializable frontend Data Transfer Objects (`AppErrorDto`) before returning across Tauri command boundaries. `code` is the `AppError` variant name only (explicit match, never `Debug`). One conversion: `impl From<AppError> for AppErrorDto`. Use `?` or `.map_err(AppErrorDto::from)`:
   ```rust
   #[tauri::command]
   pub async fn connect_camera(id: Uuid, state: State<'_, AppState>) -> Result<(), AppErrorDto> {
       state.camera_manager.write().await
           .connect(&id).await
-          .map_err(|e| e.to_dto())
+          .map_err(AppErrorDto::from)
   }
   ```
 

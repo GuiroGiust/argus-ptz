@@ -5,6 +5,10 @@
 
 use serde::Serialize;
 
+use crate::models::AppErrorDto;
+
+type CmdResult<T> = Result<T, AppErrorDto>;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProcessMemoryDto {
     /// Working set of the main Argus process only (MiB).
@@ -21,7 +25,7 @@ pub struct ProcessMemoryDto {
 }
 
 #[tauri::command]
-pub fn get_process_memory() -> Result<ProcessMemoryDto, String> {
+pub fn get_process_memory() -> CmdResult<ProcessMemoryDto> {
     #[cfg(windows)]
     {
         windows_tree_memory()
@@ -40,16 +44,14 @@ pub fn get_process_memory() -> Result<ProcessMemoryDto, String> {
 }
 
 #[cfg(windows)]
-fn windows_tree_memory() -> Result<ProcessMemoryDto, String> {
+fn windows_tree_memory() -> CmdResult<ProcessMemoryDto> {
     use std::collections::{HashMap, HashSet, VecDeque};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_INFORMATION,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -79,14 +81,16 @@ fn windows_tree_memory() -> Result<ProcessMemoryDto, String> {
         // Self via current process handle (always works).
         let mut self_counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
         self_counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        GetProcessMemoryInfo(GetCurrentProcess(), &mut self_counters, self_counters.cb)
-            .map_err(|e| format!("GetProcessMemoryInfo failed: {e}"))?;
+        GetProcessMemoryInfo(GetCurrentProcess(), &mut self_counters, self_counters.cb).map_err(
+            |e| crate::models::AppError::Internal(format!("GetProcessMemoryInfo failed: {e}")),
+        )?;
         let self_ws = self_counters.WorkingSetSize as u64;
         let self_priv = self_counters.PagefileUsage as u64;
 
         // Snapshot process parent map.
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-            .map_err(|e| format!("CreateToolhelp32Snapshot: {e}"))?;
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|e| {
+            crate::models::AppError::Internal(format!("CreateToolhelp32Snapshot: {e}"))
+        })?;
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..std::mem::zeroed()
