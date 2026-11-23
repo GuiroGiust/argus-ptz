@@ -8,8 +8,13 @@ use crate::transports::obsbot_osc::ObsbotOscTransport;
 use crate::transports::traits::CameraTransport;
 
 /// Normalize control names for matching (L1, LT, DPAD_UP, …).
+///
+/// Collapses any whitespace run to a single `_`, matching TS `normalizeControlName`.
 pub fn normalize_control_name(name: &str) -> String {
-    name.trim().replace(' ', "_").to_uppercase()
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_uppercase()
 }
 
 /// Dispatches controller button presses to application actions based on the
@@ -686,6 +691,11 @@ mod tests {
     fn normalize_uppercases() {
         assert_eq!(normalize_control_name("l1"), "L1");
         assert_eq!(normalize_control_name("lt"), "LT");
+        assert_eq!(normalize_control_name(" dpad up "), "DPAD_UP");
+        assert_eq!(normalize_control_name("DPAD  UP"), "DPAD_UP");
+        assert_eq!(normalize_control_name("dpad\tup"), "DPAD_UP");
+        assert_eq!(normalize_control_name(""), "");
+        assert_eq!(normalize_control_name("DPAD_UP"), "DPAD_UP");
         assert_eq!(normalize_control_name("dpad_up"), "DPAD_UP");
         assert_eq!(normalize_control_name("  x  "), "X");
     }
