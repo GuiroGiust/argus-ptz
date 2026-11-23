@@ -99,7 +99,10 @@ export function HotkeysPanel() {
             setStatus(`Cleared binding for ${action}`);
             setRecordingAction(null);
           })
-          .catch((err) => setStatus(getErrorMessage(err)))
+          .catch((err) => {
+            setStatus(getErrorMessage(err));
+            setRecordingAction(null);
+          })
           .finally(() => setBusy(false));
         return;
       }
