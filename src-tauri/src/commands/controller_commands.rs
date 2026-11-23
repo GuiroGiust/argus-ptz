@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use tauri::AppHandle;
 use tauri::{Emitter, Manager};
 
+use crate::models::hotkeys::write_atomic;
 use crate::models::ActiveProfileChanged;
 use crate::models::AppError;
 use crate::models::AppErrorDto;
@@ -43,7 +44,7 @@ pub async fn save_controller_profile(app: AppHandle, profile: ControllerProfile)
 
     let json = serde_json::to_string_pretty(&profile)
         .map_err(|e| AppError::Internal(format!("Serialization error: {e}")))?;
-    fs::write(&path, &json)
+    write_atomic(&path, &json)
         .map_err(|e| AppError::Internal(format!("Failed to write profile: {e}")))?;
 
     // Register the controller display name so connect/disconnect sounds play
@@ -191,7 +192,7 @@ pub fn save_vendor_profile(
     path.push(format!("{}.json", sanitize_vid_pid(&vid_pid)));
     let json = serde_json::to_string_pretty(&profile)
         .map_err(|e| AppError::Internal(format!("Serialization error: {e}")))?;
-    fs::write(&path, &json)
+    write_atomic(&path, &json)
         .map_err(|e| AppError::Internal(format!("Failed to write vendor profile: {e}")))?;
 
     // Update in-memory state so list_controllers returns correct has_vendor_profile
@@ -285,7 +286,7 @@ fn save_last_used_profiles(app: &AppHandle, mapping: &HashMap<String, String>) -
     }
     let json = serde_json::to_string_pretty(mapping)
         .map_err(|e| AppError::Internal(format!("Serialization error: {e}")))?;
-    fs::write(&path, &json)
+    write_atomic(&path, &json)
         .map_err(|e| AppError::Internal(format!("Failed to write last-used profiles: {e}")))?;
     Ok(())
 }
@@ -349,7 +350,77 @@ pub async fn clear_active_profile(
 
 #[cfg(test)]
 mod tests {
-    use super::stable_controller_key;
+    use super::{stable_controller_key, write_atomic};
+    use std::path::{Path, PathBuf};
+
+    fn scratch_file(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "argus_cfg_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("profile.json")
+    }
+
+    fn assert_no_tmp(path: &Path) {
+        let tmp = path.with_extension("json.tmp");
+        assert!(!tmp.exists(), "save left {}", tmp.display());
+    }
+
+    #[test]
+    fn atomic_write_round_trips_and_leaves_no_tmp() {
+        let path = scratch_file("roundtrip");
+        let contents = "{\"name\":\"a\"}";
+        write_atomic(&path, contents).unwrap();
+        assert_no_tmp(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_target() {
+        let path = scratch_file("replace");
+        write_atomic(&path, "first").unwrap();
+        write_atomic(&path, "second").unwrap();
+        assert_no_tmp(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn atomic_write_preplanted_stale_tmp_does_not_break_save() {
+        let path = scratch_file("stale");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::write(path.with_extension("json.tmp"), "STALE").unwrap();
+        write_atomic(&path, "new").unwrap();
+        assert_no_tmp(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// In-place `std::fs::write` keeps the same inode. Atomic replace publishes a new one.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_replaces_existing_file_without_truncating_in_place() {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = scratch_file("inode");
+        write_atomic(&path, "first").unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+        write_atomic(&path, "second").unwrap();
+        let after = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(
+            before, after,
+            "write truncated the existing file in place (inode unchanged)"
+        );
+        assert_no_tmp(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 
     #[test]
     fn stable_key_strips_instance_suffix() {
