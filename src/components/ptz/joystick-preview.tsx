@@ -209,6 +209,7 @@ export function JoystickPreview({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
         onPointerEnter={() => setHover(true)}
         onPointerLeave={() => {
           setHover(false);
