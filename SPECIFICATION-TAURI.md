@@ -774,19 +774,32 @@ pub struct AppState {
     pub ptz_controller: Arc<RwLock<PtzController>>,
     pub input_service: Arc<RwLock<InputService>>,
     pub discovery_service: Arc<RwLock<DiscoveryService>>,
-    pub active_profile: Arc<RwLock<Option<ControllerProfile>>>,
+    pub transport_registry: Arc<RwLock<TransportRegistry>>,
+    pub active_profiles: Arc<RwLock<HashMap<String, ControllerProfile>>>,
+    pub configured_controller_names: Arc<RwLock<HashSet<String>>>,
     pub joystick_values: Arc<RwLock<JoystickValues>>,
+    pub manual_ptz_override: Arc<RwLock<Option<ManualPtzOverride>>>,
+    pub ui_ptz_speed_scale: Arc<RwLock<f64>>,
+    pub last_ptz_pose: Arc<RwLock<HashMap<Uuid, PtzPose>>>,
     pub latency_monitor: Arc<RwLock<bool>>,
+    pub latency_monitor_svc: Arc<RwLock<LatencyMonitor>>,
+    pub patrol_service: Arc<RwLock<PatrolService>>,
+    pub obs_service: Arc<ObsService>,
+    pub video_manager: Arc<RwLock<VideoManager>>,
+    pub ptz_input_armed: Arc<AtomicBool>,
+    pub reconnect_gate: Arc<ReconnectGate>,
 }
 ```
 
 ### 9.8 IPC Command & Event Catalog
 
-**Commands (React → Rust):** `get_cameras`, `add_camera`, `update_camera`, `remove_camera`, `connect_camera`, `disconnect_camera`, `select_active_camera`, `test_control_connection`, `send_ptz_one_shot`, `dispatch_button_action`, `start_ptz_control`, `stop_ptz_control`, `save_preset`, `save_preset_v2`, `recall_preset`, `delete_preset`, `apply_preset_offset`, `start_discovery`, `stop_discovery`, `start_input_service`, `list_controllers`, `load_controller_profile`, `save_controller_profile`, `evaluate_curve`, `start_video`, `stop_video`, `list_webcam_devices`, `get_webcam_resolutions`, `set_camera_desired_resolution`, `start_patrol`, `stop_patrol`, `is_patrol_running`, `toggle_latency_monitor`, `is_latency_monitor_running`, `get_obs_settings`, `set_obs_settings`, `test_obs_connection`, `obs_set_scene_for_camera`, `import_cameras`, `export_cameras`, `has_vendor_profile`, `load_vendor_profile`, `save_vendor_profile`, `list_common_axis_names`.
+**Commands (React → Rust):** `notify_frontend_ready`, `get_startup_ms`, `get_cameras`, `get_camera`, `add_camera`, `update_camera`, `remove_camera`, `select_active_camera`, `get_active_camera`, `connect_camera`, `disconnect_camera`, `test_control_connection`, `save_preset`, `delete_preset`, `apply_preset_offset`, `set_preset_offset_from_current`, `clear_preset_offset`, `save_preset_v2`, `get_last_ptz_pose`, `set_ui_ptz_speed_scale`, `get_ui_ptz_speed_scale`, `set_ptz_input_armed`, `set_manual_ptz_axes`, `clear_manual_ptz_axes`, `send_ptz_one_shot`, `send_ptz_stop`, `dispatch_button_action`, `recall_preset`, `send_raw_command`, `export_cameras`, `import_cameras`, `start_ptz_control`, `stop_ptz_control`, `start_patrol`, `stop_patrol`, `is_patrol_running`, `toggle_latency_monitor`, `is_latency_monitor_running`, `get_process_memory`, `get_uvc_image_caps`, `set_uvc_image_prop`, `get_obs_settings`, `set_obs_settings`, `test_obs_connection`, `obs_set_scene_for_camera`, `get_hotkey_bindings`, `set_hotkey_binding`, `clear_hotkey_binding`, `reset_hotkey_defaults`, `list_controllers`, `save_controller_profile`, `load_controller_profile`, `has_vendor_profile`, `load_vendor_profile`, `save_vendor_profile`, `list_common_axis_names`, `list_controller_profiles`, `open_profiles_folder`, `set_active_profile`, `clear_active_profile`, `evaluate_curve`, `start_discovery`, `stop_discovery`, `list_serial_ports`, `start_video`, `stop_video`, `start_video_preview`, `stop_video_preview`, `list_webcam_devices`, `list_ndi_sources_cmd`, `get_webcam_resolutions`, `set_camera_desired_resolution`, `set_camera_capture_mode`.
 
 - `dispatch_button_action(action: String)` — runs a **Controller Remap** action name (exact `DEFAULT_ACTIONS` string). Shared by HID remap and PTZ panel buttons. For `ObsbotOsc`, maps focus/exposure/WB/reset/presets to WebCam OSC.
 
-**Events (Rust → React):** `camera-added`, `camera-removed`, `camera-status-changed`, `controller-axis-changed`, `controller-button-pressed`, `controller-raw-report`, `device-discovered`, `device-removed`, `camera-frame`, `video-error`, `latency-sample`, `patrol-progress`.
+**Events (Rust → React):** `controller-list-changed`, `controller-disconnected`*, `controller-axis-changed`, `controller-button-pressed`*, `controller-buttons-changed`*, `controller-raw-report`*, `active-profile-changed`, `camera-status-changed`, `camera-added`, `camera-removed`, `camera-updated`, `camera-selected`, `video-error`, `latency-sample`, `device-discovered`, `device-removed`, `discovery-stopped`, `patrol-progress`.
+
+\* Platform-gated in `events.rs`: `controller-disconnected` is non-Windows; `controller-button-pressed`, `controller-buttons-changed`, and `controller-raw-report` are Windows-only.
 
 **New commands detail:**
 - `has_vendor_profile(vid: u16, pid: u16) → bool` — checks if a vendor profile file exists for the given VID:PID in `app_data_dir/controller-profiles/`.
