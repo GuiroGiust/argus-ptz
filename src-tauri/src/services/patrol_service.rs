@@ -49,10 +49,25 @@ impl PatrolHost for AppHandle {
     }
 }
 
+/// Cancel token for one patrol run. `replaced` marks a run cancelled by a
+/// newer `start`; it must not emit its "Patrol stopped" after the new run's
+/// progress, or the UI flips to stopped while the new run drives the camera.
+#[derive(Default)]
+struct RunToken {
+    running: AtomicBool,
+    replaced: AtomicBool,
+}
+
+impl RunToken {
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+}
+
 pub struct PatrolService {
     /// Cancel token of the active run. Each start installs a fresh `Arc`;
     /// the previous loop keeps the old one and sees `false`.
-    running: Mutex<Arc<AtomicBool>>,
+    running: Mutex<Arc<RunToken>>,
     handle: Mutex<Option<JoinHandle>>,
     camera_id: Mutex<Option<Uuid>>,
 }
@@ -60,7 +75,7 @@ pub struct PatrolService {
 impl Default for PatrolService {
     fn default() -> Self {
         Self {
-            running: Mutex::new(Arc::new(AtomicBool::new(false))),
+            running: Mutex::new(Arc::new(RunToken::default())),
             handle: Mutex::new(None),
             camera_id: Mutex::new(None),
         }
@@ -71,13 +86,13 @@ impl PatrolService {
     pub fn is_running(&self) -> bool {
         self.running
             .lock()
-            .map(|running| running.load(Ordering::SeqCst))
+            .map(|running| running.is_running())
             .unwrap_or(false)
     }
 
     pub fn stop(&self) {
         if let Ok(running) = self.running.lock() {
-            running.store(false, Ordering::SeqCst);
+            running.running.store(false, Ordering::SeqCst);
         }
         if let Ok(mut h) = self.handle.lock() {
             // Detach so the loop can leave its dwell slice and emit "Patrol stopped".
@@ -109,9 +124,15 @@ impl PatrolService {
                 "Patrol requires at least one step".to_string(),
             ));
         }
+        if let Ok(old) = self.running.lock() {
+            old.replaced.store(true, Ordering::SeqCst);
+        }
         self.stop();
 
-        let running = Arc::new(AtomicBool::new(true));
+        let running = Arc::new(RunToken {
+            running: AtomicBool::new(true),
+            replaced: AtomicBool::new(false),
+        });
         *self.running.lock().unwrap() = running.clone();
         *self.camera_id.lock().unwrap() = Some(camera_id);
 
@@ -130,14 +151,14 @@ async fn run_patrol<H: PatrolHost>(
     host: H,
     camera_id: Uuid,
     steps: Vec<PatrolStep>,
-    running: Arc<AtomicBool>,
+    running: Arc<RunToken>,
 ) {
     let cam_id_str = camera_id.to_string();
     let step_count = steps.len();
 
-    while running.load(Ordering::SeqCst) {
+    while running.is_running() {
         for (step_index, step) in steps.iter().enumerate() {
-            if !running.load(Ordering::SeqCst) {
+            if !running.is_running() {
                 break;
             }
 
@@ -171,7 +192,7 @@ async fn run_patrol<H: PatrolHost>(
             // Interruptible dwell
             let slices = (dwell * 10).max(1);
             for _ in 0..slices {
-                if !running.load(Ordering::SeqCst) {
+                if !running.is_running() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -179,6 +200,9 @@ async fn run_patrol<H: PatrolHost>(
         }
     }
 
+    if running.replaced.load(Ordering::SeqCst) {
+        return;
+    }
     host.emit_progress(&PatrolProgressPayload {
         camera_id: cam_id_str,
         preset_number: 0,
@@ -334,13 +358,10 @@ mod tests {
         svc.start_with(host.clone(), camera_id, steps.clone())
             .unwrap();
         let first_token = svc.running.lock().unwrap().clone();
-        assert!(first_token.load(Ordering::SeqCst));
+        assert!(first_token.is_running());
 
         svc.start_with(host.clone(), camera_id, steps).unwrap();
-        assert!(
-            !first_token.load(Ordering::SeqCst),
-            "first run's token stays false"
-        );
+        assert!(!first_token.is_running(), "first run's token stays false");
         assert!(
             svc.is_running(),
             "the replacement run is the one that is running"
@@ -349,6 +370,10 @@ mod tests {
         // Two 1s steps, just past the loop boundary: one loop recalls 1,2,1,2.
         tokio::time::sleep(Duration::from_millis(3_050)).await;
         assert_eq!(host.presets(), vec![1, 2, 1, 2]);
+        assert!(
+            host.emits().iter().all(|e| e.running),
+            "replaced run must not emit a late running:false"
+        );
     }
 
     #[test]
