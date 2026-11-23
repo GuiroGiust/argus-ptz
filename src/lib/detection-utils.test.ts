@@ -58,8 +58,24 @@ describe("trackSustainedDeltas", () => {
     expect(counts.get(1)).toBe(2);
   });
 
-  // Bug: sustainedOffset stays on the earliest byte that reached the threshold, so a later axis that also sustains is ignored.
-  it.todo("follows the byte that is still moving once its own count reaches the threshold");
+  it("follows the byte that is still moving once its own count reaches the threshold", () => {
+    const counts = new Map<number, number>();
+    const mapped = new Set<number>();
+
+    const first = trackSustainedDeltas(counts, [30, 0], [0, 0], mapped, 8, 2);
+    const held = trackSustainedDeltas(counts, [60, 0], [30, 0], mapped, 8, 2);
+    expect(first.sustainedOffset).toBe(-1);
+    expect(held).toEqual({ bestOffset: 0, bestDelta: 30, sustainedOffset: 0 });
+
+    // Byte 0 has already sustained. The later byte is the one moving, so the
+    // result must follow it instead of staying on the earlier offset.
+    const moving = trackSustainedDeltas(counts, [60, 40], [60, 0], mapped, 8, 2);
+    expect(moving).toEqual({ bestOffset: 1, bestDelta: 40, sustainedOffset: -1 });
+
+    const later = trackSustainedDeltas(counts, [60, 90], [60, 40], mapped, 8, 2);
+    expect(later).toEqual({ bestOffset: 1, bestDelta: 50, sustainedOffset: 1 });
+    expect(counts).toEqual(new Map([[0, 2], [1, 2]]));
+  });
 });
 
 describe("findChangedNibble", () => {
@@ -161,8 +177,36 @@ describe("findAxisByRange", () => {
     expect(result?.bestSpread).toBe(100);
   });
 
-  // Bug: sixteenBitRatio is applied only to the second-widest byte, including a preceding neighbor, so a following byte that clears the ratio can be missed.
-  it.todo("applies sixteenBitRatio to the byte after bestOffset");
+  it("applies sixteenBitRatio to the byte after bestOffset", () => {
+    // Byte 2 outranks byte 1, but only the following byte is adjacent.
+    const followed = reportsFromBytes([
+      [0, 100, 0, 100],
+      [0, 30, 0, 30],
+      [0, 80, 0, 80],
+    ]);
+    expect(findAxisByRange(followed, new Set(), 8)).toEqual({
+      bestOffset: 0,
+      bestSpread: 100,
+      isSixteenBit: true,
+      lowByteRange: { offset: 0, min: 0, max: 100, spread: 100 },
+      highByteRange: { offset: 1, min: 0, max: 30, spread: 30 },
+    });
+
+    // The widest byte is the higher address. Label the pair by address and
+    // point bestOffset at the low byte, matching the wizard's little-endian read.
+    const preceded = reportsFromBytes([
+      [0, 40, 0, 40],
+      [0, 100, 0, 100],
+      [0, 5, 0, 5],
+    ]);
+    expect(findAxisByRange(preceded, new Set(), 8)).toEqual({
+      bestOffset: 0,
+      bestSpread: 100,
+      isSixteenBit: true,
+      lowByteRange: { offset: 0, min: 0, max: 40, spread: 40 },
+      highByteRange: { offset: 1, min: 0, max: 100, spread: 100 },
+    });
+  });
 });
 
 describe("findDpadByNibbleVariation", () => {
