@@ -1,4 +1,4 @@
-use tauri::State;
+use tauri::{Emitter, State};
 use uuid::Uuid;
 
 use crate::models::{AppError, AppErrorDto, CameraProtocol, CameraSource, PtzPose};
@@ -182,10 +182,22 @@ pub async fn clear_manual_ptz_axes(state: State<'_, AppState>) -> CmdResult<()> 
     Ok(())
 }
 
+/// Clamp `requested` into `0.05..=1.0` and store it when that differs from `slot`.
+/// `Some(clamped)` is the value written; `None` means the stored scale is unchanged.
+fn apply_ui_ptz_speed_scale(slot: &mut f64, requested: f64) -> Option<f64> {
+    let next = requested.clamp(0.05, 1.0);
+    if next == *slot {
+        return None;
+    }
+    *slot = next;
+    Some(next)
+}
+
 /// One-shot PTZ (rarely needed). Prefer `set_manual_ptz_axes` for continuous drag.
 /// Still used as a fallback when the control loop is not running.
 #[tauri::command]
 pub async fn send_ptz_one_shot(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     pan: f64,
     tilt: f64,
@@ -200,9 +212,16 @@ pub async fn send_ptz_one_shot(
         .unwrap_or(false);
     if loop_running {
         // Update default mult + axes; loop applies mult × camera defaults.
-        let s = speed.clamp(0.05, 1.0);
-        if let Ok(mut slot) = state.ui_ptz_speed_scale.write() {
-            *slot = s;
+        // Emit only when the stored scale changes. `set_ui_ptz_speed_scale` does not
+        // emit — the UI slider is the source of that write.
+        let changed = {
+            let Ok(mut slot) = state.ui_ptz_speed_scale.write() else {
+                return set_manual_ptz_axes(state, pan, tilt, zoom).await;
+            };
+            apply_ui_ptz_speed_scale(&mut slot, speed)
+        };
+        if let Some(scale) = changed {
+            let _ = app.emit(crate::events::UI_PTZ_SPEED_CHANGED, scale);
         }
         return set_manual_ptz_axes(state, pan, tilt, zoom).await;
     }
@@ -400,6 +419,31 @@ mod tests {
 
     fn to_json(sources: &[CameraSource]) -> String {
         serde_json::to_string(sources).expect("Failed to serialize sources")
+    }
+
+    #[test]
+    fn apply_ui_ptz_speed_scale_clamps_and_skips_unchanged() {
+        let mut slot = 0.5;
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 0.0), Some(0.05));
+        assert_eq!(slot, 0.05);
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, -10.0), None);
+        assert_eq!(slot, 0.05);
+
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 2.0), Some(1.0));
+        assert_eq!(slot, 1.0);
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 1.5), None);
+        assert_eq!(slot, 1.0);
+
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 0.05), Some(0.05));
+        assert_eq!(slot, 0.05);
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 1.0), Some(1.0));
+        assert_eq!(slot, 1.0);
+
+        slot = 0.4;
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 0.4), None);
+        assert_eq!(slot, 0.4);
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 0.75), Some(0.75));
+        assert_eq!(slot, 0.75);
     }
 
     #[test]
