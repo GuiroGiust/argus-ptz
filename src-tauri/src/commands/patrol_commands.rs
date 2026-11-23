@@ -15,24 +15,24 @@ pub async fn start_patrol(
     steps: Vec<PatrolStep>,
 ) -> CmdResult<()> {
     let uuid = Uuid::parse_str(&camera_id)
-        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
 
     {
         let mgr = state
             .camera_manager
             .read()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         if mgr.get_camera(&uuid).is_none() {
-            return Err(AppError::CameraNotFound(camera_id).to_dto());
+            return Err(AppErrorDto::from(AppError::CameraNotFound(camera_id)));
         }
     }
 
     state
         .patrol_service
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?
         .start(app, uuid, steps)
-        .map_err(|e| e.to_dto())
+        .map_err(AppErrorDto::from)
 }
 
 #[tauri::command]
@@ -40,7 +40,7 @@ pub async fn stop_patrol(state: State<'_, AppState>) -> CmdResult<()> {
     state
         .patrol_service
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?
         .stop();
     Ok(())
 }
@@ -50,6 +50,6 @@ pub async fn is_patrol_running(state: State<'_, AppState>) -> CmdResult<bool> {
     let svc = state
         .patrol_service
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
     Ok(svc.is_running())
 }

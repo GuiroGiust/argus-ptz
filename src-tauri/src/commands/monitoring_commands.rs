@@ -14,7 +14,7 @@ pub async fn toggle_latency_monitor(
     let monitor = state
         .latency_monitor_svc
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     let want = enabled.unwrap_or(!monitor.is_running());
     if want {
@@ -36,6 +36,6 @@ pub async fn is_latency_monitor_running(state: State<'_, AppState>) -> CmdResult
     let monitor = state
         .latency_monitor_svc
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
     Ok(monitor.is_running())
 }

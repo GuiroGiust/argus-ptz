@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../../lib/error-message";
 import { isUvcProtocol } from "../../lib/video-protocol";
 
 export interface UvcImageProp {
@@ -69,7 +70,7 @@ export function UvcImagePanel({
       setCaps(c);
     } catch (e) {
       setCaps(null);
-      setError(String(e));
+      setError(getErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -100,7 +101,7 @@ export function UvcImagePanel({
         };
       });
     } catch (e) {
-      setError(String(e));
+      setError(getErrorMessage(e));
     } finally {
       setBusyId(null);
     }

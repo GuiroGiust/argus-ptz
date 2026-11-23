@@ -324,7 +324,9 @@ pub struct AxisDetail {
 
 // ── Layer 1: HID Vendor Profile (byte-offset mapping) ──
 
-fn default_bit_size() -> u16 { 8 }
+fn default_bit_size() -> u16 {
+    8
+}
 
 fn default_mapping_type() -> String {
     "axis".to_string()
@@ -431,10 +433,7 @@ pub enum AppError {
     #[error("No active camera selected")]
     NoActiveCamera,
     #[error("Transport error for camera '{camera}': {message}")]
-    TransportError {
-        camera: String,
-        message: String,
-    },
+    TransportError { camera: String, message: String },
     #[error("Protocol not supported: {0:?}")]
     ProtocolNotSupported(CameraProtocol),
     #[error("{0}")]
@@ -451,11 +450,30 @@ pub enum AppError {
     Internal(String),
 }
 
-impl AppError {
-    pub fn to_dto(&self) -> AppErrorDto {
+/// Stable IPC code: the variant name only. Payloads stay in `message`.
+fn app_error_code(err: &AppError) -> &'static str {
+    match err {
+        AppError::CameraNotFound(_) => "CameraNotFound",
+        AppError::CameraNotConnected(_) => "CameraNotConnected",
+        AppError::NoActiveCamera => "NoActiveCamera",
+        AppError::TransportError { .. } => "TransportError",
+        AppError::ProtocolNotSupported(_) => "ProtocolNotSupported",
+        AppError::SerialError(_) => "SerialError",
+        AppError::UdpError(_) => "UdpError",
+        AppError::VideoError(_) => "VideoError",
+        AppError::ControllerNotConnected(_) => "ControllerNotConnected",
+        AppError::ProfileParseError(_) => "ProfileParseError",
+        AppError::Internal(_) => "Internal",
+    }
+}
+
+impl From<AppError> for AppErrorDto {
+    fn from(err: AppError) -> Self {
+        let code = app_error_code(&err).to_string();
+        let message = err.to_string();
         AppErrorDto {
-            code: format!("{:?}", self),
-            message: self.to_string(),
+            code,
+            message,
             detail: None,
         }
     }
@@ -466,4 +484,48 @@ pub struct AppErrorDto {
     pub code: String,
     pub message: String,
     pub detail: Option<String>,
+}
+
+#[cfg(test)]
+mod app_error_dto_tests {
+    use super::{AppError, AppErrorDto, CameraProtocol};
+
+    #[test]
+    fn dto_code_is_bare_variant_name() {
+        let payload = "PAYLOAD_SENTINEL_9f3a";
+        let cases: Vec<(AppError, &str)> = vec![
+            (
+                AppError::SerialError(format!("open {payload} failed")),
+                "SerialError",
+            ),
+            (
+                AppError::Internal(format!("lock poisoned: {payload}")),
+                "Internal",
+            ),
+            (
+                AppError::TransportError {
+                    camera: format!("cam-{payload}"),
+                    message: "timed out".into(),
+                },
+                "TransportError",
+            ),
+            (
+                AppError::ProtocolNotSupported(CameraProtocol::ViscaUdp),
+                "ProtocolNotSupported",
+            ),
+            (AppError::NoActiveCamera, "NoActiveCamera"),
+            (AppError::CameraNotFound(payload.into()), "CameraNotFound"),
+        ];
+
+        for (err, expected_code) in cases {
+            let display = err.to_string();
+            let dto = AppErrorDto::from(err);
+            assert_eq!(dto.code, expected_code);
+            assert!(!dto.code.contains(payload));
+            assert!(!dto.code.contains('('));
+            assert!(!dto.code.contains("ViscaUdp"));
+            assert_eq!(dto.message, display);
+            assert!(dto.detail.is_none());
+        }
+    }
 }

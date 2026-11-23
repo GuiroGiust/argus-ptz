@@ -60,7 +60,11 @@ fn emit_video_error(app: &AppHandle, camera_id: &str, message: String) {
 /// A camera session is committed as live: Streaming + eligible for §8.4 auto-reconnect.
 /// Call with the VideoManager write guard still held so a capture failure or soft-stop
 /// for this session is ordered after it. Preview never calls this.
-pub(crate) fn commit_streaming(cm: &RwLock<CameraManager>, gate: &ReconnectGate, uuid: &uuid::Uuid) {
+pub(crate) fn commit_streaming(
+    cm: &RwLock<CameraManager>,
+    gate: &ReconnectGate,
+    uuid: &uuid::Uuid,
+) {
     if let Ok(mut cm) = cm.write() {
         cm.update_camera_status(uuid, CameraConnectionStatus::Streaming);
     }
@@ -115,9 +119,7 @@ pub(crate) fn finish_soft_stop(
     let Ok(mut vm) = vm.write() else {
         return false;
     };
-    let owned = vm
-        .get_mut(camera_id)
-        .is_some_and(|s| s.lease == *lease);
+    let owned = vm.get_mut(camera_id).is_some_and(|s| s.lease == *lease);
     if !owned {
         return false;
     }
@@ -151,7 +153,12 @@ fn capture_failure_sink(
     let ring = ring.clone();
     Arc::new(move |message: &str| {
         let state = app.state::<AppState>();
-        if apply_capture_failure(&state.video_manager, &state.camera_manager, &camera_id, &ring) {
+        if apply_capture_failure(
+            &state.video_manager,
+            &state.camera_manager,
+            &camera_id,
+            &ring,
+        ) {
             tracing::warn!(camera_id = %camera_id, %message, "capture failure: session dropped, status Error");
             emit_video_error(&app, &camera_id, message.to_string());
             emit_status(&app, &camera_id, "Error");
@@ -275,7 +282,13 @@ pub(crate) fn begin_soft_stop(
         return SoftStopBegin::AlreadyPending;
     }
     let (abort, rx) = oneshot::channel::<()>();
-    if let Some(old) = map.insert(camera_id.to_string(), PendingStop { lease: lease.clone(), abort }) {
+    if let Some(old) = map.insert(
+        camera_id.to_string(),
+        PendingStop {
+            lease: lease.clone(),
+            abort,
+        },
+    ) {
         let _ = old.abort.send(());
     }
     SoftStopBegin::Scheduled(rx)
@@ -292,17 +305,17 @@ pub async fn start_video(
     on_frame: Channel<Vec<u8>>,
 ) -> CmdResult<VideoLease> {
     let uuid = uuid::Uuid::parse_str(&camera_id)
-        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
 
     // Resolve camera from CameraManager.
     let camera = {
         let mgr = state
             .camera_manager
             .read()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         mgr.get_camera(&uuid)
             .cloned()
-            .ok_or_else(|| AppError::CameraNotFound(camera_id.clone()).to_dto())?
+            .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(camera_id.clone())))?
     };
 
     let proto = camera.video.protocol.to_ascii_lowercase();
@@ -312,13 +325,13 @@ pub async fn start_video(
         let msg = format!("Unsupported video protocol: {}", camera.video.protocol);
         emit_status(&app, &camera_id, "Error");
         emit_video_error(&app, &camera_id, msg.clone());
-        return Err(AppError::VideoError(msg).to_dto());
+        return Err(AppErrorDto::from(AppError::VideoError(msg)));
     }
 
     let mut vm = state
         .video_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     // Cancel a soft-stop from a simultaneous unmount (role switch).
     cancel_pending_stop(&camera_id);
@@ -363,7 +376,7 @@ pub async fn start_video(
             }
             emit_status(&app, &camera_id, "Error");
             emit_video_error(&app, &camera_id, msg.clone());
-            return Err(to_dto(e));
+            return Err(AppErrorDto::from(e));
         }
         spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
         let lease = session.lease.clone();
@@ -390,7 +403,7 @@ pub async fn start_video(
             }
             emit_status(&app, &camera_id, "Error");
             emit_video_error(&app, &camera_id, msg.clone());
-            return Err(to_dto(e));
+            return Err(AppErrorDto::from(e));
         }
         spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
         let lease = session.lease.clone();
@@ -404,16 +417,14 @@ pub async fn start_video(
     // ── UVC path ──
     // Resolve UVC identity before open: name first, then index.
     let t_resolve = std::time::Instant::now();
-    let (resolved_index, resolved_name) = crate::video::resolve_uvc_device(
-        &camera.uvc.device_name,
-        camera.uvc.device_index,
-    )
-    .map_err(|e| {
-        let msg = e.to_string();
-        emit_status(&app, &camera_id, "Error");
-        emit_video_error(&app, &camera_id, msg.clone());
-        to_dto(e)
-    })?;
+    let (resolved_index, resolved_name) =
+        crate::video::resolve_uvc_device(&camera.uvc.device_name, camera.uvc.device_index)
+            .map_err(|e| {
+                let msg = e.to_string();
+                emit_status(&app, &camera_id, "Error");
+                emit_video_error(&app, &camera_id, msg.clone());
+                AppErrorDto::from(e)
+            })?;
     tracing::info!(
         target: "argus_ptz_lat",
         stage = "cold_open_resolve",
@@ -437,7 +448,7 @@ pub async fn start_video(
         let mgr = state
             .camera_manager
             .read()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         for other in mgr.get_cameras() {
             if other.id == uuid || !other.video.protocol.eq_ignore_ascii_case("uvc") {
                 continue;
@@ -465,7 +476,7 @@ pub async fn start_video(
                 }
                 emit_status(&app, &camera_id, "Error");
                 emit_video_error(&app, &camera_id, msg.clone());
-                return Err(AppError::VideoError(msg).to_dto());
+                return Err(AppErrorDto::from(AppError::VideoError(msg)));
             }
         }
     }
@@ -488,7 +499,7 @@ pub async fn start_video(
         }
         emit_status(&app, &camera_id, "Error");
         emit_video_error(&app, &camera_id, msg.clone());
-        return Err(to_dto(e));
+        return Err(AppErrorDto::from(e));
     }
 
     spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
@@ -504,7 +515,7 @@ pub async fn start_video(
 
 #[tauri::command]
 pub async fn list_ndi_sources_cmd() -> CmdResult<Vec<String>> {
-    list_ndi_sources().map_err(to_dto)
+    list_ndi_sources().map_err(AppErrorDto::from)
 }
 
 /// Feed stop, owned by `lease` (the value the matching start_video returned). The lease
@@ -551,7 +562,7 @@ pub async fn stop_video(
 
 #[tauri::command]
 pub async fn list_webcam_devices() -> CmdResult<Vec<WebcamDeviceInfo>> {
-    let devices = crate::video::list_uvc_devices().map_err(to_dto)?;
+    let devices = crate::video::list_uvc_devices().map_err(AppErrorDto::from)?;
     Ok(devices
         .into_iter()
         .map(|(index, name)| WebcamDeviceInfo { index, name })
@@ -562,10 +573,26 @@ pub async fn list_webcam_devices() -> CmdResult<Vec<WebcamDeviceInfo>> {
 pub async fn get_webcam_resolutions(index: u32) -> CmdResult<Vec<ResolutionInfo>> {
     let fallback = || {
         Ok(vec![
-            ResolutionInfo { width: 1920, height: 1080, fps: 30 },
-            ResolutionInfo { width: 1280, height: 720, fps: 30 },
-            ResolutionInfo { width: 640, height: 480, fps: 30 },
-            ResolutionInfo { width: 320, height: 240, fps: 30 },
+            ResolutionInfo {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+            },
+            ResolutionInfo {
+                width: 1280,
+                height: 720,
+                fps: 30,
+            },
+            ResolutionInfo {
+                width: 640,
+                height: 480,
+                fps: 30,
+            },
+            ResolutionInfo {
+                width: 320,
+                height: 240,
+                fps: 30,
+            },
         ])
     };
 
@@ -577,7 +604,9 @@ pub async fn get_webcam_resolutions(index: u32) -> CmdResult<Vec<ResolutionInfo>
         let mut cam = match nokhwa::Camera::new(nokhwa::utils::CameraIndex::Index(index), any_fmt) {
             Ok(cam) => cam,
             Err(e) => {
-                tracing::warn!("get_webcam_resolutions({index}): cannot open camera: {e}, using fallback");
+                tracing::warn!(
+                    "get_webcam_resolutions({index}): cannot open camera: {e}, using fallback"
+                );
                 return fallback();
             }
         };
@@ -615,13 +644,13 @@ pub async fn set_camera_desired_resolution(
     let mut vm = state
         .video_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     if let Some(session) = vm.get_mut(&camera_id) {
         session
             .source
             .set_desired_resolution(width, height)
-            .map_err(to_dto)?;
+            .map_err(AppErrorDto::from)?;
     }
     Ok(())
 }
@@ -640,16 +669,15 @@ pub async fn set_camera_capture_mode(
     let mut vm = state
         .video_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     if let Some(session) = vm.get_mut(&camera_id) {
-        session.source.set_mode(mode_enum).map_err(to_dto)?;
+        session
+            .source
+            .set_mode(mode_enum)
+            .map_err(AppErrorDto::from)?;
     }
     Ok(())
-}
-
-fn to_dto(e: AppError) -> AppErrorDto {
-    e.to_dto()
 }
 
 /// Config-panel Test Video (US-004-5): short-lived low-res UVC preview.
@@ -683,7 +711,7 @@ pub async fn start_video_preview(
     let mut vm = state
         .video_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     // Cancel any existing preview session (hard stop — not soft-stop).
     if let Some(mut old) = vm.remove(&preview_id) {
@@ -713,7 +741,7 @@ pub async fn start_video_preview(
     session.source.start().map_err(|e| {
         let msg = e.to_string();
         tracing::warn!(device_index, "start_video_preview open failed: {msg}");
-        to_dto(e)
+        AppErrorDto::from(e)
     })?;
     // Thumbnail pacing + 320×180 desired (same as grid idle tiles).
     let _ = session.source.set_mode(CaptureMode::Thumbnail);
@@ -753,11 +781,11 @@ pub async fn stop_video_preview(state: State<'_, AppState>) -> CmdResult<()> {
     let mut vm = state
         .video_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     if let Some(mut session) = vm.remove(&preview_id) {
         session.cancel.store(true, Ordering::SeqCst);
-        session.source.stop().map_err(to_dto)?;
+        session.source.stop().map_err(AppErrorDto::from)?;
     }
     Ok(())
 }
@@ -963,12 +991,7 @@ mod reconnect_lifecycle_tests {
         let old_lease = s.lease.clone();
         vm.write().unwrap().insert(id_str.clone(), s);
         commit_streaming(&cm, &gate, &id);
-        let (_new_cancel, new_lease) = vm
-            .write()
-            .unwrap()
-            .get_mut(&id_str)
-            .unwrap()
-            .reattach();
+        let (_new_cancel, new_lease) = vm.write().unwrap().get_mut(&id_str).unwrap().reattach();
         assert!(cancel_old.load(Ordering::SeqCst));
         assert!(!finish_soft_stop(&vm, &cm, &id_str, &old_lease));
         assert!(vm.read().unwrap().contains(&id_str));
@@ -1002,7 +1025,9 @@ mod reconnect_lifecycle_tests {
     fn preview_excluded_from_recovery() {
         let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
         let (s, ring, _cancel) = session();
-        vm.write().unwrap().insert(PREVIEW_SESSION_ID.to_string(), s);
+        vm.write()
+            .unwrap()
+            .insert(PREVIEW_SESSION_ID.to_string(), s);
         assert!(!apply_capture_failure(&vm, &cm, PREVIEW_SESSION_ID, &ring));
         assert!(vm.read().unwrap().contains(PREVIEW_SESSION_ID));
         assert_eq!(status(&cm, &id), "Disconnected");
@@ -1018,12 +1043,7 @@ mod reconnect_lifecycle_tests {
         let old_lease = s.lease.clone();
         vm.write().unwrap().insert(id_str.clone(), s);
         commit_streaming(&cm, &gate, &id);
-        let (_new_cancel, new_lease) = vm
-            .write()
-            .unwrap()
-            .get_mut(&id_str)
-            .unwrap()
-            .reattach();
+        let (_new_cancel, new_lease) = vm.write().unwrap().get_mut(&id_str).unwrap().reattach();
         assert_ne!(new_lease, old_lease);
         assert!(is_stale(&begin_soft_stop(
             &vm, &pending, &id_str, &old_lease
@@ -1150,16 +1170,9 @@ mod reconnect_lifecycle_tests {
             commit_streaming(&cm, &gate, &id);
 
             cancel_pending_stop_in(&pending, &id_str);
-            let (_new_cancel, lease2) = vm
-                .write()
-                .unwrap()
-                .get_mut(&id_str)
-                .unwrap()
-                .reattach();
+            let (_new_cancel, lease2) = vm.write().unwrap().get_mut(&id_str).unwrap().reattach();
 
-            assert!(is_stale(&begin_soft_stop(
-                &vm, &pending, &id_str, &lease1
-            )));
+            assert!(is_stale(&begin_soft_stop(&vm, &pending, &id_str, &lease1)));
             assert!(!finish_soft_stop(&vm, &cm, &id_str, &lease1));
             assert_eq!(count.load(Ordering::SeqCst), 0);
             {
@@ -1187,12 +1200,7 @@ mod reconnect_lifecycle_tests {
             _ => unreachable!(),
         };
         cancel_pending_stop_in(&pending, &id_str);
-        let (_new_cancel, lease2) = vm
-            .write()
-            .unwrap()
-            .get_mut(&id_str)
-            .unwrap()
-            .reattach();
+        let (_new_cancel, lease2) = vm.write().unwrap().get_mut(&id_str).unwrap().reattach();
         assert!(rx.try_recv().is_ok());
         assert!(pending.lock().unwrap().is_empty());
         assert!(!finish_soft_stop(&vm, &cm, &id_str, &lease1));

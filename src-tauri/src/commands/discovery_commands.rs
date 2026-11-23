@@ -1,7 +1,10 @@
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
+use crate::models::{AppError, AppErrorDto};
 use crate::state::AppState;
+
+type CmdResult<T> = Result<T, AppErrorDto>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SerialPortDto {
@@ -13,8 +16,9 @@ pub struct SerialPortDto {
 
 /// List serial/COM ports for VISCA Serial configuration.
 #[tauri::command]
-pub fn list_serial_ports() -> Result<Vec<SerialPortDto>, String> {
-    let ports = serialport::available_ports().map_err(|e| format!("serialport error: {e}"))?;
+pub fn list_serial_ports() -> CmdResult<Vec<SerialPortDto>> {
+    let ports = serialport::available_ports()
+        .map_err(|e| AppError::SerialError(format!("serialport error: {e}")))?;
     let mut list: Vec<SerialPortDto> = ports
         .into_iter()
         .map(|info| {
@@ -47,14 +51,16 @@ pub fn start_discovery(
     app_handle: AppHandle,
     state: State<'_, AppState>,
     timeout_ms: Option<u64>,
-) -> Result<(), String> {
+) -> CmdResult<()> {
     let service = state
         .discovery_service
         .read()
-        .map_err(|e| format!("lock error: {e}"))?;
+        .map_err(|e| AppError::Internal(format!("lock error: {e}")))?;
 
     if service.is_running() {
-        return Err("Discovery is already running".to_string());
+        return Err(AppErrorDto::from(AppError::Internal(
+            "Discovery is already running".into(),
+        )));
     }
 
     service.start(app_handle, timeout_ms);
@@ -62,14 +68,16 @@ pub fn start_discovery(
 }
 
 #[tauri::command]
-pub fn stop_discovery(state: State<'_, AppState>) -> Result<(), String> {
+pub fn stop_discovery(state: State<'_, AppState>) -> CmdResult<()> {
     let service = state
         .discovery_service
         .read()
-        .map_err(|e| format!("lock error: {e}"))?;
+        .map_err(|e| AppError::Internal(format!("lock error: {e}")))?;
 
     if !service.is_running() {
-        return Err("Discovery is not running".to_string());
+        return Err(AppErrorDto::from(AppError::Internal(
+            "Discovery is not running".into(),
+        )));
     }
 
     service.stop();

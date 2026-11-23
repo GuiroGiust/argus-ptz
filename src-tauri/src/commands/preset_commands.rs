@@ -1,15 +1,11 @@
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
-use crate::models::{AppError, AppErrorDto, CameraPreset};
 use crate::models::PtzPose;
+use crate::models::{AppError, AppErrorDto, CameraPreset};
 use crate::state::AppState;
 
 type CmdResult<T> = Result<T, AppErrorDto>;
-
-fn to_dto(e: AppError) -> AppErrorDto {
-    e.to_dto()
-}
 
 /// Set pan/tilt/zoom calibration offset for a camera (stored on CameraSource).
 #[tauri::command]
@@ -22,7 +18,7 @@ pub async fn apply_preset_offset(
     zoom: f64,
 ) -> CmdResult<()> {
     let uuid = Uuid::parse_str(&camera_id)
-        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
 
     write_preset_offset(&app, &state, uuid, camera_id, (pan, tilt, zoom)).await
 }
@@ -36,13 +32,12 @@ pub async fn set_preset_offset_from_current(
     camera_id: String,
 ) -> CmdResult<(f64, f64, f64)> {
     let uuid = Uuid::parse_str(&camera_id)
-        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
 
     let pose = new_center_pose(&state, &uuid).await.ok_or_else(|| {
-        AppError::Internal(
+        AppErrorDto::from(AppError::Internal(
             "No tracked position yet — move the camera first, then set New Center".into(),
-        )
-        .to_dto()
+        ))
     })?;
 
     let offset = (
@@ -75,7 +70,7 @@ pub async fn clear_preset_offset(
     camera_id: String,
 ) -> CmdResult<()> {
     let uuid = Uuid::parse_str(&camera_id)
-        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
     write_preset_offset(&app, &state, uuid, camera_id, (0.0, 0.0, 0.0)).await
 }
 
@@ -114,8 +109,8 @@ async fn write_preset_offset(
         let mut mgr = state
             .camera_manager
             .write()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-        set_offset_only(&mut mgr, &uuid, &camera_id, offset).map_err(to_dto)?
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        set_offset_only(&mut mgr, &uuid, &camera_id, offset).map_err(AppErrorDto::from)?
     };
 
     let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
@@ -129,36 +124,30 @@ pub async fn recall_preset_with_offset(
     preset_number: u32,
 ) -> CmdResult<()> {
     let uuid = Uuid::parse_str(camera_id)
-        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
 
     let (preset, offset, control, name) = {
         let mgr = state
             .camera_manager
             .read()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         let camera = mgr
             .get_camera(&uuid)
             .cloned()
-            .ok_or_else(|| AppError::CameraNotFound(camera_id.to_string()).to_dto())?;
+            .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(camera_id.to_string())))?;
         let preset = camera
             .presets
             .iter()
             .find(|p| p.number == preset_number)
             .cloned()
             .ok_or_else(|| {
-                AppError::Internal(format!(
+                AppErrorDto::from(AppError::Internal(format!(
                     "Preset {preset_number} not found for camera {}",
                     camera.source_name
-                ))
-                .to_dto()
+                )))
             })?;
         let control = camera.control.clone().with_uvc_identity(&camera.uvc);
-        (
-            preset,
-            camera.preset_offset,
-            control,
-            camera.source_name,
-        )
+        (preset, camera.preset_offset, control, camera.source_name)
     };
 
     // Same rule as controller Preset Load N and patrol (PRESET-CONTROLLER-VS-UI).
@@ -173,30 +162,30 @@ pub async fn recall_preset_with_offset(
         let registry = state
             .transport_registry
             .read()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-        registry
-            .get_factory(&control.protocol)
-            .ok_or_else(|| AppError::ProtocolNotSupported(control.protocol.clone()).to_dto())?
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        registry.get_factory(&control.protocol).ok_or_else(|| {
+            AppErrorDto::from(AppError::ProtocolNotSupported(control.protocol.clone()))
+        })?
     };
 
-    let transport = factory(control)
-        .await
-        .map_err(|e| AppError::TransportError {
+    let transport = factory(control).await.map_err(|e| {
+        AppErrorDto::from(AppError::TransportError {
             camera: name.clone(),
             message: e.to_string(),
-        }
-        .to_dto())?;
+        })
+    })?;
 
     state.seed_transport_pose(&uuid, transport.as_ref());
 
     transport
         .recall_preset(pan, tilt, zoom, focus)
         .await
-        .map_err(|e| AppError::TransportError {
-            camera: name,
-            message: e.to_string(),
-        }
-        .to_dto())?;
+        .map_err(|e| {
+            AppErrorDto::from(AppError::TransportError {
+                camera: name,
+                message: e.to_string(),
+            })
+        })?;
 
     // Absolute recall is the new software truth for this camera.
     // Prefer transport report; fall back to commanded absolute (with offset applied).
@@ -234,10 +223,10 @@ pub(crate) fn stored_from_pose(
     let offset = state
         .camera_manager
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?
         .get_camera(uuid)
         .map(|c| c.preset_offset)
-        .ok_or_else(|| AppError::CameraNotFound(camera_id.to_string()).to_dto())?;
+        .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(camera_id.to_string())))?;
     Ok(crate::services::preset_math::preset_from_pose(
         pose.pan, pose.tilt, pose.zoom, offset,
     ))
@@ -271,7 +260,7 @@ pub(crate) async fn save_preset_core(
     mut preset: CameraPreset,
 ) -> CmdResult<(crate::models::CameraSource, CameraPreset)> {
     let uuid = Uuid::parse_str(camera_id)
-        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
 
     if preset.id.is_nil() {
         preset.id = Uuid::new_v4();
@@ -282,19 +271,18 @@ pub(crate) async fn save_preset_core(
 
     let live = crate::commands::camera_commands::capture_live_pose(state, &uuid).await;
     if let Some(pose) = live.or_else(|| state.get_last_pose(&uuid)) {
-        (preset.pan, preset.tilt, preset.zoom) =
-            stored_from_pose(state, &uuid, camera_id, pose)?;
+        (preset.pan, preset.tilt, preset.zoom) = stored_from_pose(state, &uuid, camera_id, pose)?;
     }
 
     let mut mgr = state
         .camera_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     let mut camera = mgr
         .get_camera(&uuid)
         .cloned()
-        .ok_or_else(|| AppError::CameraNotFound(camera_id.to_string()).to_dto())?;
+        .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(camera_id.to_string())))?;
 
     // Auto-number: if number is 0, assign next free positive integer.
     if preset.number == 0 {
@@ -316,7 +304,8 @@ pub(crate) async fn save_preset_core(
         camera.presets.sort_by_key(|p| p.number);
     }
 
-    mgr.update_camera(camera.clone()).map_err(to_dto)?;
+    mgr.update_camera(camera.clone())
+        .map_err(AppErrorDto::from)?;
     Ok((camera, preset))
 }
 
@@ -324,8 +313,8 @@ pub(crate) async fn save_preset_core(
 mod tests {
     use super::*;
     use crate::models::CameraSource;
-    use crate::services::CameraManager;
     use crate::services::preset_math::{apply_preset_offset, preset_from_pose};
+    use crate::services::CameraManager;
 
     const EPS: f64 = 1e-9;
 

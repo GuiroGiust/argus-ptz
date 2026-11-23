@@ -662,11 +662,28 @@ pub enum AppError {
     Internal(String),
 }
 
-impl AppError {
-    pub fn to_dto(&self) -> AppErrorDto {
+/// `code` is the variant name only (`"SerialError"`, `"Internal"`). Payloads stay in `message`.
+fn app_error_code(err: &AppError) -> &'static str {
+    match err {
+        AppError::CameraNotFound(_) => "CameraNotFound",
+        AppError::CameraNotConnected(_) => "CameraNotConnected",
+        AppError::NoActiveCamera => "NoActiveCamera",
+        AppError::TransportError { .. } => "TransportError",
+        AppError::ProtocolNotSupported(_) => "ProtocolNotSupported",
+        AppError::SerialError(_) => "SerialError",
+        AppError::UdpError(_) => "UdpError",
+        AppError::VideoError(_) => "VideoError",
+        AppError::ControllerNotConnected(_) => "ControllerNotConnected",
+        AppError::ProfileParseError(_) => "ProfileParseError",
+        AppError::Internal(_) => "Internal",
+    }
+}
+
+impl From<AppError> for AppErrorDto {
+    fn from(err: AppError) -> Self {
         AppErrorDto {
-            code: format!("{:?}", self),  // simplified; match on variant for stable codes
-            message: self.to_string(),
+            code: app_error_code(&err).to_string(),
+            message: err.to_string(),
             detail: None,
         }
     }
@@ -680,7 +697,7 @@ pub struct AppErrorDto {
 }
 ```
 
-All Tauri commands return `Result<T, AppErrorDto>`. The `AppError::to_dto()` method converts before returning across IPC.
+All Tauri commands return `Result<T, AppErrorDto>`. `From<AppError> for AppErrorDto` is the only conversion across IPC (`?` or `.map_err(AppErrorDto::from)`). `detail` is `None`.
 
 ---
 

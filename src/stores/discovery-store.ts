@@ -3,6 +3,7 @@ import { immer } from "zustand/middleware/immer";
 import { invoke } from "@tauri-apps/api/core";
 
 import type { DiscoveredDevice } from "../lib/constants";
+import { getErrorMessage } from "../lib/error-message";
 
 // Belt-and-suspenders fallback timer: if the DISCOVERY_STOPPED event is missed,
 // the frontend still clears scanning after timeoutMs + grace.
@@ -56,12 +57,8 @@ export const useDiscoveryStore = create<DiscoveryStore>()(
         }
       } catch (err) {
         clearStopTimer();
-        const message =
-          err && typeof err === "object" && "message" in err
-            ? (err as { message: string }).message
-            : String(err);
         set((state) => {
-          state.error = message;
+          state.error = getErrorMessage(err);
           state.scanning = false;
         });
       }
@@ -75,12 +72,8 @@ export const useDiscoveryStore = create<DiscoveryStore>()(
           state.scanning = false;
         });
       } catch (err) {
-        const message =
-          err && typeof err === "object" && "message" in err
-            ? (err as { message: string }).message
-            : String(err);
         set((state) => {
-          state.error = message;
+          state.error = getErrorMessage(err);
         });
       }
     },

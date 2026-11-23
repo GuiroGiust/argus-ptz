@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../../lib/error-message";
 import type { UvcSettings, VideoConnectionSettings } from "../../lib/constants";
 import type { WebcamDeviceInfo } from "../../lib/frame-packet";
 import {
@@ -53,7 +54,7 @@ export function VideoConnectionForm({
         }
       })
       .catch((e) => {
-        if (!cancelled) setListError(String(e));
+        if (!cancelled) setListError(getErrorMessage(e));
       });
     return () => {
       cancelled = true;
@@ -73,7 +74,7 @@ export function VideoConnectionForm({
       .catch((e) => {
         if (!cancelled) {
           setNdiSources([]);
-          setListError(String(e));
+          setListError(getErrorMessage(e));
         }
       });
     return () => {

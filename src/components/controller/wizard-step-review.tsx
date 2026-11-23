@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../../lib/error-message";
 import { useControllerStore } from "../../stores/controller-store";
 import type { WizardAxisMapping, WizardDpadMapping, WizardButtonMapping, VendorProfile, ControllerInfo } from "../../lib/constants";
 
@@ -93,7 +94,7 @@ export function WizardStepReview({
       setControllers(patchedControllers);
       onSaved(openByteMapper);
     } catch (err: unknown) {
-      setSaveError(String(err));
+      setSaveError(getErrorMessage(err));
     } finally {
       setSaving(false);
     }
