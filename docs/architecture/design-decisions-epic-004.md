@@ -47,7 +47,7 @@ This design document tracks **fatal trade-offs** during EPIC-004’s active impl
 
 ## 1. Frame Transport: Base64 Channel (US-004-4.6 interim — resolved)
 
-**Decision (as-built residual):** `Channel<FramePacketDto>` with serde JSON metadata + **`data_b64`** (standard base64 of raw JPEG/RGBA bytes). Pixel payload is **not** a JSON integer array.
+**Decision (as-built residual):** `Channel<FramePacketDto>` with serde JSON metadata + **`data_b64`** (standard base64 of raw JPEG/RGBA bytes). Pixel payload is **not** a JSON integer array. **Superseded 2026-11-22 by afpk binary, SPEC l343.**
 
 **Rationale:** Works with Tauri 2 `Channel::send` without a custom binary IPC path; ~1.33× overhead vs raw bytes (vs ~3–4× for number arrays).
 
@@ -218,7 +218,7 @@ RGBA + `putImageData` path exists in the component for `PixelFormat.Rgba8` but U
 
 ## 16. Frame Transport: Base64 Interim (004-4.6)
 
-**Decision (004-4.6):** Frame payloads are now base64-encoded strings in a `FramePacketDto` sent over `Channel<FramePacketDto>`. The `FramePacket` (internal) holds raw `Vec<u8>`; `to_dto()` encodes to base64 using the `base64` crate. Frontend `parseFramePacket()` decodes via `atob` → `Uint8Array`. JPEG and RGBA draw paths are unchanged — only the ingress decode changes.
+**Decision (004-4.6):** Frame payloads are now base64-encoded strings in a `FramePacketDto` sent over `Channel<FramePacketDto>`. The `FramePacket` (internal) holds raw `Vec<u8>`; `to_dto()` encodes to base64 using the `base64` crate. Frontend `parseFramePacket()` decodes via `atob` → `Uint8Array`. JPEG and RGBA draw paths are unchanged — only the ingress decode changes. **Superseded 2026-11-22 by afpk binary, SPEC l343.**
 
 **Rationale:** Tauri 2 Channel uses `serde_json` internally — `Vec<u8>` serializes as JSON integer arrays (~3-4× bloat). Base64 adds ~33 % overhead vs raw, dramatically better. A true binary path (Option A from plan) requires Tauri IPC research beyond MVP scope; file a follow-up in EPIC for shared-memory / WebCodecs transport.
 

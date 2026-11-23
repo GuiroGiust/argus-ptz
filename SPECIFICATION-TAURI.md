@@ -372,7 +372,7 @@ pub trait VideoSource: Send + Sync {
 
 ### 5.5 RTMP
 
-- `RtmpVideoSource` stub with `todo!()`. `ffmpeg_loader.rs` placeholder.
+- `RtmpVideoSource` is a stub (`video/rtmp_stub.rs`): `start()` returns `AppError::VideoError("RTMP video sources are not yet implemented — coming soon")` (rtmp_stub.rs:17). No FFmpeg loader module exists; RTMP remains disabled in the connection form.
 
 ---
 
