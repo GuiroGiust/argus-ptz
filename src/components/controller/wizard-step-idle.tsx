@@ -44,6 +44,12 @@ export function WizardStepIdle({ controllerId, onComplete }: WizardStepIdleProps
     };
   }, [controllerId, handleReport]);
 
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+    };
+  }, []);
+
   function startCalibration() {
     snapshotsRef.current = [];
     setCalibrating(true);
