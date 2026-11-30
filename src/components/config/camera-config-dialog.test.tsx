@@ -239,6 +239,16 @@ function videoProtocolSelect(): HTMLSelectElement {
   return select;
 }
 
+function controlProtocolSelect(): HTMLSelectElement {
+  const select = screen.getAllByRole("combobox").find((el) =>
+    [...(el as HTMLSelectElement).options].some((option) => option.value === "ViscaUdp"),
+  );
+  if (!(select instanceof HTMLSelectElement)) {
+    throw new Error("control protocol select not found");
+  }
+  return select;
+}
+
 async function flush() {
   await act(async () => {
     await Promise.resolve();
@@ -667,5 +677,47 @@ describe("CameraConfigPanel", () => {
 
     expect(screen.queryByText("OK late")).toBeNull();
     expect(screen.queryByText("Testing...")).toBeNull();
+  });
+
+  it("invalid port draft on A does not carry to B with identical control", async () => {
+    const camA = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    const camB = makeCamera({ id: "cam-b", source_name: "Cam B" });
+    cameraBag.state.cameras = [camA, camB];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: camA.id } });
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Port" }), {
+      target: { value: "70000" },
+    });
+    expect(screen.getByText("Port must be 1-65535")).toBeTruthy();
+
+    fireEvent.change(cameraSelect(), { target: { value: camB.id } });
+
+    expect((screen.getByPlaceholderText("My Camera") as HTMLInputElement).value).toBe("Cam B");
+    expect(screen.getByRole("spinbutton", { name: "Port" })).toHaveProperty("value", "52381");
+    expect(screen.queryByText("Port must be 1-65535")).toBeNull();
+    expect(camA.control.port).toBe(52381);
+    expect(camB.control.port).toBe(52381);
+  });
+
+  it("New camera after an invalid draft shows an empty/default port and no error", async () => {
+    const cam = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    cameraBag.state.cameras = [cam];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: cam.id } });
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Port" }), {
+      target: { value: "70000" },
+    });
+    expect(screen.getByText("Port must be 1-65535")).toBeTruthy();
+    expect(cam.control.port).toBe(52381);
+
+    fireEvent.click(screen.getByRole("button", { name: "+ New" }));
+    expect(screen.queryByText("Port must be 1-65535")).toBeNull();
+    expect(screen.queryByRole("spinbutton", { name: "Port" })).toBeNull();
+
+    fireEvent.change(controlProtocolSelect(), { target: { value: "ViscaUdp" } });
+    expect(screen.getByRole("spinbutton", { name: "Port" })).toHaveProperty("value", "52381");
+    expect(screen.queryByText("Port must be 1-65535")).toBeNull();
   });
 });
