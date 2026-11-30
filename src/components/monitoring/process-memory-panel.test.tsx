@@ -227,4 +227,131 @@ describe("ProcessMemoryPanel poll", () => {
     });
     expect(invoke).toHaveBeenCalledTimes(2);
   });
+
+  it("a slow sample blocks the next tick", async () => {
+    let release: (value: ProcessMemoryDto) => void = () => {};
+    invoke.mockReset();
+    invoke.mockImplementation(
+      () =>
+        new Promise<ProcessMemoryDto>((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    render(<ProcessMemoryPanel />);
+    await flush();
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    invoke.mockResolvedValue(reading(99.9));
+    await act(async () => {
+      release(reading(99.9));
+    });
+    await flush();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SPEC_POLL_MS);
+    });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("no polling while hidden", async () => {
+    let visibility: DocumentVisibilityState = "visible";
+    const original = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    try {
+      invoke.mockReset();
+      invoke.mockResolvedValue(reading(99.9));
+      render(<ProcessMemoryPanel />);
+      await flush();
+      expect(invoke).toHaveBeenCalledTimes(1);
+
+      visibility = "hidden";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(1);
+
+      visibility = "visible";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SPEC_POLL_MS);
+      });
+      expect(invoke).toHaveBeenCalledTimes(2);
+    } finally {
+      if (original) Object.defineProperty(document, "visibilityState", original);
+      else Reflect.deleteProperty(document, "visibilityState");
+    }
+  });
+
+  it("refresh button during an in-flight sample does not double-invoke", async () => {
+    let release: (value: ProcessMemoryDto) => void = () => {};
+    invoke.mockReset();
+    invoke.mockImplementation(
+      () =>
+        new Promise<ProcessMemoryDto>((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    render(<ProcessMemoryPanel />);
+    await flush();
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    const refreshBtn = screen.getByRole("button", { name: "…" });
+    expect(refreshBtn).toHaveProperty("disabled", true);
+    fireEvent.click(refreshBtn);
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    invoke.mockResolvedValue(reading(99.9));
+    await act(async () => {
+      release(reading(99.9));
+    });
+    await flush();
+
+    const again = screen.getByRole("button", { name: "Refresh" });
+    expect(again).toHaveProperty("disabled", false);
+    fireEvent.click(again);
+    await flush();
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops a late sample after unmount and can poll again on remount", async () => {
+    let release: (value: ProcessMemoryDto) => void = () => {};
+    invoke.mockReset();
+    invoke.mockImplementation(
+      () =>
+        new Promise<ProcessMemoryDto>((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    const view = render(<ProcessMemoryPanel />);
+    await flush();
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    view.unmount();
+    await act(async () => {
+      release(reading(99.9));
+    });
+    await flush();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SPEC_POLL_MS * 3);
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("heading", { name: "Process memory" })).toBeNull();
+
+    invoke.mockResolvedValue(reading(50));
+    render(<ProcessMemoryPanel />);
+    await flush();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("heading", { name: "Process memory" })).toBeTruthy();
+  });
 });
