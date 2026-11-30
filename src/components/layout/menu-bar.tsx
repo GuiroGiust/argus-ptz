@@ -2,6 +2,8 @@ import { useEffect, useState, useCallback } from "react";
 import { useUiStore } from "../../stores/ui-store";
 import { getAppWindow } from "../../lib/safe-window";
 
+const RESIZE_COALESCE_MS = 100;
+
 const appWindow = getAppWindow();
 
 function SunIcon({ className }: { className?: string }) {
@@ -92,24 +94,74 @@ export function TitleBar() {
   const activeNav = useUiStore((s) => s.activeNav);
 
   useEffect(() => {
-    appWindow.isMaximized().then(setMaximized).catch(console.error);
-
     let cancelled = false;
-    const unlistenPromise = appWindow.onResized(async () => {
+    let seq = 0;
+    // Resize-driven reads only. The mount read can still be outstanding;
+    // seq drops it if a newer reply lands first.
+    let inFlight = false;
+    let queued = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const readMaximized = () => {
+      const mySeq = ++seq;
+      return appWindow
+        .isMaximized()
+        .then((isMax) => {
+          if (!cancelled && mySeq === seq) setMaximized(isMax);
+        })
+        .catch((error: unknown) => {
+          console.error(error);
+        });
+    };
+
+    void readMaximized();
+
+    // A drag emits onResized on every pointer move. One trailing read per
+    // quiet window, and at most one of those reads in flight.
+    const readAfterResize = () => {
       if (cancelled) return;
-      const isMax = await appWindow.isMaximized();
-      if (!cancelled) setMaximized(isMax);
+      if (inFlight) {
+        queued = true;
+        seq += 1;
+        return;
+      }
+      inFlight = true;
+      queued = false;
+      void readMaximized().finally(() => {
+        inFlight = false;
+        if (cancelled || !queued) return;
+        queued = false;
+        if (timer !== null) return;
+        readAfterResize();
+      });
+    };
+
+    const unlistenPromise = appWindow.onResized(() => {
+      if (cancelled) return;
+      clearTimer();
+      timer = setTimeout(() => {
+        timer = null;
+        readAfterResize();
+      }, RESIZE_COALESCE_MS);
     });
 
     return () => {
       cancelled = true;
-      unlistenPromise.then((fn) => fn()).catch(console.error);
+      clearTimer();
+      unlistenPromise.then((unlisten) => unlisten()).catch(console.error);
     };
   }, []);
 
-  const handleMaximizeToggle = useCallback(async () => {
-    await appWindow.toggleMaximize().catch(console.error);
-    setMaximized(await appWindow.isMaximized());
+  const handleMaximizeToggle = useCallback(() => {
+    // onResized updates the icon after the window actually changes size.
+    appWindow.toggleMaximize().catch(console.error);
   }, []);
 
   return (
