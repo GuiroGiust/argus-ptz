@@ -265,11 +265,7 @@ async fn run_monitor<P: LatencyProbe>(probe: P, token: Arc<RunToken>) {
 async fn measure_rtt(control: &ControlConnectionSettings) -> Result<f64, String> {
     match &control.protocol {
         CameraProtocol::ViscaUdp => {
-            let port = if control.port == 0 {
-                52381
-            } else {
-                control.port
-            };
+            let port = if control.port == 0 { 52381 } else { control.port };
             if control.ip_address.trim().is_empty() {
                 return Err("No IP configured".into());
             }
