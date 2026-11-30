@@ -543,4 +543,126 @@ describe("UvcImagePanel latest reply", () => {
     expect(screen.getByText("81")).toBeTruthy();
     expect(screen.queryByText("40")).toBeNull();
   });
+
+  it("an older device's caps rejecting last are ignored", async () => {
+    const err = { code: "DeviceBusy", message: "exclusive open", detail: null };
+    const probes: Deferred<CapsPayload>[] = [];
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd !== "get_uvc_image_caps") throw new Error(`unexpected ${cmd}`);
+      const probe = deferred<CapsPayload>();
+      probes.push(probe);
+      return probe.promise;
+    });
+
+    const { rerender } = render(uvcPanel("cam-a", "CamA", 0));
+    rerender(uvcPanel("cam-b", "CamB", 1));
+    expect(probes).toHaveLength(2);
+
+    await act(async () => {
+      probes[0]!.reject(err);
+    });
+    await flush();
+
+    expect(screen.getByText("Probing device…")).toBeTruthy();
+    expect(screen.queryByText(getErrorMessage(err))).toBeNull();
+    expect(screen.queryByRole("slider")).toBeNull();
+    expect(screen.queryByText("CamA")).toBeNull();
+
+    await act(async () => {
+      probes[1]!.resolve(brightnessCaps("CamB", 255, 20));
+    });
+    await flush();
+
+    expect(screen.queryByText("Probing device…")).toBeNull();
+    expect(screen.queryByText(getErrorMessage(err))).toBeNull();
+    expect(screen.getByText("CamB")).toBeTruthy();
+    expect((screen.getByRole("slider") as HTMLInputElement).max).toBe("255");
+  });
+
+  it("a set on property A does not drop property B's reply", async () => {
+    const sets: Array<{ propId: string } & Deferred<UvcImageProp>> = [];
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_uvc_image_caps") {
+        return Promise.resolve(
+          caps([
+            imageProp({ id: "brightness", label: "Brightness", value: 10 }),
+            imageProp({ id: "exposure", label: "Exposure", value: 25 }),
+          ]),
+        );
+      }
+      if (cmd !== "set_uvc_image_prop") throw new Error(`unexpected ${cmd}`);
+      const pending = deferred<UvcImageProp>();
+      sets.push({ propId: String(args?.propId), ...pending });
+      return pending.promise;
+    });
+
+    renderPanel();
+    const [brightnessSlider, exposureSlider] = (await screen.findAllByRole(
+      "slider",
+    )) as HTMLInputElement[];
+    if (!brightnessSlider || !exposureSlider) throw new Error("missing sliders");
+
+    fireEvent.change(brightnessSlider, { target: { value: "40" } });
+    fireEvent.pointerUp(brightnessSlider);
+    fireEvent.change(exposureSlider, { target: { value: "80" } });
+    fireEvent.pointerUp(exposureSlider);
+    expect(sets.map((pending) => pending.propId)).toEqual(["brightness", "exposure"]);
+
+    await act(async () => {
+      sets[0]!.resolve(imageProp({ id: "brightness", label: "Brightness", value: 41 }));
+    });
+    await flush();
+    const slidersAfterA = (screen.getAllByRole("slider") as HTMLInputElement[]);
+    expect(slidersAfterA[0]?.value).toBe("41");
+    expect(slidersAfterA[1]?.value).toBe("80");
+
+    await act(async () => {
+      sets[1]!.resolve(imageProp({ id: "exposure", label: "Exposure", value: 81 }));
+    });
+    await flush();
+    const sliders = screen.getAllByRole("slider") as HTMLInputElement[];
+    expect(sliders[0]?.value).toBe("41");
+    expect(sliders[1]?.value).toBe("81");
+  });
+
+  it("unmount during a caps probe or set does not set state on the late reply", async () => {
+    const probe = deferred<CapsPayload>();
+    const pendingSet = deferred<UvcImageProp>();
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_uvc_image_caps") return probe.promise;
+      if (cmd === "set_uvc_image_prop") return pendingSet.promise;
+      throw new Error(`unexpected ${cmd}`);
+    });
+
+    const first = render(uvcPanel("cam-a", "CamA", 0));
+    first.unmount();
+    await act(async () => {
+      probe.resolve(brightnessCaps("CamA", 100, 10));
+    });
+
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_uvc_image_caps") {
+        return Promise.resolve(brightnessCaps("CamB", 255, 20));
+      }
+      if (cmd === "set_uvc_image_prop") return pendingSet.promise;
+      throw new Error(`unexpected ${cmd}`);
+    });
+    const second = render(uvcPanel("cam-b", "CamB", 1));
+    const slider = (await screen.findByRole("slider")) as HTMLInputElement;
+    expect(screen.getByText("CamB")).toBeTruthy();
+    expect(slider.max).toBe("255");
+    expect(slider.value).toBe("20");
+
+    fireEvent.change(slider, { target: { value: "50" } });
+    fireEvent.pointerUp(slider);
+    second.unmount();
+    await act(async () => {
+      pendingSet.resolve(imageProp({ id: "brightness", label: "Brightness", max: 255, value: 50 }));
+    });
+
+    render(uvcPanel("cam-b", "CamB", 1));
+    const remounted = (await screen.findByRole("slider")) as HTMLInputElement;
+    expect(screen.getByText("CamB")).toBeTruthy();
+    expect(remounted.value).toBe("20");
+  });
 });

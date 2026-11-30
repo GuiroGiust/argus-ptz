@@ -74,7 +74,15 @@ export function UvcImagePanel({
   const propSeqRef = useRef<Record<string, number>>({});
   const identityRef = useRef<UvcIdentity>({ cameraId, deviceName, deviceIndex });
   const loadedFor = useRef<UvcIdentity | null>(null);
+  const mountedRef = useRef(true);
   identityRef.current = { cameraId, deviceName, deviceIndex };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
     const started: UvcIdentity = { cameraId, deviceName, deviceIndex };
@@ -97,7 +105,9 @@ export function UvcImagePanel({
     setLoading(true);
     setError(null);
     const current = () =>
-      seq === loadSeq.current && sameIdentity(started, identityRef.current);
+      mountedRef.current &&
+      seq === loadSeq.current &&
+      sameIdentity(started, identityRef.current);
     try {
       const c = await invoke<UvcImageCaps>("get_uvc_image_caps", {
         cameraId: cameraId || null,
@@ -125,7 +135,9 @@ export function UvcImagePanel({
     const seq = (propSeqRef.current[prop.id] ?? 0) + 1;
     propSeqRef.current[prop.id] = seq;
     const stillCurrent = () =>
-      sameIdentity(started, identityRef.current) && propSeqRef.current[prop.id] === seq;
+      mountedRef.current &&
+      sameIdentity(started, identityRef.current) &&
+      propSeqRef.current[prop.id] === seq;
     setBusyId(prop.id);
     setError(null);
     try {
