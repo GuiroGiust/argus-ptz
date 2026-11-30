@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 
 import { useTauri } from "../../hooks/use-tauri";
 import { useCameraStore } from "../../stores/camera-store";
@@ -17,7 +17,7 @@ function parseOffset(next: unknown): [number, number, number] {
   return [0, 0, 0];
 }
 
-export function PresetGrid({ compact = false, fillHeight = false }: PresetGridProps) {
+export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight = false }: PresetGridProps) {
   const activeCameraId = useCameraStore((s) => s.activeCameraId);
   const activeCamera = useCameraStore((s) =>
     s.cameras.find((c) => c.id === s.activeCameraId),
@@ -342,4 +342,4 @@ export function PresetGrid({ compact = false, fillHeight = false }: PresetGridPr
       </div>
     </div>
   );
-}
+});
