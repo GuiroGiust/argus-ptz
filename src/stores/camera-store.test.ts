@@ -251,6 +251,41 @@ describe("camera store", () => {
     expect(useCameraStore.getState().error).toBeNull();
   });
 
+  it("keeps Streaming when a late CAMERA_UPDATED still carries Disconnected", () => {
+    const control = {
+      protocol: "ViscaSerial" as const,
+      ip_address: "10.0.0.9",
+      port: 52381,
+      serial_port: "COM4",
+      default_pan_tilt_speed: 12,
+      default_zoom_speed: 6,
+    };
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", source_name: "Old", status: "Connected" })],
+    });
+
+    useCameraStore.getState().updateCameraStatus("cam-1", "Streaming");
+    useCameraStore.getState().upsertCamera(
+      camera({ id: "cam-1", source_name: "Renamed", status: "Disconnected", control }),
+    );
+
+    const saved = useCameraStore.getState().cameras[0];
+    expect(saved?.status).toBe("Streaming");
+    expect(saved?.source_name).toBe("Renamed");
+    expect(saved?.control).toEqual(control);
+  });
+
+  it("a disconnect status event still sets Disconnected", () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", source_name: "Studio", status: "Streaming" })],
+    });
+
+    useCameraStore.getState().updateCameraStatus("cam-1", "Disconnected");
+
+    expect(useCameraStore.getState().cameras[0]?.status).toBe("Disconnected");
+    expect(useCameraStore.getState().cameras[0]?.source_name).toBe("Studio");
+  });
+
   it("updateCamera rejection stores the dto message and keeps the previous camera", async () => {
     useCameraStore.setState({ cameras: [camera({ id: "cam-1", source_name: "Old" })] });
     h.invoke.mockRejectedValue(dto);
