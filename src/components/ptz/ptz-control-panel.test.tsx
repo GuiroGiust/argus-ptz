@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
@@ -237,11 +238,13 @@ describe("PtzControlPanel", () => {
 
     fireEvent.pointerUp(svg, { pointerId: 1 });
 
+    expect(tauri.clearManualPtzAxes).toHaveBeenCalledTimes(1);
     expect(tauri.sendPtzStop).toHaveBeenCalledTimes(1);
     expect(tauri.setManualPtzAxes).toHaveBeenCalledTimes(1);
 
     await settle(500);
 
+    expect(tauri.clearManualPtzAxes).toHaveBeenCalledTimes(1);
     expect(tauri.sendPtzStop).toHaveBeenCalledTimes(1);
     expect(tauri.setManualPtzAxes).toHaveBeenCalledTimes(1);
     expect(tauri.setManualPtzAxes).toHaveBeenLastCalledWith(0.4, 0.2, 0);
@@ -331,5 +334,169 @@ describe("PtzControlPanel", () => {
     await settle(1000);
     expect(tauri.getLastPtzPose).toHaveBeenCalledTimes(2);
     expect(tauri.clearManualPtzAxes).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears axes once when a drag loses PTZ and the pointer is released, without stopping", async () => {
+    const svg = await renderLive();
+    dragStick(svg, "down", 0.4, 0.2);
+    dragStick(svg, "move", 0.1, -0.3);
+    expect(tauri.setManualPtzAxes).toHaveBeenCalledTimes(1);
+    expect(tauri.clearManualPtzAxes).not.toHaveBeenCalled();
+
+    act(() => {
+      useCameraStore.setState({
+        cameras: [camera("None")],
+        activeCameraId: "cam-1",
+      });
+    });
+
+    fireEvent.pointerUp(svg, { pointerId: 1 });
+    await settle(500);
+
+    expect(tauri.clearManualPtzAxes).toHaveBeenCalledTimes(1);
+    expect(tauri.sendPtzStop).not.toHaveBeenCalled();
+    expect(tauri.setManualPtzAxes).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByText("This camera has no PTZ control — joystick and presets are hidden."),
+    ).toBeTruthy();
+  });
+
+  it("clears the override when the camera is removed mid-drag, without a release", async () => {
+    const svg = await renderLive();
+    dragStick(svg, "down", 0.4, 0.2);
+    expect(tauri.clearManualPtzAxes).not.toHaveBeenCalled();
+    expect(tauri.sendPtzStop).not.toHaveBeenCalled();
+
+    act(() => {
+      useCameraStore.setState({ cameras: [], activeCameraId: null });
+    });
+
+    expect(tauri.clearManualPtzAxes).toHaveBeenCalledTimes(1);
+    expect(tauri.sendPtzStop).not.toHaveBeenCalled();
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(screen.getByText("Select a camera to control.")).toBeTruthy();
+  });
+
+  it("renders the pose readout once across five identical polls", async () => {
+    let commits = 0;
+    tauri.getLastPtzPose.mockImplementation(async () => ({
+      pan: 1.25,
+      tilt: -0.5,
+      zoom: 0.333,
+    }));
+    seed("ViscaUdp");
+    render(
+      <Profiler
+        id="ptz-panel"
+        onRender={() => {
+          commits += 1;
+        }}
+      >
+        <PtzControlPanel />
+      </Profiler>,
+    );
+    await settle(0);
+    expect(screen.getByText("1.250")).toBeTruthy();
+    expect(screen.getByText("-0.500")).toBeTruthy();
+    expect(screen.getByText("0.333")).toBeTruthy();
+    const afterFirstPose = commits;
+    expect(tauri.getLastPtzPose).toHaveBeenCalledTimes(1);
+
+    await settle(800);
+    expect(tauri.getLastPtzPose).toHaveBeenCalledTimes(5);
+    expect(commits).toBe(afterFirstPose);
+
+    tauri.getLastPtzPose.mockImplementation(async () => ({
+      pan: 1.25 + 5e-7,
+      tilt: -0.5,
+      zoom: 0.333,
+    }));
+    await settle(200);
+    expect(tauri.getLastPtzPose).toHaveBeenCalledTimes(6);
+    expect(commits).toBe(afterFirstPose);
+
+    tauri.getLastPtzPose.mockImplementation(async () => ({
+      pan: 2,
+      tilt: -0.5,
+      zoom: 0.333,
+    }));
+    await settle(200);
+    expect(screen.getByText("2.000")).toBeTruthy();
+    expect(commits).toBe(afterFirstPose + 1);
+  });
+
+  it("does not poll pose while hidden and resumes when the document is visible", async () => {
+    let visibility: DocumentVisibilityState = "hidden";
+    const original = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    try {
+      seed("ViscaUdp");
+      render(<PtzControlPanel />);
+      await settle(1000);
+      expect(tauri.getLastPtzPose).not.toHaveBeenCalled();
+      expect(screen.queryByText("1.250")).toBeNull();
+
+      visibility = "visible";
+      await settle(200);
+      expect(tauri.getLastPtzPose).toHaveBeenCalledTimes(1);
+      expect(tauri.getLastPtzPose).toHaveBeenCalledWith("cam-1");
+      expect(screen.getByText("1.250")).toBeTruthy();
+    } finally {
+      if (original) Object.defineProperty(document, "visibilityState", original);
+      else Reflect.deleteProperty(document, "visibilityState");
+    }
+  });
+
+  it("stops a column resize on pointercancel and on unmount", async () => {
+    const proto = HTMLElement.prototype;
+    const previousCapture = proto.setPointerCapture;
+    proto.setPointerCapture = () => {};
+    try {
+      await renderLive();
+      const sep = screen.getByRole("separator", { name: "Resize joystick column" });
+      const row = sep.parentElement;
+      if (!row) throw new Error("split row missing");
+      row.getBoundingClientRect = () =>
+        ({
+          x: 0,
+          y: 0,
+          left: 0,
+          top: 0,
+          right: 1000,
+          bottom: 200,
+          width: 1000,
+          height: 200,
+          toJSON() {
+            return {};
+          },
+        }) as DOMRect;
+
+      fireEvent.pointerDown(sep, { pointerId: 1, clientX: 620 });
+      fireEvent.pointerMove(window, { clientX: 600 });
+      expect(useUiStore.getState().ptzPanelSplitPct).toBe(40);
+      fireEvent.pointerUp(window);
+      fireEvent.pointerMove(window, { clientX: 100 });
+      expect(useUiStore.getState().ptzPanelSplitPct).toBe(40);
+
+      fireEvent.pointerDown(sep, { pointerId: 1, clientX: 620 });
+      fireEvent.pointerMove(window, { clientX: 600 });
+      expect(useUiStore.getState().ptzPanelSplitPct).toBe(40);
+      fireEvent.pointerCancel(window);
+      fireEvent.pointerMove(window, { clientX: 100 });
+      expect(useUiStore.getState().ptzPanelSplitPct).toBe(40);
+
+      fireEvent.pointerDown(sep, { pointerId: 1, clientX: 500 });
+      fireEvent.pointerMove(window, { clientX: 500 });
+      expect(useUiStore.getState().ptzPanelSplitPct).toBe(50);
+
+      cleanup();
+      fireEvent.pointerMove(window, { clientX: 100 });
+      expect(useUiStore.getState().ptzPanelSplitPct).toBe(50);
+    } finally {
+      proto.setPointerCapture = previousCapture;
+    }
   });
 });
