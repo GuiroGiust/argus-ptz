@@ -7,7 +7,7 @@ const h = vi.hoisted(() => ({
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke }));
 
-import type { ControllerInfo, VendorProfile } from "../lib/constants";
+import type { ControllerInfo, JoystickValues, VendorProfile } from "../lib/constants";
 import { useControllerStore } from "./controller-store";
 
 const dto = { code: "ConfigError", message: "missing profile", detail: null };
@@ -188,6 +188,112 @@ describe("controller store", () => {
     const state = useControllerStore.getState();
     expect(state.lastButtons).toBe("L1");
     expect(state.lastCommand).toBe("Pan Left");
+  });
+
+  function poll(overrides: Partial<JoystickValues> = {}): JoystickValues {
+    return {
+      pan: 0,
+      tilt: 0,
+      pan_speed: 0,
+      zoom: 0,
+      zoom_speed: 0,
+      left_x: 0,
+      left_y: 0,
+      right_x: 0,
+      right_y: 0,
+      z_axis: 0,
+      named_axes: {},
+      ...overrides,
+    };
+  }
+
+  it("keeps the same axisValues reference when the same payload is applied twice", () => {
+    useControllerStore.getState().updateAxisValues(
+      poll({ pan: 0.4, tilt: -0.25, zoom: 0.1, named_axes: { lt: 0.1, rt: 0 } }),
+    );
+    const first = useControllerStore.getState().axisValues;
+
+    useControllerStore.getState().updateAxisValues(
+      poll({ pan: 0.4, tilt: -0.25, zoom: 0.1, named_axes: { lt: 0.1, rt: 0 } }),
+    );
+    const second = useControllerStore.getState().axisValues;
+
+    expect(second).toBe(first);
+    expect(second.pan).toBe(0.4);
+    expect(second.tilt).toBe(-0.25);
+    expect(second.zoom).toBe(0.1);
+    expect(second.named_axes).toEqual({ lt: 0.1, rt: 0 });
+  });
+
+  it("replaces axisValues when one numeric field changes and keeps equal named_axes", () => {
+    useControllerStore.getState().updateAxisValues(poll({ pan: 0.4, named_axes: { lt: 0.1 } }));
+    const first = useControllerStore.getState().axisValues;
+
+    useControllerStore.getState().updateAxisValues(poll({ pan: 0.5, named_axes: { lt: 0.1 } }));
+    const second = useControllerStore.getState().axisValues;
+
+    expect(second).not.toBe(first);
+    expect(second.pan).toBe(0.5);
+    expect(second.tilt).toBe(0);
+    expect(second.named_axes).toBe(first.named_axes);
+  });
+
+  it("keeps axisValues when named_axes goes from empty to empty", () => {
+    const before = useControllerStore.getState().axisValues;
+
+    useControllerStore.getState().updateAxisValues({ named_axes: {} });
+    useControllerStore.getState().updateAxisValues({ named_axes: {} });
+
+    const after = useControllerStore.getState().axisValues;
+    expect(after).toBe(before);
+    expect(after.named_axes).toBe(before.named_axes);
+    expect(after.named_axes).toEqual({});
+  });
+
+  it("replaces axisValues when a named axis value changes", () => {
+    useControllerStore.getState().updateAxisValues({ named_axes: { lt: 0.1 } });
+    const first = useControllerStore.getState().axisValues;
+    expect(first.named_axes).toEqual({ lt: 0.1 });
+
+    useControllerStore.getState().updateAxisValues({ named_axes: { lt: 0.2 } });
+    const second = useControllerStore.getState().axisValues;
+
+    expect(second).not.toBe(first);
+    expect(second.named_axes).toEqual({ lt: 0.2 });
+    expect(second.named_axes).not.toBe(first.named_axes);
+    expect(second.pan).toBe(0);
+  });
+
+  it("replaces axisValues when named_axes keys differ and ignores key order", () => {
+    useControllerStore.getState().updateAxisValues({ named_axes: { lt: 0.1, rt: 0.2 } });
+    const first = useControllerStore.getState().axisValues;
+
+    useControllerStore.getState().updateAxisValues({ named_axes: { rt: 0.2, lt: 0.1 } });
+    expect(useControllerStore.getState().axisValues).toBe(first);
+
+    useControllerStore.getState().updateAxisValues({ named_axes: { lt: 0.1 } });
+    const dropped = useControllerStore.getState().axisValues;
+    expect(dropped).not.toBe(first);
+    expect(dropped.named_axes).toEqual({ lt: 0.1 });
+  });
+
+  it("does not notify subscribers for ten identical axis updates", () => {
+    useControllerStore.getState().updateAxisValues(poll({ pan: 0.2, named_axes: { lt: 0.1 } }));
+    const held = useControllerStore.getState().axisValues;
+    expect(held.pan).toBe(0.2);
+    expect(held.named_axes).toEqual({ lt: 0.1 });
+
+    const spy = vi.fn();
+    const unsubscribe = useControllerStore.subscribe(spy);
+    try {
+      for (let i = 0; i < 10; i++) {
+        useControllerStore.getState().updateAxisValues(poll({ pan: 0.2, named_axes: { lt: 0.1 } }));
+      }
+      expect(spy).not.toHaveBeenCalled();
+      expect(useControllerStore.getState().axisValues).toBe(held);
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("updateRawReport stores the payload by controller id", () => {
