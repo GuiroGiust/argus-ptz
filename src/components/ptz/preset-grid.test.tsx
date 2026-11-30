@@ -4,6 +4,10 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 
 import { PresetGrid } from "./preset-grid";
 
+const ipc = vi.hoisted(() => ({
+  invoke: vi.fn(async (_cmd: string, _args?: Record<string, unknown>) => undefined as unknown),
+}));
+
 const tauri = vi.hoisted(() => ({
   recallPreset: vi.fn(),
   deletePreset: vi.fn(),
@@ -23,22 +27,12 @@ type TestPreset = {
   focus: number;
 };
 
-const cameraState = vi.hoisted(() => ({
-  activeCameraId: "cam-1" as string | null,
-  cameras: [
-    {
-      id: "cam-1",
-      presets: [] as TestPreset[],
-      preset_offset: [0.25, 0.04, -1] as [number, number, number],
-      control: { protocol: "Uvc" },
-    },
-  ],
-  patchPresetOffset: vi.fn(),
-  fetchCameras: vi.fn(),
-}));
-
-/** Counts PresetGrid body runs: the component calls useCameraStore once per selector. */
-const STORE_READS_PER_BODY = 4;
+type TestCamera = {
+  id: string;
+  presets: TestPreset[];
+  preset_offset: [number, number, number];
+  control: { protocol: string };
+};
 
 const probe = vi.hoisted(() => {
   const listeners = new Set<() => void>();
@@ -56,9 +50,54 @@ const probe = vi.hoisted(() => {
   };
 });
 
-vi.mock("../../hooks/use-tauri", () => ({
-  useTauri: () => tauri,
+const cameraState = vi.hoisted(() => {
+  const state: {
+    activeCameraId: string | null;
+    cameras: TestCamera[];
+    patchPresetOffset: ReturnType<typeof vi.fn>;
+    fetchCameras: ReturnType<typeof vi.fn>;
+    upsertCamera: ReturnType<typeof vi.fn>;
+  } = {
+    activeCameraId: "cam-1",
+    cameras: [
+      {
+        id: "cam-1",
+        presets: [],
+        preset_offset: [0.25, 0.04, -1] as [number, number, number],
+        control: { protocol: "Uvc" },
+      },
+    ],
+    patchPresetOffset: vi.fn(),
+    /** Mirrors camera-store fetchCameras: full list reload plus connect_camera. */
+    fetchCameras: vi.fn(async () => {
+      await ipc.invoke("get_cameras");
+      if (state.activeCameraId) {
+        await ipc.invoke("connect_camera", { id: state.activeCameraId });
+      }
+    }),
+    upsertCamera: vi.fn((source: TestCamera) => {
+      state.cameras = state.cameras.map((camera) =>
+        camera.id === source.id ? { ...camera, ...source, presets: source.presets } : camera,
+      );
+      probe.emit();
+    }),
+  };
+  return state;
+});
+
+/** Counts PresetGrid body runs: the component calls useCameraStore once per selector. */
+const STORE_READS_PER_BODY = 4;
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (cmd: string, args?: Record<string, unknown>) => ipc.invoke(cmd, args),
 }));
+
+vi.mock("../../hooks/use-tauri", async () => {
+  const { getErrorMessage } = await import("../../lib/error-message");
+  return {
+    useTauri: () => ({ ...tauri, getErrorMessage }),
+  };
+});
 
 vi.mock("../../stores/camera-store", async () => {
   const React = await import("react");
@@ -80,7 +119,7 @@ function restoreCamera() {
     {
       id: "cam-1",
       presets: [],
-      preset_offset: [0.25, 0.04, -1],
+      preset_offset: [0.25, 0.04, -1] as [number, number, number],
       control: { protocol: "Uvc" },
     },
   ];
@@ -207,5 +246,98 @@ describe("PresetGrid memo", () => {
     expect(screen.getByText("Wide")).toBeTruthy();
     expect(screen.queryByText("No presets")).toBeNull();
     expect(probe.reads).toBe(STORE_READS_PER_BODY * 2);
+  });
+});
+
+function preset(partial: Partial<TestPreset> = {}): TestPreset {
+  return {
+    id: "p1",
+    number: 1,
+    name: "Wide",
+    pan: 0.1,
+    tilt: 0.2,
+    zoom: 0.3,
+    focus: 0.4,
+    ...partial,
+  };
+}
+
+function seedPresets(...presets: TestPreset[]) {
+  const current = cameraState.cameras[0];
+  cameraState.cameras = [{ ...current, presets }];
+}
+
+async function settle() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function invokeCommands(): unknown[] {
+  return ipc.invoke.mock.calls.map((call) => call[0]);
+}
+
+describe("PresetGrid save and delete", () => {
+  it("saving a preset does not call get_cameras or connect_camera", async () => {
+    seedPresets(preset());
+    render(<PresetGrid />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: /Wide/ }));
+    await settle();
+
+    expect(tauri.savePreset).toHaveBeenCalledWith("cam-1", {
+      number: 1,
+      name: "Wide",
+      pan: 0.1,
+      tilt: 0.2,
+      zoom: 0.3,
+      focus: 0.4,
+    });
+    expect(cameraState.fetchCameras).not.toHaveBeenCalled();
+    expect(invokeCommands()).not.toContain("get_cameras");
+    expect(invokeCommands()).not.toContain("connect_camera");
+  });
+
+  it("deleting a preset removes it from the store without get_cameras", async () => {
+    const wide = preset();
+    const tight = preset({ id: "p2", number: 2, name: "Tight" });
+    seedPresets(wide, tight);
+    render(<PresetGrid />);
+
+    fireEvent.click(screen.getAllByTitle("Delete preset")[0]);
+    await settle();
+
+    expect(tauri.deletePreset).toHaveBeenCalledWith("cam-1", 1);
+    expect(cameraState.cameras[0].presets).toEqual([tight]);
+    expect(screen.queryByText("Wide")).toBeNull();
+    expect(screen.getByText("Tight")).toBeTruthy();
+    expect(cameraState.fetchCameras).not.toHaveBeenCalled();
+    expect(invokeCommands()).not.toContain("get_cameras");
+    expect(invokeCommands()).not.toContain("connect_camera");
+    expect(cameraState.upsertCamera).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "cam-1",
+        presets: [tight],
+      }),
+    );
+  });
+
+  it("delete failure keeps the preset and shows the error", async () => {
+    const wide = preset();
+    seedPresets(wide);
+    const err = { code: "Internal", message: "preset delete failed", detail: null };
+    tauri.deletePreset.mockRejectedValueOnce(err);
+    render(<PresetGrid />);
+
+    fireEvent.click(screen.getByTitle("Delete preset"));
+    await settle();
+
+    expect(screen.getByText("Wide")).toBeTruthy();
+    expect(cameraState.cameras[0].presets).toEqual([wide]);
+    expect(cameraState.upsertCamera).not.toHaveBeenCalled();
+    expect(cameraState.fetchCameras).not.toHaveBeenCalled();
+    expect(screen.getByText("preset delete failed")).toBeTruthy();
   });
 });

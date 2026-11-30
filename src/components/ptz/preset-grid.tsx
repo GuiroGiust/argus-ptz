@@ -23,7 +23,7 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
     s.cameras.find((c) => c.id === s.activeCameraId),
   );
   const patchPresetOffset = useCameraStore((s) => s.patchPresetOffset);
-  const fetchCameras = useCameraStore((s) => s.fetchCameras);
+  const upsertCamera = useCameraStore((s) => s.upsertCamera);
   const {
     recallPreset,
     deletePreset,
@@ -81,14 +81,14 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
           zoom: existing?.zoom ?? 0,
           focus: existing?.focus ?? 0,
         });
-        await fetchCameras();
+        // save_preset emits camera-updated; use-camera-events upserts the camera.
       } catch (e) {
         setError(getErrorMessage(e));
       } finally {
         setBusy(false);
       }
     },
-    [activeCameraId, activeCamera, busy, savePreset, fetchCameras, getErrorMessage],
+    [activeCameraId, activeCamera, busy, savePreset, getErrorMessage],
   );
 
   const handleTileActivate = useCallback(
@@ -114,19 +114,23 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
     async (e: React.MouseEvent, number: number) => {
       e.stopPropagation();
       e.preventDefault();
-      if (!activeCameraId) return;
+      if (!activeCameraId || !activeCamera) return;
       setBusy(true);
       setError(null);
       try {
         await deletePreset(activeCameraId, number);
-        await fetchCameras();
+        // delete_preset emits only preset-deleted, so drop the slot locally.
+        upsertCamera({
+          ...activeCamera,
+          presets: presets.filter((p) => p.number !== number),
+        });
       } catch (err) {
         setError(getErrorMessage(err));
       } finally {
         setBusy(false);
       }
     },
-    [activeCameraId, deletePreset, fetchCameras, getErrorMessage],
+    [activeCameraId, activeCamera, presets, deletePreset, upsertCamera, getErrorMessage],
   );
 
   /** Config only — never sends PTZ / transport commands. */
