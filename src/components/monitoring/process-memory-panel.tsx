@@ -35,6 +35,7 @@ export function ProcessMemoryPanel() {
   const memRef = useRef<ProcessMemoryDto | null>(null);
   /** One process-tree walk at a time. A slow sample must not stack the next tick. */
   const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const refresh = useCallback(async () => {
     if (inFlightRef.current) return;
@@ -42,14 +43,16 @@ export function ProcessMemoryPanel() {
     setSampling(true);
     try {
       const m = await invoke<ProcessMemoryDto>("get_process_memory");
+      if (!mountedRef.current) return;
       memRef.current = m;
       setMem(m);
       setError(null);
     } catch (e) {
+      if (!mountedRef.current) return;
       setError(getErrorMessage(e));
     } finally {
       inFlightRef.current = false;
-      setSampling(false);
+      if (mountedRef.current) setSampling(false);
     }
   }, []);
 
@@ -65,13 +68,17 @@ export function ProcessMemoryPanel() {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     const tick = () => {
       if (document.visibilityState === "hidden") return;
       void refresh();
     };
     tick();
     const id = window.setInterval(tick, POLL_MS);
-    return () => window.clearInterval(id);
+    return () => {
+      mountedRef.current = false;
+      window.clearInterval(id);
+    };
   }, [refresh]);
 
   const tree = mem?.tree_working_set_mb ?? mem?.working_set_mb ?? 0;

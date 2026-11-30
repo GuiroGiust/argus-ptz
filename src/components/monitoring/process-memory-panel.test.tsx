@@ -321,4 +321,37 @@ describe("ProcessMemoryPanel poll", () => {
     await flush();
     expect(invoke).toHaveBeenCalledTimes(2);
   });
+
+  it("drops a late sample after unmount and can poll again on remount", async () => {
+    let release: (value: ProcessMemoryDto) => void = () => {};
+    invoke.mockReset();
+    invoke.mockImplementation(
+      () =>
+        new Promise<ProcessMemoryDto>((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    const view = render(<ProcessMemoryPanel />);
+    await flush();
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    view.unmount();
+    await act(async () => {
+      release(reading(99.9));
+    });
+    await flush();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SPEC_POLL_MS * 3);
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("heading", { name: "Process memory" })).toBeNull();
+
+    invoke.mockResolvedValue(reading(50));
+    render(<ProcessMemoryPanel />);
+    await flush();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("heading", { name: "Process memory" })).toBeTruthy();
+  });
 });
