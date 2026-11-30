@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useMemo } from "react";
 import { useUiStore, type NavSection } from "../../stores/ui-store";
 import { useControllerStore } from "../../stores/controller-store";
 import { useTauri } from "../../hooks/use-tauri";
@@ -53,7 +53,7 @@ export function AppShell() {
   const activeNav = useUiStore((s) => s.activeNav);
   const layoutMode = useUiStore((s) => s.layoutMode);
   const remapDialogOpen = useUiStore((s) => s.remapDialogOpen);
-  const { setPtzInputArmed } = useTauri();
+  const { setPtzInputArmed } = useMemo(() => useTauri(), []);
 
   // Sticks + discrete camera actions only on Main Cameras, and never while Remap is open.
   useEffect(() => {
