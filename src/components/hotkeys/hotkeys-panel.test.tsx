@@ -86,6 +86,26 @@ async function flush() {
   });
 }
 
+/** Invoke stays pending until `release`, so a second key can land mid-save. */
+function deferredInvoke() {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { gate, release };
+}
+
+function keydown(code: string, init?: KeyboardEventInit) {
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      ...init,
+      code,
+    }),
+  );
+}
+
 async function press(code: string) {
   await act(async () => {
     window.dispatchEvent(
@@ -238,6 +258,92 @@ describe("HotkeysPanel", () => {
     expect(useHotkeyStore.getState().recordingAction).toBeNull();
     expect(screen.queryByText("Listening…")).toBeNull();
     expect(recordButton("Pan Left").textContent).toBe("Record");
+  });
+
+  it("a second chord during an in-flight save does not invoke set_hotkey_binding again", async () => {
+    const pending = deferredInvoke();
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "set_hotkey_binding") await pending.gate;
+      return handleInvoke(cmd, args);
+    });
+
+    render(<HotkeysPanel />);
+    fireEvent.click(recordButton("Focus Near"));
+
+    await act(async () => {
+      keydown("KeyQ");
+      keydown("KeyW");
+    });
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith("set_hotkey_binding", {
+      action: "Focus Near",
+      chord: { ctrl: false, alt: false, shift: false, key: "KeyQ" },
+    });
+
+    await act(async () => {
+      pending.release();
+      await pending.gate;
+    });
+    await flush();
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(chordText("Focus Near")).toBe("Q");
+    expect(screen.getByText("Q → Focus Near")).toBeTruthy();
+    expect(useHotkeyStore.getState().recordingAction).toBeNull();
+    expect(screen.queryByText("Listening…")).toBeNull();
+  });
+
+  it("held Backspace (repeat) clears once", async () => {
+    const pending = deferredInvoke();
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "clear_hotkey_binding") await pending.gate;
+      return handleInvoke(cmd, args);
+    });
+
+    render(<HotkeysPanel />);
+    fireEvent.click(recordButton("Pan Left"));
+
+    await act(async () => {
+      keydown("Backspace");
+      keydown("Backspace", { repeat: true });
+      keydown("Backspace", { repeat: true });
+    });
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith("clear_hotkey_binding", { action: "Pan Left" });
+
+    await act(async () => {
+      pending.release();
+      await pending.gate;
+    });
+    await flush();
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(chordText("Pan Left")).toBe("—");
+    expect(screen.getByText("Cleared binding for Pan Left")).toBeTruthy();
+    expect(useHotkeyStore.getState().recordingAction).toBeNull();
+    expect(screen.queryByText("Listening…")).toBeNull();
+  });
+
+  it("Escape still cancels record mode", async () => {
+    render(<HotkeysPanel />);
+    const before = structuredClone(useHotkeyStore.getState().bindings);
+
+    fireEvent.click(recordButton("Zoom In"));
+    expect(useHotkeyStore.getState().recordingAction).toBe("Zoom In");
+    expect(screen.getByText("Listening…")).toBeTruthy();
+
+    await press("ShiftLeft");
+    await press("Escape");
+
+    expect(invoke).not.toHaveBeenCalled();
+    expect(useHotkeyStore.getState().recordingAction).toBeNull();
+    expect(useHotkeyStore.getState().bindings).toEqual(before);
+    expect(screen.getByText("Record cancelled")).toBeTruthy();
+    expect(screen.queryByText("Listening…")).toBeNull();
+    expect(recordButton("Zoom In").textContent).toBe("Record");
+    expect(chordText("Zoom In")).toBe("PageUp");
   });
 
   it("does not reset when the confirm prompt is cancelled", () => {
