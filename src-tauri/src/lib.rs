@@ -1,3 +1,8 @@
+#![deny(clippy::await_holding_lock)]
+
+#[cfg(test)]
+mod send_asserts;
+
 mod commands;
 mod events;
 mod models;
