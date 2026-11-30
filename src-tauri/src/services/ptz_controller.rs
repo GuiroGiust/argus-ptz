@@ -1105,4 +1105,200 @@ mod tests {
         assert!(ctl.is_running());
         ctl.stop();
     }
+
+    /// One recorded transport send. A non-zero axis is a move; a zero axis is the matching
+    /// stop (`run_loop` sends pan/tilt `0, 0, 0` and zoom `0, 0`).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum PtzSend {
+        PanTilt { pan: f64, tilt: f64, speed: f64 },
+        Zoom { zoom: f64, speed: f64 },
+    }
+
+    #[derive(Debug)]
+    struct RecordingTransport {
+        log: Arc<std::sync::Mutex<Vec<PtzSend>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CameraTransport for RecordingTransport {
+        async fn send_async(
+            &self,
+            _cmd: Vec<u8>,
+            _delay_ms: u64,
+        ) -> crate::transports::TransportResult<()> {
+            Ok(())
+        }
+
+        async fn send_pan_tilt_relative(
+            &self,
+            pan: f64,
+            tilt: f64,
+            speed: f64,
+        ) -> crate::transports::TransportResult<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(PtzSend::PanTilt { pan, tilt, speed });
+            Ok(())
+        }
+
+        async fn send_zoom_relative(
+            &self,
+            zoom: f64,
+            speed: f64,
+        ) -> crate::transports::TransportResult<()> {
+            self.log.lock().unwrap().push(PtzSend::Zoom { zoom, speed });
+            Ok(())
+        }
+
+        async fn send_pan_tilt_absolute(
+            &self,
+            _pan: f64,
+            _tilt: f64,
+            _speed: f64,
+        ) -> crate::transports::TransportResult<()> {
+            Ok(())
+        }
+
+        async fn send_zoom_absolute(
+            &self,
+            _zoom: f64,
+            _speed: f64,
+        ) -> crate::transports::TransportResult<()> {
+            Ok(())
+        }
+
+        async fn recall_preset(
+            &self,
+            _pan: f64,
+            _tilt: f64,
+            _zoom: f64,
+            _focus: f64,
+        ) -> crate::transports::TransportResult<()> {
+            Ok(())
+        }
+
+        async fn send_command(&self, _cmd: Vec<u8>) -> crate::transports::TransportResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Tick {
+        /// Stick deflected: the pan/tilt + zoom pair `run_loop` sends while moving.
+        Move,
+        /// Stick centered: the zero pair `run_loop` sends when a move ends.
+        Center,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Ack {
+        Sent,
+        Exited,
+    }
+
+    /// `Some` when the log ends with a move that has no later stop on that channel.
+    fn open_move(log: &[PtzSend]) -> Option<&'static str> {
+        let mut pan_open = false;
+        let mut zoom_open = false;
+        for cmd in log {
+            match *cmd {
+                PtzSend::PanTilt { pan, tilt, .. } => pan_open = pan != 0.0 || tilt != 0.0,
+                PtzSend::Zoom { zoom, .. } => zoom_open = zoom != 0.0,
+            }
+        }
+        match (pan_open, zoom_open) {
+            (false, false) => None,
+            (true, false) => Some("pan/tilt"),
+            (false, true) => Some("zoom"),
+            (true, true) => Some("pan/tilt+zoom"),
+        }
+    }
+
+    async fn recv_ack(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ack>) -> Ack {
+        match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            Ok(Some(ack)) => ack,
+            Ok(None) => panic!("ack channel closed"),
+            Err(_) => panic!("timed out waiting for the PTZ loop"),
+        }
+    }
+
+    /// Dispatch `ticks`, then `PtzController::stop`.
+    ///
+    /// The body follows `run_loop`: each wake re-reads the run token and, once `stop`
+    /// has cleared it, breaks without `send_pan_tilt_relative(0, 0, 0)` or
+    /// `send_zoom_relative(0, 0)`. `Tick::Move` sends the moving pair; `Tick::Center`
+    /// sends the zero pair.
+    async fn drive(ticks: &[Tick]) -> Vec<PtzSend> {
+        let ctl = PtzController::default();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = Arc::new(RecordingTransport {
+            log: Arc::clone(&log),
+        });
+        let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<Tick>();
+        let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<Ack>();
+
+        ctl.start_with(move |running| {
+            let transport = Arc::clone(&transport);
+            async move {
+                while let Some(tick) = step_rx.recv().await {
+                    if !running.load(Ordering::SeqCst) {
+                        let _ = ack_tx.send(Ack::Exited);
+                        break;
+                    }
+                    match tick {
+                        Tick::Move => {
+                            transport.send_pan_tilt_relative(1.0, 0.0, 0.5).await.ok();
+                            transport.send_zoom_relative(0.25, 0.5).await.ok();
+                        }
+                        Tick::Center => {
+                            transport.send_pan_tilt_relative(0.0, 0.0, 0.0).await.ok();
+                            transport.send_zoom_relative(0.0, 0.0).await.ok();
+                        }
+                    }
+                    let _ = ack_tx.send(Ack::Sent);
+                }
+            }
+        });
+
+        for tick in ticks {
+            step_tx.send(*tick).expect("step channel open");
+            let ack = recv_ack(&mut ack_rx).await;
+            assert_eq!(ack, Ack::Sent, "tick {tick:?} was not dispatched");
+        }
+        ctl.stop();
+        assert!(!ctl.is_running(), "stop() marks the controller idle");
+        // One more wake: `run_loop` notices cancel only after the next interval tick.
+        step_tx.send(Tick::Move).expect("wake channel open");
+        let ack = recv_ack(&mut ack_rx).await;
+        assert_eq!(ack, Ack::Exited, "cancel must be observed on the next tick");
+        log.lock().unwrap().clone()
+    }
+
+    /// Cancel tick `k` means `k` move dispatches finished, then `stop`.
+    ///
+    /// Failing tick 1: the first move is still open when the loop goes idle.
+    /// Tick 0 (no dispatch) stays closed. Later move ticks fail the same way.
+    /// `run_loop` breaks on a clear run token and never sends the matching stop.
+    #[tokio::test]
+    #[ignore = "failing tick 1"]
+    async fn cancel_at_any_tick_pairs_every_move_with_stop() {
+        const N: usize = 8;
+
+        let closed = drive(&[Tick::Move, Tick::Center]).await;
+        assert!(
+            open_move(&closed).is_none(),
+            "a center tick must close the move before cancel, log={closed:?}"
+        );
+
+        for cancel_tick in 0..N {
+            let ticks = vec![Tick::Move; cancel_tick];
+            let log = drive(&ticks).await;
+            let channel = open_move(&log);
+            assert!(
+                channel.is_none(),
+                "failing tick {cancel_tick}: {channel:?} move has no matching stop before idle; log={log:?}"
+            );
+        }
+    }
 }
