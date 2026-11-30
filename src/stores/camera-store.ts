@@ -254,6 +254,8 @@ export const useCameraStore = create<CameraStore>()(
         if (idx === -1) {
           state.cameras.push(plain);
         } else {
+          // updateCameraStatus is the status writer; a camera-updated upsert merges config and keeps the store status.
+          plain.status = state.cameras[idx].status;
           state.cameras[idx] = plain;
         }
       });
