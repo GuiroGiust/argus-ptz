@@ -1225,7 +1225,9 @@ mod tests {
 
     /// Dispatch `ticks`, then `PtzController::stop`.
     ///
-    /// The body follows `run_loop`: each wake re-reads the run token and, once `stop`
+    /// The body is a model of `run_loop`'s exit path, not `run_loop` itself (that needs an
+    /// `AppHandle`), so this test documents the gap until a seam lets it drive the real loop.
+    /// It follows `run_loop`: each wake re-reads the run token and, once `stop`
     /// has cleared it, breaks without `send_pan_tilt_relative(0, 0, 0)` or
     /// `send_zoom_relative(0, 0)`. `Tick::Move` sends the moving pair; `Tick::Center`
     /// sends the zero pair.
@@ -1272,7 +1274,8 @@ mod tests {
         step_tx.send(Tick::Move).expect("wake channel open");
         let ack = recv_ack(&mut ack_rx).await;
         assert_eq!(ack, Ack::Exited, "cancel must be observed on the next tick");
-        log.lock().unwrap().clone()
+        let sent = log.lock().unwrap().clone();
+        sent
     }
 
     /// Cancel tick `k` means `k` move dispatches finished, then `stop`.
