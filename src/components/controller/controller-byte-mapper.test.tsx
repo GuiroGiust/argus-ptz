@@ -227,4 +227,38 @@ describe("ControllerByteMapper unmount timers", () => {
     unmount();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("a save that resolves after unmount does not call onProfileSaved", async () => {
+    useControllerStore.setState({ controllers: [makeController(false)] });
+    let releaseSave: (value?: unknown) => void = () => {};
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "save_vendor_profile") {
+        return new Promise((resolve) => {
+          releaseSave = resolve;
+        });
+      }
+      if (command === "list_controllers") {
+        return Promise.resolve(useControllerStore.getState().controllers);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const onProfileSaved = vi.fn();
+    const { unmount } = render(
+      <ControllerByteMapper controllerId={CONTROLLER_ID} onProfileSaved={onProfileSaved} />,
+    );
+
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
+    unmount();
+
+    await act(async () => {
+      releaseSave();
+      await Promise.resolve();
+    });
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(onProfileSaved).toHaveBeenCalledTimes(0);
+  });
 });
