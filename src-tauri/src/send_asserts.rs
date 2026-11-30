@@ -18,6 +18,14 @@ fn assert_send<T: Send>(_: &T) {}
 
 /// Build one command future in an uncalled closure and require that future to be `Send`.
 macro_rules! prove {
+    // `||` lexes as one token, so the zero-argument form needs its own arm.
+    (|| $body:expr) => {{
+        let _prove = || {
+            let fut = $body;
+            assert_send(&fut);
+        };
+        let _ = _prove;
+    }};
     (|$($param:ident : $ty:ty),* $(,)?| $body:expr) => {{
         let _prove = |$($param: $ty),*| {
             let fut = $body;
