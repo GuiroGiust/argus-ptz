@@ -103,8 +103,15 @@ export const useCameraStore = create<CameraStore>()(
       try {
         await api.updateCamera(source);
         set((state) => {
-          const idx = state.cameras.findIndex((c) => c.id === source.id);
-          if (idx !== -1) state.cameras[idx] = plainCamera(source);
+          const current = state.cameras.find((c) => c.id === source.id);
+          if (!current) return;
+          // Dialog snapshot is stale for live fields. A CAMERA_UPDATED upsert may
+          // already have replaced this entry; keep whatever is current for those.
+          const edited = plainCamera(source);
+          current.source_name = edited.source_name;
+          current.video = edited.video;
+          current.control = edited.control;
+          current.uvc = edited.uvc;
         });
       } catch (err) {
         set((state) => {
