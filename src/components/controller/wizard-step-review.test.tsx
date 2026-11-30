@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor, act } from "@testing-library/react";
 import { WizardStepReview } from "./wizard-step-review";
 import { useControllerStore } from "../../stores/controller-store";
 import type {
@@ -219,5 +219,63 @@ describe("WizardStepReview name collisions", () => {
       "list_controllers",
     ]);
     expect(onSaved).toHaveBeenCalledWith(false);
+  });
+
+  it("saves trimmed names with the same key used for collision checks", async () => {
+    renderReview({
+      mappedAxes: [axis(" lt", 2)],
+      mappedButtons: [button("a  ", 7, 0)],
+    });
+
+    expect(buttonDisabled("Save & Close")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Save & Close" }));
+
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("save_vendor_profile", expect.anything()));
+    const profile = savedProfile();
+    expect(Object.keys(profile.axes).sort()).toEqual(["a", "lt"]);
+    expect(profile.axes.lt.mapping_type).toBe("axis");
+    expect(profile.axes.a.mapping_type).toBe("button");
+    expect(profile.axes[" lt"]).toBeUndefined();
+    expect(profile.axes["a  "]).toBeUndefined();
+  });
+
+  it("unmount during save does not set state on the late reply", async () => {
+    let releaseSave: () => void = () => {};
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "save_vendor_profile") {
+        return new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
+      }
+      if (command === "list_controllers") {
+        return Promise.resolve([makeController(CONTROLLER_ID, false)]);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const onSaved = vi.fn();
+    const { unmount } = renderReview({
+      mappedAxes: [axis("lt", 2)],
+      mappedButtons: [button("a", 7, 0)],
+      onSaved,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save & Close" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("save_vendor_profile", expect.anything()),
+    );
+
+    unmount();
+    await act(async () => {
+      releaseSave();
+    });
+
+    expect(onSaved).not.toHaveBeenCalled();
+
+    renderReview({
+      mappedAxes: [axis("lt", 2)],
+      mappedButtons: [button("a", 7, 0)],
+    });
+    expect(buttonDisabled("Save & Close")).toBe(false);
   });
 });

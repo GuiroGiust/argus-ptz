@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../../lib/error-message";
 import { useControllerStore } from "../../stores/controller-store";
@@ -27,6 +27,11 @@ interface NameConflict {
   roles: MappingRole[];
 }
 
+/** Axes and buttons share `VendorProfile.axes`. Trimmed, case-sensitive. */
+function mappingName(raw: string): string {
+  return raw.trim();
+}
+
 /** Axes and buttons share `VendorProfile.axes`. Dpads use their own map. */
 function findNameConflicts(
   axes: WizardAxisMapping[],
@@ -36,7 +41,7 @@ function findNameConflicts(
   const order: string[] = [];
 
   const add = (rawName: string, role: MappingRole) => {
-    const name = rawName.trim();
+    const name = mappingName(rawName);
     const roles = rolesByName.get(name);
     if (roles) {
       roles.push(role);
@@ -74,11 +79,19 @@ export function WizardStepReview({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [profileName, setProfileName] = useState(displayName);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const vidPid = extractVidPid(controllerId);
   const nameConflicts = findNameConflicts(mappedAxes, mappedButtons);
   const conflictNames = new Set(nameConflicts.map((conflict) => conflict.name));
-  const nameConflictsWith = (name: string) => conflictNames.has(name.trim());
+  const nameConflictsWith = (name: string) => conflictNames.has(mappingName(name));
 
   async function handleSave(openByteMapper: boolean) {
     if (nameConflicts.length > 0) return;
@@ -90,7 +103,7 @@ export function WizardStepReview({
     const dpads: VendorProfile["dpads"] = {};
 
     for (const ax of mappedAxes) {
-      axes[ax.name] = {
+      axes[mappingName(ax.name)] = {
         offset: ax.offset,
         logical_min: ax.logicalMin,
         logical_max: ax.logicalMax,
@@ -102,7 +115,7 @@ export function WizardStepReview({
     }
 
     if (mappedDpad) {
-      dpads[mappedDpad.name] = {
+      dpads[mappingName(mappedDpad.name)] = {
         offset: mappedDpad.offset,
         bit_index: mappedDpad.bitIndex,
         logical_min: mappedDpad.logicalMin,
@@ -114,7 +127,7 @@ export function WizardStepReview({
     }
 
     for (const btn of mappedButtons) {
-      axes[btn.name] = {
+      axes[mappingName(btn.name)] = {
         offset: btn.offset,
         logical_min: 0,
         logical_max: 1,
@@ -138,11 +151,12 @@ export function WizardStepReview({
         c.id.startsWith(vidPid) ? { ...c, has_vendor_profile: true } : c,
       );
       setControllers(patchedControllers);
+      if (!mountedRef.current) return;
       onSaved(openByteMapper);
     } catch (err: unknown) {
-      setSaveError(getErrorMessage(err));
+      if (mountedRef.current) setSaveError(getErrorMessage(err));
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
 
