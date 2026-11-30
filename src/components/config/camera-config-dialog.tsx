@@ -127,6 +127,9 @@ export function CameraConfigPanel() {
   const [controlTestResult, setControlTestResult] = useState<string | null>(null);
   const [videoPreviewActive, setVideoPreviewActive] = useState(false);
   const [saving, setSaving] = useState(false);
+  // New/discovered drafts have a null id, so the control form remounts from this
+  // counter instead of the camera id. Save keeps the generation (and any draft).
+  const [controlFormGen, setControlFormGen] = useState(0);
   // Ref, not state: a second click can run before the disabled button re-renders.
   const savingRef = useRef(false);
   const videoResultTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -153,6 +156,7 @@ export function CameraConfigPanel() {
 
   function selectCamera(id: string | null) {
     beginCameraChange();
+    setControlFormGen((generation) => generation + 1);
     setSelectedId(id);
     clearStoreError();
     if (id) {
@@ -166,6 +170,7 @@ export function CameraConfigPanel() {
 
   function startNewCamera() {
     beginCameraChange();
+    setControlFormGen((generation) => generation + 1);
     const newCam = emptyCameraSource();
     setEditSource(newCam);
     setIsNew(true);
@@ -176,6 +181,8 @@ export function CameraConfigPanel() {
   function applyDiscoveredDevice(deviceId: string) {
     const device = discoveryDevices.find((d) => d.id === deviceId);
     if (!device) return;
+    beginCameraChange();
+    setControlFormGen((generation) => generation + 1);
     const newCam = emptyCameraSource();
     newCam.source_name = device.name;
 
@@ -256,6 +263,7 @@ export function CameraConfigPanel() {
     beginCameraChange();
     try {
       await removeCamera(selectedCamera.id);
+      setControlFormGen((generation) => generation + 1);
       setSelectedId(null);
       setEditSource(emptyCameraSource());
       setIsNew(true);
@@ -489,6 +497,7 @@ export function CameraConfigPanel() {
         {/* Right: Control */}
         <div className="bg-surface-primary border border-border rounded-xl p-4">
           <ControlConnectionForm
+            key={controlFormGen}
             value={editSource.control}
             uvc={editSource.uvc}
             onChange={(v) => setEditSource((prev) => ({ ...prev, control: v }))}

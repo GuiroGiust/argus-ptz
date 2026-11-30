@@ -152,16 +152,72 @@ describe("ControlConnectionForm port", () => {
     const onChange = vi.fn();
     const camA = settings({ ip_address: "10.0.0.8", port: 52381 });
     const camB = settings({ ip_address: "10.0.0.9", port: 52381 });
-    const { rerender } = render(<ControlConnectionForm value={camA} onChange={onChange} />);
+    const { rerender } = render(
+      <ControlConnectionForm key="cam-a" value={camA} onChange={onChange} />,
+    );
 
     fireEvent.change(portField(), { target: { value: "70000" } });
     expect(screen.getByText(PORT_ERROR)).toBeTruthy();
 
-    rerender(<ControlConnectionForm value={camB} onChange={onChange} />);
+    rerender(<ControlConnectionForm key="cam-b" value={camB} onChange={onChange} />);
 
     expect(portField().value).toBe("52381");
     expect(screen.queryByText(PORT_ERROR)).toBeNull();
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("editing IP keeps an invalid port draft and its error", () => {
+    const onChange = vi.fn();
+    render(
+      <ProtocolHarness
+        initial={settings({ port: 52381, ip_address: "10.0.0.8" })}
+        onChange={onChange}
+      />,
+    );
+
+    fireEvent.change(portField(), { target: { value: "70000" } });
+    expect(screen.getByText(PORT_ERROR)).toBeTruthy();
+
+    fireEvent.change(screen.getByPlaceholderText("192.168.1.100"), {
+      target: { value: "10.1.1.9" },
+    });
+
+    expect(portField().value).toBe("70000");
+    expect(screen.getByText(PORT_ERROR)).toBeTruthy();
+    expect(screen.getByPlaceholderText("192.168.1.100")).toHaveProperty("value", "10.1.1.9");
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({ ip_address: "10.1.1.9", port: 52381 }),
+    );
+  });
+
+  it("an external value.port change replaces the draft", () => {
+    const onChange = vi.fn();
+    const initial = settings({ ip_address: "10.0.0.8", port: 1259 });
+    const { rerender } = render(<ControlConnectionForm value={initial} onChange={onChange} />);
+
+    fireEvent.change(portField(), { target: { value: "70000" } });
+    expect(screen.getByText(PORT_ERROR)).toBeTruthy();
+
+    rerender(
+      <ControlConnectionForm value={{ ...initial, port: 52381 }} onChange={onChange} />,
+    );
+
+    expect(portField().value).toBe("52381");
+    expect(screen.queryByText(PORT_ERROR)).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("a valid draft equal to value.port is kept on re-render", () => {
+    const onChange = vi.fn();
+    render(<ProtocolHarness initial={settings({ port: 1259 })} onChange={onChange} />);
+
+    fireEvent.change(portField(), { target: { value: "052381" } });
+
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ port: 52381 }));
+    expect(portField().value).toBe("052381");
+    expect(screen.queryByText(PORT_ERROR)).toBeNull();
   });
 
   it("an unchanged prop re-render does not wipe a draft in progress", () => {
