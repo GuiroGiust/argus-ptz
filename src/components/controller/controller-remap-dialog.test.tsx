@@ -26,6 +26,20 @@ vi.mock("./controller-setup-wizard", () => ({
   ),
 }));
 
+vi.mock("./controller-byte-mapper", () => ({
+  ControllerByteMapper: ({
+    onDirtyChange,
+  }: {
+    onDirtyChange?: (dirty: boolean) => void;
+  }) => (
+    <div data-testid="byte-mapper">
+      <button type="button" onClick={() => onDirtyChange?.(true)}>
+        Mark byte map dirty
+      </button>
+    </div>
+  ),
+}));
+
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { ControllerRemapDialog } from "./controller-remap-dialog";
@@ -391,5 +405,75 @@ describe("ControllerRemapDialog record listener", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
     expect(button1ForAction("Select Camera 1").value).toBe("");
+  });
+});
+
+function openByteMapperWithCloseSpy() {
+  useUiStore.getState().openRemapDialog();
+  const originalClose = useUiStore.getState().closeRemapDialog;
+  const closeSpy = vi.fn(() => {
+    originalClose();
+  });
+  useUiStore.setState({ closeRemapDialog: closeSpy });
+  render(<ControllerRemapDialog />);
+  fireEvent.click(screen.getByRole("button", { name: "Edit Byte Map" }));
+  return {
+    closeSpy,
+    restore() {
+      useUiStore.setState({ closeRemapDialog: originalClose });
+    },
+  };
+}
+
+function pressEscape() {
+  fireEvent.keyDown(window, { key: "Escape" });
+}
+
+describe("ControllerRemapDialog byte map escape", () => {
+  it("escape in a dirty byte mapper asks to confirm and stays open on cancel", () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { closeSpy, restore } = openByteMapperWithCloseSpy();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Mark byte map dirty" }));
+      pressEscape();
+
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(confirmSpy).toHaveBeenCalledWith("Quit without saving");
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(screen.getByTestId("byte-mapper")).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Byte Map" })).toBeTruthy();
+    } finally {
+      confirmSpy.mockRestore();
+      restore();
+    }
+  });
+
+  it("escape in a dirty byte mapper closes after confirm", () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { closeSpy, restore } = openByteMapperWithCloseSpy();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Mark byte map dirty" }));
+      pressEscape();
+
+      expect(confirmSpy).toHaveBeenCalledWith("Quit without saving");
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      confirmSpy.mockRestore();
+      restore();
+    }
+  });
+
+  it("escape with a clean byte mapper closes without confirm", () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { closeSpy, restore } = openByteMapperWithCloseSpy();
+    try {
+      pressEscape();
+
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      confirmSpy.mockRestore();
+      restore();
+    }
   });
 });
