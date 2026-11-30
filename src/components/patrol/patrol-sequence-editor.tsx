@@ -36,19 +36,42 @@ export function PatrolSequenceEditor() {
   const [progress, setProgress] = useState<PatrolProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const startingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const prevActiveCameraIdRef = useRef<string | null | undefined>(undefined);
 
   const hasMissingStep = steps.some(
     (step) => !presets.some((preset) => preset.number === step.preset_number),
   );
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Clear only when switching from one real camera to a different id. First
+  // mount, persist rehydrate (null → id), and StrictMode's second effect
+  // must not wipe steps, progress, or error.
+  useEffect(() => {
+    const previousId = prevActiveCameraIdRef.current;
+    prevActiveCameraIdRef.current = activeCameraId;
+    if (previousId == null || previousId === activeCameraId) return;
     setSteps((current) => (current.length === 0 ? current : []));
     setProgress(null);
     setError(null);
   }, [activeCameraId]);
 
   useEffect(() => {
-    void isPatrolRunning().then(setRunning).catch(() => undefined);
+    let cancelled = false;
+    void isPatrolRunning()
+      .then((isRunning) => {
+        if (!cancelled) setRunning(isRunning);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [isPatrolRunning]);
 
   useTauriEvent<PatrolProgress>(EVENTS.PATROL_PROGRESS, (p) => {
@@ -91,21 +114,21 @@ export function PatrolSequenceEditor() {
           dwell_secs: Math.min(300, Math.max(1, s.dwell_secs)),
         })),
       );
-      setRunning(true);
+      if (mountedRef.current) setRunning(true);
     } catch (e) {
-      setError(getErrorMessage(e));
+      if (mountedRef.current) setError(getErrorMessage(e));
     } finally {
       startingRef.current = false;
-      setStarting(false);
+      if (mountedRef.current) setStarting(false);
     }
   }, [activeCameraId, steps, presets, startPatrol, getErrorMessage]);
 
   const handleStop = useCallback(async () => {
     try {
       await stopPatrol();
-      setRunning(false);
+      if (mountedRef.current) setRunning(false);
     } catch (e) {
-      setError(getErrorMessage(e));
+      if (mountedRef.current) setError(getErrorMessage(e));
     }
   }, [stopPatrol, getErrorMessage]);
 

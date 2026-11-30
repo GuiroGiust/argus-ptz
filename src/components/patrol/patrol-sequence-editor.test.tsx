@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { getErrorMessage } from "../../lib/error-message";
@@ -222,6 +223,7 @@ describe("PatrolSequenceEditor", () => {
 
     expect(await screen.findByText(getErrorMessage(failure))).toBeTruthy();
     expect(startButton()).toBeTruthy();
+    expect(startButton().disabled).toBe(false);
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
@@ -384,5 +386,77 @@ describe("PatrolSequenceEditor", () => {
 
     expect(await screen.findByRole("button", { name: "Stop" })).toBeTruthy();
     expect(tauri.startPatrol).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps steps on first mount, rehydrate, and null-to-id", async () => {
+    cameraState.activeCameraId = null;
+    const { rerender } = await renderEditor();
+    addStep();
+    expect(selects()[0].value).toBe("1");
+    expect(selects()[0].selectedOptions[0].textContent).toBe("1: (missing)");
+    expect(screen.getByText("A step points at a missing preset.")).toBeTruthy();
+
+    cameraState.activeCameraId = "cam-1";
+    rerender(<PatrolSequenceEditor />);
+
+    expect(selects()).toHaveLength(1);
+    expect(selects()[0].value).toBe("1");
+    expect(selects()[0].selectedOptions[0].textContent).toBe("1: (missing)");
+
+    fireEvent.change(selects()[0], { target: { value: "4" } });
+    rerender(<PatrolSequenceEditor />);
+
+    expect(selects()).toHaveLength(1);
+    expect(selects()[0].value).toBe("4");
+    expect(screen.queryByText("No steps")).toBeNull();
+  });
+
+  it("StrictMode double effects on the same camera do not clear steps", async () => {
+    const { rerender } = render(
+      <StrictMode>
+        <PatrolSequenceEditor />
+      </StrictMode>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    addStep();
+    expect(selects()).toHaveLength(1);
+    expect(selects()[0].value).toBe("4");
+
+    rerender(
+      <StrictMode>
+        <PatrolSequenceEditor />
+      </StrictMode>,
+    );
+
+    expect(selects()).toHaveLength(1);
+    expect(selects()[0].value).toBe("4");
+    expect(screen.queryByText("No steps")).toBeNull();
+  });
+
+  it("unmount during start does not set state or leave the latch stuck", async () => {
+    let release: (error?: unknown) => void = () => {};
+    tauri.startPatrol.mockImplementation(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          release = (error) => (error ? reject(error) : resolve());
+        }),
+    );
+    const { unmount } = await renderEditor();
+    addStep();
+    fireEvent.click(startButton());
+    expect(tauri.startPatrol).toHaveBeenCalledTimes(1);
+
+    unmount();
+    await act(async () => {
+      release({ code: "Patrol", message: "servo busy", detail: null });
+    });
+
+    await renderEditor();
+    addStep();
+    expect(startButton().disabled).toBe(false);
+    fireEvent.click(startButton());
+    expect(tauri.startPatrol).toHaveBeenCalledTimes(2);
   });
 });
