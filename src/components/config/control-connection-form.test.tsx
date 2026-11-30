@@ -131,4 +131,50 @@ describe("ControlConnectionForm port", () => {
     );
     expect(onChange.mock.calls.every((call) => call[0].port === 0)).toBe(true);
   });
+
+  it("switching cameras with the same form instance shows the new camera's port", () => {
+    const onChange = vi.fn();
+    const camA = settings({ ip_address: "10.0.0.8", port: 1259 });
+    const camB = settings({ ip_address: "10.0.0.9", port: 52381 });
+    const { rerender } = render(<ControlConnectionForm value={camA} onChange={onChange} />);
+
+    fireEvent.change(portField(), { target: { value: "70000" } });
+    expect(portField().value).toBe("70000");
+
+    rerender(<ControlConnectionForm value={camB} onChange={onChange} />);
+
+    expect(portField().value).toBe("52381");
+    expect(screen.queryByText(PORT_ERROR)).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("switching to a camera with the same port still replaces a dirty draft", () => {
+    const onChange = vi.fn();
+    const camA = settings({ ip_address: "10.0.0.8", port: 52381 });
+    const camB = settings({ ip_address: "10.0.0.9", port: 52381 });
+    const { rerender } = render(<ControlConnectionForm value={camA} onChange={onChange} />);
+
+    fireEvent.change(portField(), { target: { value: "70000" } });
+    expect(screen.getByText(PORT_ERROR)).toBeTruthy();
+
+    rerender(<ControlConnectionForm value={camB} onChange={onChange} />);
+
+    expect(portField().value).toBe("52381");
+    expect(screen.queryByText(PORT_ERROR)).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("an unchanged prop re-render does not wipe a draft in progress", () => {
+    const onChange = vi.fn();
+    const initial = settings({ port: 1259 });
+    const { rerender } = render(<ControlConnectionForm value={initial} onChange={onChange} />);
+
+    fireEvent.change(portField(), { target: { value: "70000" } });
+    rerender(<ControlConnectionForm value={initial} onChange={onChange} />);
+    rerender(<ControlConnectionForm value={{ ...initial }} onChange={onChange} />);
+
+    expect(portField().value).toBe("70000");
+    expect(screen.getByText(PORT_ERROR)).toBeTruthy();
+    expect(onChange).not.toHaveBeenCalled();
+  });
 });

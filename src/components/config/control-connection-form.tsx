@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../../lib/error-message";
 import type { CameraProtocol, ControlConnectionSettings, UvcSettings } from "../../lib/constants";
@@ -44,6 +44,20 @@ function portFieldText(port: number): string {
   return port > 0 ? String(port) : "";
 }
 
+/** Resync when the incoming control source changes, not only when port changes. */
+function controlSourceKey(value: ControlConnectionSettings): string {
+  return [
+    value.protocol,
+    value.ip_address,
+    String(value.port),
+    value.serial_port,
+    String(value.default_pan_tilt_speed),
+    String(value.default_zoom_speed),
+    value.uvc_device_name ?? "",
+    String(value.uvc_device_index ?? ""),
+  ].join("\0");
+}
+
 export function ControlConnectionForm({
   value,
   onChange,
@@ -85,14 +99,23 @@ export function ControlConnectionForm({
     void refreshSerialPorts();
   }, [isSerial, refreshSerialPorts]);
 
+  const sourceKey = controlSourceKey(value);
+  const prevSourceKeyRef = useRef(sourceKey);
+
   useEffect(() => {
+    const prevKey = prevSourceKeyRef.current;
+    prevSourceKeyRef.current = sourceKey;
+    // Same control snapshot (including a parent re-render with a new object).
+    // Keep a dirty draft. A camera switch with the same port still changes
+    // other fields, so the draft is replaced.
+    if (prevKey === sourceKey) return;
     setPortText((current) => {
       const parsed = parsePortDraft(current);
       if (parsed.ok && parsed.port === value.port) return current;
       return portFieldText(value.port);
     });
     setPortError(null);
-  }, [value.port]);
+  }, [sourceKey, value.port]);
 
   function update(changes: Partial<ControlConnectionSettings>) {
     onChange({ ...value, ...changes });
