@@ -20,6 +20,47 @@ function extractVidPid(controllerId: string): string {
   return controllerId;
 }
 
+type MappingRole = "axis" | "button";
+
+interface NameConflict {
+  name: string;
+  roles: MappingRole[];
+}
+
+/** Axes and buttons share `VendorProfile.axes`. Dpads use their own map. */
+function findNameConflicts(
+  axes: WizardAxisMapping[],
+  buttons: WizardButtonMapping[],
+): NameConflict[] {
+  const rolesByName = new Map<string, MappingRole[]>();
+  const order: string[] = [];
+
+  const add = (rawName: string, role: MappingRole) => {
+    const name = rawName.trim();
+    const roles = rolesByName.get(name);
+    if (roles) {
+      roles.push(role);
+      return;
+    }
+    rolesByName.set(name, [role]);
+    order.push(name);
+  };
+
+  for (const ax of axes) add(ax.name, "axis");
+  for (const btn of buttons) add(btn.name, "button");
+
+  const conflicts: NameConflict[] = [];
+  for (const name of order) {
+    const roles = rolesByName.get(name);
+    if (roles && roles.length > 1) conflicts.push({ name, roles });
+  }
+  return conflicts;
+}
+
+function formatNameConflict(conflict: NameConflict): string {
+  return `${conflict.name}: ${conflict.roles.join(" + ")}`;
+}
+
 export function WizardStepReview({
   controllerId,
   displayName,
@@ -35,8 +76,13 @@ export function WizardStepReview({
   const [profileName, setProfileName] = useState(displayName);
 
   const vidPid = extractVidPid(controllerId);
+  const nameConflicts = findNameConflicts(mappedAxes, mappedButtons);
+  const conflictNames = new Set(nameConflicts.map((conflict) => conflict.name));
+  const nameConflictsWith = (name: string) => conflictNames.has(name.trim());
 
   async function handleSave(openByteMapper: boolean) {
+    if (nameConflicts.length > 0) return;
+
     setSaving(true);
     setSaveError(null);
 
@@ -134,18 +180,25 @@ export function WizardStepReview({
             </tr>
           </thead>
           <tbody className="divide-y divide-border/50">
-            {mappedAxes.map((ax) => (
-              <tr key={ax.name} className="hover:bg-surface-tertiary/30">
-                <td className="px-3 py-2 font-mono text-accent">{ax.name}</td>
-                <td className="px-3 py-2 text-content-secondary">axis {ax.bitSize}bit</td>
-                <td className="px-3 py-2 font-mono text-content-secondary">
-                  0x{ax.offset.toString(16).padStart(2, "0").toUpperCase()}
-                </td>
-                <td className="px-3 py-2 font-mono text-content-secondary">
-                  [{ax.logicalMin}, {ax.logicalMax}]
-                </td>
-              </tr>
-            ))}
+            {mappedAxes.map((ax) => {
+              const conflict = nameConflictsWith(ax.name);
+              return (
+                <tr
+                  key={`axis-${ax.offset}-${ax.name}`}
+                  data-name-conflict={conflict ? "true" : undefined}
+                  className={conflict ? "bg-red-500/10 hover:bg-surface-tertiary/30" : "hover:bg-surface-tertiary/30"}
+                >
+                  <td className={`px-3 py-2 font-mono ${conflict ? "text-red-400" : "text-accent"}`}>{ax.name}</td>
+                  <td className="px-3 py-2 text-content-secondary">axis {ax.bitSize}bit</td>
+                  <td className="px-3 py-2 font-mono text-content-secondary">
+                    0x{ax.offset.toString(16).padStart(2, "0").toUpperCase()}
+                  </td>
+                  <td className="px-3 py-2 font-mono text-content-secondary">
+                    [{ax.logicalMin}, {ax.logicalMax}]
+                  </td>
+                </tr>
+              );
+            })}
             {mappedDpad && (
               <tr className="hover:bg-surface-tertiary/30">
                 <td className="px-3 py-2 font-mono text-accent">{mappedDpad.name}</td>
@@ -158,18 +211,25 @@ export function WizardStepReview({
                 </td>
               </tr>
             )}
-            {mappedButtons.map((btn) => (
-              <tr key={btn.name} className="hover:bg-surface-tertiary/30">
-                <td className="px-3 py-2 font-mono text-accent">{btn.name}</td>
-                <td className="px-3 py-2 text-content-secondary">button</td>
-                <td className="px-3 py-2 font-mono text-content-secondary">
-                  0x{btn.offset.toString(16).padStart(2, "0").toUpperCase()}.{btn.bitIndex}
-                </td>
-                <td className="px-3 py-2 font-mono text-content-secondary">
-                  [0, 1]
-                </td>
-              </tr>
-            ))}
+            {mappedButtons.map((btn) => {
+              const conflict = nameConflictsWith(btn.name);
+              return (
+                <tr
+                  key={`btn-${btn.offset}-${btn.bitIndex}`}
+                  data-name-conflict={conflict ? "true" : undefined}
+                  className={conflict ? "bg-red-500/10 hover:bg-surface-tertiary/30" : "hover:bg-surface-tertiary/30"}
+                >
+                  <td className={`px-3 py-2 font-mono ${conflict ? "text-red-400" : "text-accent"}`}>{btn.name}</td>
+                  <td className="px-3 py-2 text-content-secondary">button</td>
+                  <td className="px-3 py-2 font-mono text-content-secondary">
+                    0x{btn.offset.toString(16).padStart(2, "0").toUpperCase()}.{btn.bitIndex}
+                  </td>
+                  <td className="px-3 py-2 font-mono text-content-secondary">
+                    [0, 1]
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
         <div className="px-3 py-1.5 text-[10px] text-content-secondary/40 border-t border-border/50">
@@ -177,9 +237,15 @@ export function WizardStepReview({
         </div>
       </div>
 
-      {saveError && (
+      {nameConflicts.length > 0 ? (
+        <div className="text-xs text-red-400 text-center space-y-1">
+          {nameConflicts.map((conflict) => (
+            <p key={conflict.name}>{formatNameConflict(conflict)}</p>
+          ))}
+        </div>
+      ) : saveError ? (
         <p className="text-xs text-red-400 text-center">{saveError}</p>
-      )}
+      ) : null}
 
       <div className="flex justify-center gap-3">
         <button
@@ -193,7 +259,7 @@ export function WizardStepReview({
         <button
           type="button"
           onClick={() => handleSave(true)}
-          disabled={saving}
+          disabled={saving || nameConflicts.length > 0}
           className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors disabled:opacity-40"
         >
           Edit in Byte Mapper
@@ -201,7 +267,7 @@ export function WizardStepReview({
         <button
           type="button"
           onClick={() => handleSave(false)}
-          disabled={saving}
+          disabled={saving || nameConflicts.length > 0}
           className="rounded-md px-6 py-2 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all disabled:opacity-40"
         >
           {saving ? "Saving..." : "Save & Close"}
