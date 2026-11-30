@@ -93,10 +93,11 @@ function startButton(): HTMLButtonElement {
 }
 
 async function renderEditor() {
-  render(<PatrolSequenceEditor />);
+  const view = render(<PatrolSequenceEditor />);
   await act(async () => {
     await Promise.resolve();
   });
+  return view;
 }
 
 beforeEach(() => {
@@ -247,5 +248,141 @@ describe("PatrolSequenceEditor", () => {
     expect(startButton()).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
     expect(screen.getByText("○ Patrol stopped")).toBeTruthy();
+  });
+
+  it("switching active camera clears the steps", async () => {
+    cameraState.cameras = [
+      {
+        id: "cam-1",
+        source_name: "Stage",
+        presets: [
+          { number: 4, name: "Wide" },
+          { number: 9, name: "" },
+        ],
+      },
+      {
+        id: "cam-2",
+        source_name: "House",
+        presets: [
+          { number: 2, name: "X" },
+          { number: 3, name: "Y" },
+        ],
+      },
+    ];
+    const { rerender } = await renderEditor();
+    addStep();
+    fireEvent.change(selects()[0], { target: { value: "9" } });
+
+    const failure = { code: "Patrol", message: "servo busy", detail: null };
+    tauri.startPatrol.mockRejectedValueOnce(failure);
+    fireEvent.click(startButton());
+    expect(await screen.findByText(getErrorMessage(failure))).toBeTruthy();
+
+    const emit = patrolEvents.handler;
+    expect(emit).not.toBeNull();
+    await act(async () => {
+      emit?.({
+        camera_id: "cam-1",
+        preset_number: 9,
+        step_index: 0,
+        step_count: 1,
+        running: false,
+        message: "At preset",
+      });
+    });
+    expect(screen.getByText("○ At preset")).toBeTruthy();
+
+    cameraState.activeCameraId = "cam-2";
+    rerender(<PatrolSequenceEditor />);
+
+    expect(screen.getByText("No steps")).toBeTruthy();
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.queryByText(getErrorMessage(failure))).toBeNull();
+    expect(screen.queryByText("○ At preset")).toBeNull();
+    expect(screen.getByText("House")).toBeTruthy();
+  });
+
+  it('a step whose preset was deleted shows "(missing)" and Start is disabled', async () => {
+    const { rerender } = await renderEditor();
+    addStep();
+    fireEvent.change(selects()[0], { target: { value: "9" } });
+    expect(startButton().disabled).toBe(false);
+
+    cameraState.cameras = [
+      {
+        id: "cam-1",
+        source_name: "Stage",
+        presets: [{ number: 4, name: "Wide" }],
+      },
+    ];
+    rerender(<PatrolSequenceEditor />);
+
+    const select = selects()[0];
+    expect(select.value).toBe("9");
+    expect(select.selectedOptions[0].textContent).toBe("9: (missing)");
+    expect(startButton().disabled).toBe(true);
+    expect(screen.getByText("A step points at a missing preset.")).toBeTruthy();
+    fireEvent.click(startButton());
+    expect(tauri.startPatrol).not.toHaveBeenCalled();
+
+    fireEvent.change(select, { target: { value: "4" } });
+    expect(selects()[0].value).toBe("4");
+    expect(startButton().disabled).toBe(false);
+    expect(screen.queryByText("A step points at a missing preset.")).toBeNull();
+  });
+
+  it("a step added with no presets keeps showing 1 after presets load", async () => {
+    cameraState.cameras = [{ id: "cam-1", source_name: "Stage", presets: [] }];
+    const { rerender } = await renderEditor();
+    addStep();
+
+    expect(selects()[0].value).toBe("1");
+    expect(selects()[0].selectedOptions[0].textContent).toBe("1: (missing)");
+
+    cameraState.cameras = [
+      {
+        id: "cam-1",
+        source_name: "Stage",
+        presets: [
+          { number: 2, name: "X" },
+          { number: 3, name: "Y" },
+        ],
+      },
+    ];
+    rerender(<PatrolSequenceEditor />);
+
+    expect(selects()).toHaveLength(1);
+    expect(selects()[0].value).toBe("1");
+    expect(selects()[0].selectedOptions[0].textContent).toBe("1: (missing)");
+    expect(screen.getByText("A step points at a missing preset.")).toBeTruthy();
+    expect(startButton().disabled).toBe(true);
+    fireEvent.click(startButton());
+    expect(tauri.startPatrol).not.toHaveBeenCalled();
+  });
+
+  it("double-click Start invokes start_patrol once", async () => {
+    let release: () => void = () => {};
+    tauri.startPatrol.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    await renderEditor();
+    addStep();
+
+    fireEvent.click(startButton());
+    expect(startButton().disabled).toBe(true);
+    fireEvent.click(startButton());
+
+    expect(tauri.startPatrol).toHaveBeenCalledTimes(1);
+    expect(tauri.startPatrol).toHaveBeenCalledWith("cam-1", [{ preset_number: 4, dwell_secs: 5 }]);
+
+    await act(async () => {
+      release();
+    });
+
+    expect(await screen.findByRole("button", { name: "Stop" })).toBeTruthy();
+    expect(tauri.startPatrol).toHaveBeenCalledTimes(1);
   });
 });
