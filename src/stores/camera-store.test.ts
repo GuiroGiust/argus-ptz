@@ -192,7 +192,7 @@ describe("camera store", () => {
 
     await useCameraStore.getState().updateCamera(snapshot);
 
-    expect(h.invoke).toHaveBeenCalledWith("update_camera", { source: snapshot });
+    expect(h.invoke).toHaveBeenCalledWith("update_camera", { source: expected });
     const saved = useCameraStore.getState().cameras[0];
     expect(saved).toEqual(expected);
     expect(saved?.presets.map((item) => item.number)).toEqual([1, 2, 3]);
@@ -214,19 +214,25 @@ describe("camera store", () => {
     const finish = async (when: "before" | "after") => {
       const { live, snapshot, expected } = dialogSaveScene();
       useCameraStore.setState({ cameras: [live], activeCameraId: live.id, error: "stale" });
+      // apply_dialog_update keeps stored presets and offset; the rest is the payload.
+      const emitted: CameraSource = {
+        ...expected,
+        presets: live.presets.map((item) => ({ ...item })),
+        preset_offset: [...live.preset_offset],
+      };
       if (when === "before") {
         h.invoke.mockImplementation(async (cmd: string) => {
           if (cmd !== "update_camera") throw new Error(`unexpected invoke ${cmd}`);
-          useCameraStore.getState().upsertCamera(expected);
+          useCameraStore.getState().upsertCamera(emitted);
           return undefined;
         });
         await useCameraStore.getState().updateCamera(snapshot);
       } else {
         h.invoke.mockResolvedValue(undefined);
         await useCameraStore.getState().updateCamera(snapshot);
-        useCameraStore.getState().upsertCamera(expected);
+        useCameraStore.getState().upsertCamera(emitted);
       }
-      expect(h.invoke).toHaveBeenCalledWith("update_camera", { source: snapshot });
+      expect(h.invoke).toHaveBeenCalledWith("update_camera", { source: expected });
       return JSON.parse(JSON.stringify(useCameraStore.getState().cameras[0])) as CameraSource;
     };
 

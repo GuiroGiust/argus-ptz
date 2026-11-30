@@ -100,13 +100,21 @@ export const useCameraStore = create<CameraStore>()(
       set((state) => {
         state.error = null;
       });
+      // Dialog snapshot is stale for live fields. Send the store's copies so
+      // update_camera's CAMERA_UPDATED echo is not a disconnected/inactive rewind.
+      const existing = get().cameras.find((c) => c.id === source.id);
+      const payload = plainCamera(source);
+      if (existing) {
+        payload.status = existing.status;
+        payload.is_active = existing.is_active;
+        payload.presets = plainCamera(existing).presets;
+        payload.preset_offset = [...existing.preset_offset];
+      }
       try {
-        await api.updateCamera(source);
+        await api.updateCamera(payload);
         set((state) => {
           const current = state.cameras.find((c) => c.id === source.id);
           if (!current) return;
-          // Dialog snapshot is stale for live fields. A CAMERA_UPDATED upsert may
-          // already have replaced this entry; keep whatever is current for those.
           const edited = plainCamera(source);
           current.source_name = edited.source_name;
           current.video = edited.video;
