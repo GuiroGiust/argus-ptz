@@ -78,9 +78,28 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
   const capturingRestRef = useRef(false);
   const prevBytesRef = useRef<number[]>([]);
   const saveTimeoutRef = useRef<number | null>(null);
+  const captureRestTimeoutRef = useRef<number | null>(null);
   const isDirtyRef = useRef(false);
   const rafRef = useRef<number | null>(null);
   const pendingPayloadRef = useRef<RawReportPayload | null>(null);
+
+  // Back unmounts this mapper while save (1.2s), capture-rest (1.5s), and bit-flash
+  // (300ms) timers can still be pending. Clear them so they cannot set state or call
+  // onProfileSaved after the remap dialog has loaded another profile.
+  useEffect(() => {
+    return () => {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      if (captureRestTimeoutRef.current) {
+        clearTimeout(captureRestTimeoutRef.current);
+        captureRestTimeoutRef.current = null;
+      }
+      for (const [, id] of recentBitTimeouts.current) clearTimeout(id);
+      recentBitTimeouts.current.clear();
+    };
+  }, []);
 
   function markDirty() {
     if (!isDirtyRef.current) {
@@ -483,7 +502,8 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
     restSnapshotsRef.current = [];
     capturingRestRef.current = true;
 
-    window.setTimeout(() => {
+    captureRestTimeoutRef.current = window.setTimeout(() => {
+      captureRestTimeoutRef.current = null;
       capturingRestRef.current = false;
       setCapturingRest(false);
       const snapshots = restSnapshotsRef.current;
