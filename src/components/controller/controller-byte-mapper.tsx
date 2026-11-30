@@ -78,9 +78,31 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
   const capturingRestRef = useRef(false);
   const prevBytesRef = useRef<number[]>([]);
   const saveTimeoutRef = useRef<number | null>(null);
+  const captureRestTimeoutRef = useRef<number | null>(null);
   const isDirtyRef = useRef(false);
   const rafRef = useRef<number | null>(null);
   const pendingPayloadRef = useRef<RawReportPayload | null>(null);
+  const mountedRef = useRef(true);
+
+  // Back unmounts this mapper while save (1.2s), capture-rest (1.5s), and bit-flash
+  // (300ms) timers can still be pending. Clear them so they cannot set state or call
+  // onProfileSaved after the remap dialog has loaded another profile.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      if (captureRestTimeoutRef.current) {
+        clearTimeout(captureRestTimeoutRef.current);
+        captureRestTimeoutRef.current = null;
+      }
+      for (const [, id] of recentBitTimeouts.current) clearTimeout(id);
+      recentBitTimeouts.current.clear();
+    };
+  }, []);
 
   function markDirty() {
     if (!isDirtyRef.current) {
@@ -483,7 +505,8 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
     restSnapshotsRef.current = [];
     capturingRestRef.current = true;
 
-    window.setTimeout(() => {
+    captureRestTimeoutRef.current = window.setTimeout(() => {
+      captureRestTimeoutRef.current = null;
       capturingRestRef.current = false;
       setCapturingRest(false);
       const snapshots = restSnapshotsRef.current;
@@ -598,11 +621,18 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
 
     try {
       await invoke("save_vendor_profile", { vidPid, profile });
+      // Unmount may have happened during the invoke. Keep the dialog's dirty
+      // flag in sync, but do not set state or arm onProfileSaved after unmount.
+      if (!mountedRef.current) {
+        markClean();
+        return;
+      }
       markClean();
       setSaveSuccess(true);
       setSaveError(null);
       // Re-fetch controller list so has_vendor_profile updates
       const updatedControllers: ControllerInfo[] = await invoke("list_controllers");
+      if (!mountedRef.current) return;
       setControllers(updatedControllers);
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = window.setTimeout(() => {
@@ -610,9 +640,10 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
         onProfileSaved();
       }, 1200);
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setSaveError(getErrorMessage(err));
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
 

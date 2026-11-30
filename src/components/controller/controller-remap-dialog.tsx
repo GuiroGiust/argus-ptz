@@ -335,11 +335,18 @@ export function ControllerRemapDialog() {
     );
   }
 
+  // The dialog mounts only while open, so this listener is not re-bound when
+  // the byte mapper opens or becomes dirty. Read those flags through refs.
+  const showByteMapperRef = useRef(showByteMapper);
+  const byteMapperDirtyRef = useRef(byteMapperDirty);
+  showByteMapperRef.current = showByteMapper;
+  byteMapperDirtyRef.current = byteMapperDirty;
+
   useEffect(() => {
     if (!remapDialogOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (showByteMapper && byteMapperDirty && !window.confirm("Quit without saving")) return;
+        if (showByteMapperRef.current && byteMapperDirtyRef.current && !window.confirm("Quit without saving")) return;
         closeRemapDialog();
         setShowByteMapper(false);
         setShowWizard(false);

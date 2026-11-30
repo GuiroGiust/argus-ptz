@@ -7,7 +7,7 @@ const h = vi.hoisted(() => ({
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke }));
 
-import type { CameraSource } from "../lib/constants";
+import type { CameraPreset, CameraSource } from "../lib/constants";
 import { useCameraStore } from "./camera-store";
 
 const dto = { code: "Internal", message: "camera unavailable", detail: null };
@@ -15,6 +15,68 @@ const dto = { code: "Internal", message: "camera unavailable", detail: null };
 /** `fetch` / `select` start `connectCamera` without awaiting it. One turn finishes that probe. */
 async function settleSpawnedConnect(): Promise<void> {
   await Promise.resolve();
+}
+
+function preset(number: number): CameraPreset {
+  return {
+    id: `p${number}`,
+    number,
+    name: `P${number}`,
+    pan: number / 10,
+    tilt: 0,
+    zoom: 0,
+    focus: 0,
+  };
+}
+
+/** Dialog edits from `snapshot`, live connection fields from `live`. */
+function withLiveFields(snapshot: CameraSource, live: CameraSource): CameraSource {
+  return {
+    ...snapshot,
+    status: live.status,
+    is_active: live.is_active,
+    presets: live.presets,
+    preset_offset: live.preset_offset,
+  };
+}
+
+function dialogSaveScene() {
+  const live = camera({
+    id: "cam-1",
+    source_name: "Old",
+    status: "Streaming",
+    is_active: true,
+    presets: [preset(1), preset(2), preset(3)],
+    preset_offset: [0.2, -0.4, 0.6],
+    control: {
+      protocol: "ViscaUdp",
+      ip_address: "10.0.0.8",
+      port: 1259,
+      serial_port: "",
+      default_pan_tilt_speed: 10,
+      default_zoom_speed: 5,
+    },
+    video: { protocol: "None", source_name: "old-src", url: "" },
+  });
+  const snapshot = camera({
+    id: "cam-1",
+    source_name: "Renamed",
+    status: "Disconnected",
+    is_active: false,
+    presets: [preset(1), preset(2)],
+    preset_offset: [0, 0, 0],
+    control: {
+      protocol: "ViscaSerial",
+      ip_address: "10.0.0.9",
+      port: 52381,
+      serial_port: "COM4",
+      default_pan_tilt_speed: 12,
+      default_zoom_speed: 6,
+    },
+    video: { protocol: "Ndi", source_name: "ndi-src", url: "ndi://cam" },
+    uvc: { device_index: 2, device_name: "Cam Link", width: 1920, height: 1080, frame_rate: 60 },
+  });
+  return { live, snapshot, expected: withLiveFields(snapshot, live) };
 }
 
 function camera(partial: Partial<CameraSource> & Pick<CameraSource, "id">): CameraSource {
@@ -122,16 +184,106 @@ describe("camera store", () => {
     expect(state.cameras).toEqual([]);
   });
 
-  it("updateCamera writes the source into the matching slot", async () => {
-    const next = camera({ id: "cam-1", source_name: "Renamed" });
-    useCameraStore.setState({ cameras: [camera({ id: "cam-1", source_name: "Old" })] });
+  it("updateCamera applies name and control edits and keeps live status, presets, and offset", async () => {
+    const { live, snapshot, expected } = dialogSaveScene();
+    const other = camera({ id: "cam-2", source_name: "Other", status: "Connected" });
+    useCameraStore.setState({ cameras: [live, other], activeCameraId: "cam-1" });
     h.invoke.mockResolvedValue(undefined);
 
-    await useCameraStore.getState().updateCamera(next);
+    await useCameraStore.getState().updateCamera(snapshot);
 
-    expect(h.invoke).toHaveBeenCalledWith("update_camera", { source: next });
+    expect(h.invoke).toHaveBeenCalledWith("update_camera", { source: expected });
+    const saved = useCameraStore.getState().cameras[0];
+    expect(saved).toEqual(expected);
+    expect(saved?.presets.map((item) => item.number)).toEqual([1, 2, 3]);
+    expect(saved?.status).toBe("Streaming");
+    expect(saved?.is_active).toBe(true);
+    expect(saved?.preset_offset).toEqual([0.2, -0.4, 0.6]);
+    expect(saved?.source_name).toBe("Renamed");
+    expect(saved?.control).toEqual(snapshot.control);
+    snapshot.source_name = "Changed after save";
+    snapshot.control.ip_address = "9.9.9.9";
     expect(useCameraStore.getState().cameras[0]?.source_name).toBe("Renamed");
+    expect(useCameraStore.getState().cameras[0]?.control.ip_address).toBe("10.0.0.9");
+    expect(useCameraStore.getState().cameras[1]).toEqual(other);
     expect(useCameraStore.getState().error).toBeNull();
+    expect(useCameraStore.getState().activeCameraId).toBe("cam-1");
+  });
+
+  it("CAMERA_UPDATED upsert before or after the response leaves the same camera", async () => {
+    const finish = async (when: "before" | "after") => {
+      const { live, snapshot, expected } = dialogSaveScene();
+      useCameraStore.setState({ cameras: [live], activeCameraId: live.id, error: "stale" });
+      // apply_dialog_update keeps stored presets and offset; the rest is the payload.
+      const emitted: CameraSource = {
+        ...expected,
+        presets: live.presets.map((item) => ({ ...item })),
+        preset_offset: [...live.preset_offset],
+      };
+      if (when === "before") {
+        h.invoke.mockImplementation(async (cmd: string) => {
+          if (cmd !== "update_camera") throw new Error(`unexpected invoke ${cmd}`);
+          useCameraStore.getState().upsertCamera(emitted);
+          return undefined;
+        });
+        await useCameraStore.getState().updateCamera(snapshot);
+      } else {
+        h.invoke.mockResolvedValue(undefined);
+        await useCameraStore.getState().updateCamera(snapshot);
+        useCameraStore.getState().upsertCamera(emitted);
+      }
+      expect(h.invoke).toHaveBeenCalledWith("update_camera", { source: expected });
+      return JSON.parse(JSON.stringify(useCameraStore.getState().cameras[0])) as CameraSource;
+    };
+
+    const before = await finish("before");
+    const after = await finish("after");
+    const { snapshot, expected } = dialogSaveScene();
+
+    expect(before).toEqual(after);
+    expect(before).toEqual(expected);
+    expect(before.presets.map((item) => item.number)).toEqual([1, 2, 3]);
+    expect(before.status).toBe("Streaming");
+    expect(before.is_active).toBe(true);
+    expect(before.preset_offset).toEqual(expected.preset_offset);
+    expect(before.source_name).toBe("Renamed");
+    expect(before.control).toEqual(snapshot.control);
+    expect(useCameraStore.getState().error).toBeNull();
+  });
+
+  it("keeps Streaming when a late CAMERA_UPDATED still carries Disconnected", () => {
+    const control = {
+      protocol: "ViscaSerial" as const,
+      ip_address: "10.0.0.9",
+      port: 52381,
+      serial_port: "COM4",
+      default_pan_tilt_speed: 12,
+      default_zoom_speed: 6,
+    };
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", source_name: "Old", status: "Connected" })],
+    });
+
+    useCameraStore.getState().updateCameraStatus("cam-1", "Streaming");
+    useCameraStore.getState().upsertCamera(
+      camera({ id: "cam-1", source_name: "Renamed", status: "Disconnected", control }),
+    );
+
+    const saved = useCameraStore.getState().cameras[0];
+    expect(saved?.status).toBe("Streaming");
+    expect(saved?.source_name).toBe("Renamed");
+    expect(saved?.control).toEqual(control);
+  });
+
+  it("a disconnect status event still sets Disconnected", () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", source_name: "Studio", status: "Streaming" })],
+    });
+
+    useCameraStore.getState().updateCameraStatus("cam-1", "Disconnected");
+
+    expect(useCameraStore.getState().cameras[0]?.status).toBe("Disconnected");
+    expect(useCameraStore.getState().cameras[0]?.source_name).toBe("Studio");
   });
 
   it("updateCamera rejection stores the dto message and keeps the previous camera", async () => {

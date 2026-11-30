@@ -118,4 +118,48 @@ describe("discovery stop fallback", () => {
     expect(h.invoke.mock.calls.some((call) => call[0] === "stop_discovery")).toBe(false);
     expect(useDiscoveryStore.getState().scanning).toBe(false);
   });
+
+  it("cleanup during a scan clears scanning and stops discovery once", async () => {
+    h.invoke.mockResolvedValue(undefined);
+
+    await useDiscoveryStore.getState().startScan(5000);
+    expect(useDiscoveryStore.getState().scanning).toBe(true);
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+
+    useDiscoveryStore.getState().cleanup();
+    await vi.advanceTimersByTimeAsync(6000);
+
+    const stops = h.invoke.mock.calls.filter((call) => call[0] === "stop_discovery");
+    expect(stops).toHaveLength(1);
+    expect(stops[0]).toEqual(["stop_discovery"]);
+    expect(useDiscoveryStore.getState().scanning).toBe(false);
+    expect(useDiscoveryStore.getState().error).toBeNull();
+  });
+
+  it("cleanup when idle does not invoke stop_discovery", () => {
+    expect(useDiscoveryStore.getState().scanning).toBe(false);
+
+    useDiscoveryStore.getState().cleanup();
+
+    expect(h.invoke).not.toHaveBeenCalled();
+    expect(useDiscoveryStore.getState().scanning).toBe(false);
+  });
+
+  it("a not-running rejection from cleanup's stop is not shown as an error", async () => {
+    h.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "stop_discovery") throw notRunning;
+      return undefined;
+    });
+
+    await useDiscoveryStore.getState().startScan(5000);
+    expect(useDiscoveryStore.getState().scanning).toBe(true);
+    expect(useDiscoveryStore.getState().error).toBeNull();
+
+    useDiscoveryStore.getState().cleanup();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(h.invoke).toHaveBeenLastCalledWith("stop_discovery");
+    expect(useDiscoveryStore.getState().scanning).toBe(false);
+    expect(useDiscoveryStore.getState().error).toBeNull();
+  });
 });

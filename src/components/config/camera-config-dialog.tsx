@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { useCameraStore } from "../../stores/camera-store";
 import { useDiscoveryStore } from "../../stores/discovery-store";
 import { useDiscoveryEvents } from "../../hooks/use-discovery-events";
@@ -13,6 +13,23 @@ import { DEFAULTS } from "../../lib/constants";
 import { isUvcProtocol } from "../../lib/video-protocol";
 
 const NIL_UUID = "00000000-0000-0000-0000-000000000000";
+
+type TimeoutRef = { current: ReturnType<typeof setTimeout> | null };
+
+function clearTrackedTimeout(timer: TimeoutRef) {
+  if (timer.current !== null) {
+    clearTimeout(timer.current);
+    timer.current = null;
+  }
+}
+
+function scheduleResultClear(timer: TimeoutRef, delayMs: number, clear: () => void) {
+  clearTrackedTimeout(timer);
+  timer.current = setTimeout(() => {
+    timer.current = null;
+    clear();
+  }, delayMs);
+}
 
 function emptyCameraSource(): CameraSource {
   return {
@@ -109,13 +126,34 @@ export function CameraConfigPanel() {
   const [videoTestResult, setVideoTestResult] = useState<string | null>(null);
   const [controlTestResult, setControlTestResult] = useState<string | null>(null);
   const [videoPreviewActive, setVideoPreviewActive] = useState(false);
+  const [saving, setSaving] = useState(false);
+  // Ref, not state: a second click can run before the disabled button re-renders.
+  const savingRef = useRef(false);
+  const videoResultTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const controlResultTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Bumps on a new control test and whenever the edited camera changes.
+  const controlTestGen = useRef(0);
 
   const selectedCamera = cameras.find((c) => c.id === selectedId) ?? null;
 
-  function selectCamera(id: string | null) {
-    setSelectedId(id);
+  function releasePreview() {
+    if (!videoPreviewActive) return;
+    setVideoPreviewActive(false);
+    void api.stopVideoPreview().catch(() => {});
+  }
+
+  function beginCameraChange() {
+    controlTestGen.current += 1;
+    clearTrackedTimeout(videoResultTimer);
+    clearTrackedTimeout(controlResultTimer);
     setVideoTestResult(null);
     setControlTestResult(null);
+    releasePreview();
+  }
+
+  function selectCamera(id: string | null) {
+    beginCameraChange();
+    setSelectedId(id);
     clearStoreError();
     if (id) {
       const cam = cameras.find((c) => c.id === id);
@@ -127,12 +165,11 @@ export function CameraConfigPanel() {
   }
 
   function startNewCamera() {
+    beginCameraChange();
     const newCam = emptyCameraSource();
     setEditSource(newCam);
     setIsNew(true);
     setSelectedId(null);
-    setVideoTestResult(null);
-    setControlTestResult(null);
     clearStoreError();
   }
 
@@ -167,70 +204,89 @@ export function CameraConfigPanel() {
   }
 
   async function handleSave() {
-    // Fully stop preview capture before add/update — dual MSMF open of the same
-    // device has been observed to abort the process on Windows.
-    if (videoPreviewActive) {
-      setVideoPreviewActive(false);
-      try {
-        await api.stopVideoPreview();
-      } catch {
-        /* ignore */
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      // Fully stop preview capture before add/update — dual MSMF open of the same
+      // device has been observed to abort the process on Windows.
+      if (videoPreviewActive) {
+        setVideoPreviewActive(false);
+        try {
+          await api.stopVideoPreview();
+        } catch {
+          /* ignore */
+        }
       }
-    }
 
-    if (isNew) {
-      const payload = toAddCameraPayload(editSource);
-      const created = await addCamera(payload);
-      if (created) {
-        // Plain clone so Zustand/Immer never holds a sealed IPC object.
-        const plain = JSON.parse(JSON.stringify(created)) as CameraSource;
-        setSelectedId(plain.id);
-        setEditSource(plain);
-        setIsNew(false);
+      if (isNew) {
+        const payload = toAddCameraPayload(editSource);
+        const created = await addCamera(payload);
+        if (created) {
+          // Plain clone so Zustand/Immer never holds a sealed IPC object.
+          const plain = JSON.parse(JSON.stringify(created)) as CameraSource;
+          setSelectedId(plain.id);
+          setEditSource(plain);
+          setIsNew(false);
+        }
+      } else if (selectedCamera) {
+        const toSave =
+          editSource.control.protocol === "Uvc"
+            ? {
+                ...editSource,
+                control: {
+                  ...editSource.control,
+                  uvc_device_name: editSource.uvc.device_name || editSource.control.uvc_device_name || "",
+                  uvc_device_index: editSource.uvc.device_index,
+                },
+              }
+            : editSource;
+        await updateCamera(toSave);
       }
-    } else if (selectedCamera) {
-      const toSave =
-        editSource.control.protocol === "Uvc"
-          ? {
-              ...editSource,
-              control: {
-                ...editSource.control,
-                uvc_device_name: editSource.uvc.device_name || editSource.control.uvc_device_name || "",
-                uvc_device_index: editSource.uvc.device_index,
-              },
-            }
-          : editSource;
-      await updateCamera(toSave);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   }
 
   async function handleDelete() {
-    if (selectedCamera) {
+    if (!selectedCamera || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    beginCameraChange();
+    try {
       await removeCamera(selectedCamera.id);
       setSelectedId(null);
       setEditSource(emptyCameraSource());
       setIsNew(true);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   }
 
   // Leave Settings / unmount → always free the preview device.
   useEffect(() => {
     return () => {
+      controlTestGen.current += 1;
+      clearTrackedTimeout(videoResultTimer);
+      clearTrackedTimeout(controlResultTimer);
       void api.stopVideoPreview().catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- stop once on unmount only
   }, []);
 
   const handleVideoTest = useCallback(() => {
+    clearTrackedTimeout(videoResultTimer);
     if (!isUvcProtocol(editSource.video.protocol)) {
       setVideoTestResult("Test Video only supports UVC");
-      setTimeout(() => setVideoTestResult(null), 2500);
+      scheduleResultClear(videoResultTimer, 2500, () => setVideoTestResult(null));
       return;
     }
     if (videoPreviewActive) {
       setVideoPreviewActive(false);
       setVideoTestResult("Preview stopped");
-      setTimeout(() => setVideoTestResult(null), 1500);
+      scheduleResultClear(videoResultTimer, 1500, () => setVideoTestResult(null));
       void api.stopVideoPreview().catch(() => {});
     } else {
       setVideoPreviewActive(true);
@@ -255,9 +311,11 @@ export function CameraConfigPanel() {
   );
 
   const handleControlTest = useCallback(async () => {
+    const gen = ++controlTestGen.current;
+    clearTrackedTimeout(controlResultTimer);
     if (editSource.control.protocol === "None") {
       setControlTestResult("No control configured");
-      setTimeout(() => setControlTestResult(null), 2000);
+      scheduleResultClear(controlResultTimer, 2000, () => setControlTestResult(null));
       return;
     }
     // UVC control + live preview often dual-open fails on Windows.
@@ -268,6 +326,7 @@ export function CameraConfigPanel() {
       } catch {
         /* ignore */
       }
+      if (gen !== controlTestGen.current) return;
     }
     setControlTestResult("Testing...");
     try {
@@ -283,12 +342,15 @@ export function CameraConfigPanel() {
         control,
         editSource.control.protocol === "Uvc" ? editSource.uvc : null,
       );
+      if (gen !== controlTestGen.current) return;
       setControlTestResult(result);
     } catch (err) {
+      if (gen !== controlTestGen.current) return;
       const msg = api.getErrorMessage(err);
       setControlTestResult(`Failed: ${msg}`);
     }
-    setTimeout(() => setControlTestResult(null), 5000);
+    if (gen !== controlTestGen.current) return;
+    scheduleResultClear(controlResultTimer, 5000, () => setControlTestResult(null));
   }, [editSource.control, editSource.uvc, videoPreviewActive, api]);
 
   const isDirty = isNew || selectedCamera !== null;
@@ -326,7 +388,7 @@ export function CameraConfigPanel() {
             <button
               type="button"
               onClick={handleDelete}
-              disabled={!selectedCamera}
+              disabled={saving || !selectedCamera}
               className="rounded-md px-4 py-1.5 text-sm font-medium bg-surface-secondary text-content-primary border border-border hover:bg-red-500/20 hover:text-red-300 transition-colors disabled:opacity-40"
             >
               Delete
@@ -357,7 +419,7 @@ export function CameraConfigPanel() {
                 <button
                   type="button"
                   onClick={handleSave}
-                  disabled={!editSource.source_name.trim()}
+                  disabled={saving || !editSource.source_name.trim()}
                   className="rounded-lg px-5 py-1.5 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all shadow-lg disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   Add Camera
@@ -366,7 +428,8 @@ export function CameraConfigPanel() {
                 <button
                   type="button"
                   onClick={handleSave}
-                  className="rounded-lg px-5 py-1.5 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all shadow-lg"
+                  disabled={saving}
+                  className="rounded-lg px-5 py-1.5 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all shadow-lg disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   Save Changes
                 </button>

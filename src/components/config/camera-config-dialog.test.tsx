@@ -518,4 +518,154 @@ describe("CameraConfigPanel", () => {
     expect(screen.getByTestId("video-preview")).toBeTruthy();
     expect(screen.queryByText("Test Video only supports UVC")).toBeNull();
   });
+
+  it("double click Add Camera calls add_camera once", async () => {
+    let resolveAdd: () => void = () => {};
+    tauri.addCamera.mockImplementation(
+      (source: CameraSource) =>
+        new Promise<CameraSource>((resolve) => {
+          resolveAdd = () =>
+            resolve({
+              ...source,
+              id: "99999999-9999-9999-9999-999999999999",
+            });
+        }),
+    );
+
+    await renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "+ New" }));
+    fireEvent.change(screen.getByPlaceholderText("My Camera"), {
+      target: { value: "Booth Cam" },
+    });
+
+    const add = screen.getByRole("button", { name: "Add Camera" });
+    expect(add).toHaveProperty("disabled", false);
+    fireEvent.click(add);
+    expect(tauri.addCamera).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Add Camera" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add Camera" }));
+    expect(tauri.addCamera).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveAdd();
+    });
+    await flush();
+
+    expect(tauri.addCamera).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Add Camera" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Save Changes" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+  });
+
+  it("selecting another camera stops an active preview", async () => {
+    const camA = makeCamera({
+      id: "cam-a",
+      source_name: "Cam A",
+      video: { protocol: "Uvc", source_name: "Cam A", url: "" },
+      control: { protocol: "None" },
+    });
+    const camB = makeCamera({
+      id: "cam-b",
+      source_name: "Cam B",
+    });
+    cameraBag.state.cameras = [camA, camB];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: camA.id } });
+    fireEvent.click(screen.getByRole("button", { name: "Test Video" }));
+    expect(screen.getByTestId("video-preview")).toBeTruthy();
+    expect(tauri.stopVideoPreview).not.toHaveBeenCalled();
+
+    fireEvent.change(cameraSelect(), { target: { value: camB.id } });
+    expect(tauri.stopVideoPreview).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("video-preview")).toBeNull();
+  });
+
+  it("delete stops an active preview", async () => {
+    const cam = makeCamera({
+      id: "cam-a",
+      source_name: "Cam A",
+      video: { protocol: "Uvc", source_name: "Cam A", url: "" },
+      control: { protocol: "None" },
+    });
+    cameraBag.state.cameras = [cam];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: cam.id } });
+    fireEvent.click(screen.getByRole("button", { name: "Test Video" }));
+    expect(screen.getByTestId("video-preview")).toBeTruthy();
+    expect(tauri.stopVideoPreview).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    expect(tauri.stopVideoPreview).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("video-preview")).toBeNull();
+  });
+
+  it("a second control test result is not cleared by the first test timer", async () => {
+    vi.useFakeTimers();
+    const cam = makeCamera();
+    cameraBag.state.cameras = [cam];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: cam.id } });
+    tauri.testControlConnection.mockResolvedValueOnce("Result A");
+    fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
+    await flush();
+    expect(screen.getByText("Result A")).toBeTruthy();
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+
+    tauri.testControlConnection.mockResolvedValueOnce("Result B");
+    fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
+    await flush();
+    expect(screen.getByText("Result B")).toBeTruthy();
+
+    await act(async () => {
+      vi.advanceTimersByTime(2500);
+    });
+    expect(screen.getByText("Result B")).toBeTruthy();
+    expect(screen.queryByText("Result A")).toBeNull();
+  });
+
+  it("control test result is dropped after switching camera", async () => {
+    const camA = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    const camB = makeCamera({
+      id: "cam-b",
+      source_name: "Cam B",
+      control: { ip_address: "10.0.0.2", port: 1259 },
+    });
+    cameraBag.state.cameras = [camA, camB];
+    await renderPanel();
+
+    let resolveTest: (value: string) => void = () => {};
+    tauri.testControlConnection.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveTest = resolve;
+        }),
+    );
+
+    fireEvent.change(cameraSelect(), { target: { value: camA.id } });
+    fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
+    expect(screen.getByText("Testing...")).toBeTruthy();
+
+    fireEvent.change(cameraSelect(), { target: { value: camB.id } });
+    expect(screen.queryByText("Testing...")).toBeNull();
+
+    await act(async () => {
+      resolveTest("OK late");
+    });
+    await flush();
+
+    expect(screen.queryByText("OK late")).toBeNull();
+    expect(screen.queryByText("Testing...")).toBeNull();
+  });
 });
