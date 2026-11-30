@@ -31,7 +31,10 @@ type TestCamera = {
   id: string;
   presets: TestPreset[];
   preset_offset: [number, number, number];
-  control: { protocol: string };
+  control: { protocol: string; default_pan_tilt_speed?: number; default_zoom_speed?: number };
+  source_name?: string;
+  status?: string;
+  is_active?: boolean;
 };
 
 const probe = vi.hoisted(() => {
@@ -56,7 +59,7 @@ const cameraState = vi.hoisted(() => {
     cameras: TestCamera[];
     patchPresetOffset: ReturnType<typeof vi.fn>;
     fetchCameras: ReturnType<typeof vi.fn>;
-    upsertCamera: ReturnType<typeof vi.fn>;
+    upsertCamera: ReturnType<typeof vi.fn<(source: TestCamera) => void>>;
   } = {
     activeCameraId: "cam-1",
     cameras: [
@@ -76,8 +79,9 @@ const cameraState = vi.hoisted(() => {
       }
     }),
     upsertCamera: vi.fn((source: TestCamera) => {
+      // Match camera-store: replace the entry but keep the live status.
       state.cameras = state.cameras.map((camera) =>
-        camera.id === source.id ? { ...camera, ...source, presets: source.presets } : camera,
+        camera.id === source.id ? { ...source, status: camera.status ?? source.status } : camera,
       );
       probe.emit();
     }),
@@ -101,8 +105,8 @@ vi.mock("../../hooks/use-tauri", async () => {
 
 vi.mock("../../stores/camera-store", async () => {
   const React = await import("react");
-  return {
-    useCameraStore: (sel: (state: typeof cameraState) => unknown) => {
+  const useCameraStore = Object.assign(
+    (sel: (state: typeof cameraState) => unknown) => {
       probe.reads += 1;
       return React.useSyncExternalStore(
         probe.subscribe,
@@ -110,7 +114,9 @@ vi.mock("../../stores/camera-store", async () => {
         () => sel(cameraState),
       );
     },
-  };
+    { getState: () => cameraState },
+  );
+  return { useCameraStore };
 });
 
 function restoreCamera() {
@@ -339,5 +345,66 @@ describe("PresetGrid save and delete", () => {
     expect(cameraState.upsertCamera).not.toHaveBeenCalled();
     expect(cameraState.fetchCameras).not.toHaveBeenCalled();
     expect(screen.getByText("preset delete failed")).toBeTruthy();
+  });
+
+  it("keeps a CAMERA_UPDATED that lands during an in-flight delete", async () => {
+    const wide = preset();
+    const tight = preset({ id: "p2", number: 2, name: "Tight" });
+    seedPresets(wide, tight);
+    const current = cameraState.cameras[0];
+    cameraState.cameras = [
+      {
+        ...current,
+        source_name: "Old",
+        status: "Streaming",
+        is_active: true,
+        preset_offset: [0.25, 0.04, -1],
+        control: { protocol: "Uvc", default_pan_tilt_speed: 0.3, default_zoom_speed: 0.5 },
+      },
+    ];
+
+    let release!: (value: unknown) => void;
+    tauri.deletePreset.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    render(<PresetGrid />);
+    fireEvent.click(screen.getAllByTitle("Delete preset")[0]);
+
+    act(() => {
+      cameraState.upsertCamera({
+        ...cameraState.cameras[0],
+        source_name: "Renamed",
+        status: "Disconnected",
+        is_active: false,
+        preset_offset: [0.1, 0.2, 0.3],
+        control: { protocol: "Uvc", default_pan_tilt_speed: 0.8, default_zoom_speed: 0.9 },
+        presets: [wide, tight],
+      });
+    });
+
+    await act(async () => {
+      release(undefined);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const saved = cameraState.cameras[0];
+    expect(saved.presets).toEqual([tight]);
+    expect(saved.source_name).toBe("Renamed");
+    expect(saved.control).toEqual({
+      protocol: "Uvc",
+      default_pan_tilt_speed: 0.8,
+      default_zoom_speed: 0.9,
+    });
+    expect(saved.preset_offset).toEqual([0.1, 0.2, 0.3]);
+    expect(saved.is_active).toBe(false);
+    expect(saved.status).toBe("Streaming");
+    expect(screen.queryByText("Wide")).toBeNull();
+    expect(screen.getByText("Tight")).toBeTruthy();
+    expect(cameraState.fetchCameras).not.toHaveBeenCalled();
   });
 });

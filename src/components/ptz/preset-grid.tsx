@@ -114,15 +114,20 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
     async (e: React.MouseEvent, number: number) => {
       e.stopPropagation();
       e.preventDefault();
-      if (!activeCameraId || !activeCamera) return;
+      if (!activeCameraId) return;
       setBusy(true);
       setError(null);
       try {
         await deletePreset(activeCameraId, number);
         // delete_preset emits only preset-deleted, so drop the slot locally.
+        // Read the camera after the await so a CAMERA_UPDATED that landed
+        // in-flight (name, speed, offset, is_active) is not overwritten.
+        // upsertCamera itself preserves only status.
+        const current = useCameraStore.getState().cameras.find((c) => c.id === activeCameraId);
+        if (!current) return;
         upsertCamera({
-          ...activeCamera,
-          presets: presets.filter((p) => p.number !== number),
+          ...current,
+          presets: current.presets.filter((p) => p.number !== number),
         });
       } catch (err) {
         setError(getErrorMessage(err));
@@ -130,7 +135,7 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
         setBusy(false);
       }
     },
-    [activeCameraId, activeCamera, presets, deletePreset, upsertCamera, getErrorMessage],
+    [activeCameraId, deletePreset, upsertCamera, getErrorMessage],
   );
 
   /** Config only — never sends PTZ / transport commands. */
