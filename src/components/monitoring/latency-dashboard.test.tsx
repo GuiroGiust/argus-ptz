@@ -50,16 +50,20 @@ vi.mock("../../hooks/use-tauri-event", () => ({
 }));
 
 vi.mock("../../stores/camera-store", () => ({
-  useCameraStore: (sel: (state: typeof cameraState) => unknown) => sel(cameraState),
+  useCameraStore: Object.assign(
+    (sel: (state: typeof cameraState) => unknown) => sel(cameraState),
+    { getState: () => cameraState },
+  ),
 }));
 
 function sample(
   rtt: number | null,
   ok = true,
   message = "probe",
+  cameraId = "cam-1",
 ): LatencySample {
   return {
-    camera_id: "cam-1",
+    camera_id: cameraId,
     rtt_ms: rtt,
     min_ms: 10,
     max_ms: 120,
@@ -205,5 +209,72 @@ describe("LatencyDashboard toggle", () => {
     expect(pointCount()).toBe(0);
     expect(screen.getByText("Stopped")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
+  });
+});
+
+describe("LatencyDashboard camera history", () => {
+  it("samples from a new camera reset the history", async () => {
+    await renderDash();
+    emit(sample(10, true, "a", "cam-1"));
+    emit(sample(20, true, "a", "cam-1"));
+    emit(sample(30, true, "a", "cam-1"));
+    expect(pointCount()).toBe(3);
+
+    cameraState.activeCameraId = "cam-2";
+    cameraState.cameras = [
+      { id: "cam-1", source_name: "Stage A" },
+      { id: "cam-2", source_name: "Stage B" },
+    ];
+    emit({
+      ...sample(80, true, "cam-b", "cam-2"),
+      min_ms: 80,
+      max_ms: 80,
+      avg_ms: 80,
+    });
+
+    expect(pointCount()).toBe(1);
+    expect(lastValue().textContent).toBe("80.0");
+    expect(screen.queryByText("120.0")).toBeNull();
+    expect(screen.getAllByText("80.0").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Stage B/)).toBeTruthy();
+    const y = Number(
+      document.querySelector("polyline")?.getAttribute("points")?.split(",")[1],
+    );
+    expect(y).toBeCloseTo(100 - 4 - (80 / 120) * (100 - 12), 5);
+  });
+
+  it("samples for a non-active camera are ignored", async () => {
+    await renderDash();
+    emit(sample(11, true, "live-a"));
+    emit(sample(22, true, "live-a"));
+    expect(pointCount()).toBe(2);
+    expect(lastValue().textContent).toBe("22.0");
+
+    emit({
+      ...sample(99, true, "other-cam", "cam-2"),
+      min_ms: 1,
+      max_ms: 500,
+      avg_ms: 9,
+    });
+
+    expect(pointCount()).toBe(2);
+    expect(lastValue().textContent).toBe("22.0");
+    expect(screen.getByText("live-a")).toBeTruthy();
+    expect(screen.queryByText("other-cam")).toBeNull();
+    expect(screen.getByText("120.0")).toBeTruthy();
+    expect(screen.queryByText("500.0")).toBeNull();
+
+    emit(sample(33, true, "live-a"));
+    expect(pointCount()).toBe(3);
+    expect(lastValue().textContent).toBe("33.0");
+  });
+
+  it("same-camera samples still cap at 60", async () => {
+    await renderDash();
+    for (let rtt = 1; rtt <= HISTORY_CAP + 1; rtt += 1) {
+      emit(sample(rtt, true, `n${rtt}`, "cam-1"));
+    }
+    expect(pointCount()).toBe(HISTORY_CAP);
+    expect(lastValue().textContent).toBe("61.0");
   });
 });
