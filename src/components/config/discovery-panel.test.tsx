@@ -126,9 +126,14 @@ describe("DiscoveryPanel", () => {
     expect(invoke).toHaveBeenCalledWith("start_discovery", { timeoutMs: 5000 });
 
     cleanup();
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenLastCalledWith("stop_discovery");
+    expect(useDiscoveryStore.getState().scanning).toBe(false);
+
     await vi.advanceTimersByTimeAsync(6000);
 
-    expect(invoke).toHaveBeenCalledTimes(1);
-    expect(invoke.mock.calls.some((call) => call[0] === "stop_discovery")).toBe(false);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke.mock.calls.filter((call) => call[0] === "stop_discovery")).toHaveLength(1);
   });
 });

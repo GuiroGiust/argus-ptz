@@ -10,6 +10,9 @@ import { getErrorMessage } from "../lib/error-message";
 let stopTimer: ReturnType<typeof setTimeout> | null = null;
 // Set only by the fallback timer so a late "not running" rejection is not shown.
 let fallbackStop = false;
+// Bumped by each start and by cleanup-during-scan. An in-flight start whose
+// epoch no longer matches must not arm the fallback timer after unmount.
+let scanEpoch = 0;
 
 const DISCOVERY_NOT_RUNNING = "Discovery is not running";
 
@@ -46,12 +49,22 @@ export const useDiscoveryStore = create<DiscoveryStore>()(
 
     startScan: async (timeoutMs?: number) => {
       clearStopTimer();
+      const epoch = ++scanEpoch;
       set((state) => {
         state.scanning = true;
         state.error = null;
       });
       try {
         await invoke("start_discovery", { timeoutMs: timeoutMs ?? null });
+        // Cleanup or a newer start won. Do not arm a timer for a scan the
+        // panel already left, and stop if this start landed after that stop.
+        if (epoch !== scanEpoch) {
+          if (!useDiscoveryStore.getState().scanning) {
+            fallbackStop = true;
+            await useDiscoveryStore.getState().stopScan();
+          }
+          return;
+        }
         // Fallback timer: if DISCOVERY_STOPPED event is missed, clear scanning anyway
         if (timeoutMs && timeoutMs > 0) {
           stopTimer = setTimeout(() => {
@@ -61,6 +74,7 @@ export const useDiscoveryStore = create<DiscoveryStore>()(
           }, timeoutMs + 1000);
         }
       } catch (err) {
+        if (epoch !== scanEpoch) return;
         clearStopTimer();
         set((state) => {
           state.error = getErrorMessage(err);
@@ -119,6 +133,20 @@ export const useDiscoveryStore = create<DiscoveryStore>()(
     cleanup: () => {
       clearStopTimer();
       fallbackStop = false;
+      if (!useDiscoveryStore.getState().scanning) return;
+      scanEpoch += 1;
+      set((state) => {
+        state.scanning = false;
+      });
+      // DISCOVERY_STOPPED has no listener after unmount. Stop here, and
+      // ignore "Discovery is not running" when the scan already exited.
+      void invoke("stop_discovery").catch((err) => {
+        const message = getErrorMessage(err);
+        if (message === DISCOVERY_NOT_RUNNING) return;
+        set((state) => {
+          state.error = message;
+        });
+      });
     },
   })),
 );
