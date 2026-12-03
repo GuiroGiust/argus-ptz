@@ -208,9 +208,11 @@ pub async fn add_camera(
 }
 
 /// Config-dialog save. The dialog sends its open-time snapshot, so it must never own
-/// `preset_offset` or `presets` (New Center / Reset / preset Save may have changed them
-/// while it was open). Those two are taken from the stored camera; every other field
-/// saves from the payload as before. Unknown id -> CameraNotFound, as before.
+/// `preset_offset`, `presets`, `status`, or `is_active` (New Center / Reset / preset
+/// Save, the reconnect loop, and controller Select/Next may have changed them while it
+/// was open). Offset, presets, and status come from the stored camera. `is_active` is
+/// whether this id is the live active camera. Every other field saves from the payload.
+/// Unknown id -> CameraNotFound, as before.
 pub(crate) fn apply_dialog_update(
     mgr: &mut crate::services::CameraManager,
     mut source: CameraSource,
@@ -219,7 +221,9 @@ pub(crate) fn apply_dialog_update(
     if let Some(stored) = mgr.get_camera(&source.id) {
         source.preset_offset = stored.preset_offset;
         source.presets = stored.presets.clone();
+        source.status = stored.status.clone();
     }
+    source.is_active = mgr.get_active_camera_id() == Some(source.id);
     mgr.update_camera(source.clone())?;
     Ok(source)
 }
@@ -1010,6 +1014,104 @@ mod dialog_update_tests {
         assert_eq!(got.preset_offset, (0.1, -0.2, 0.3));
         assert_eq!(got.presets.len(), 1);
         assert_eq!(got.presets[0].name, "P1");
+    }
+
+    #[test]
+    fn dialog_save_keeps_stored_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+
+        let stored = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "Live".into(),
+            status: CameraConnectionStatus::Streaming,
+            ..Default::default()
+        };
+        mgr.add_camera(stored.clone()).unwrap();
+
+        let payload = CameraSource {
+            source_name: "Renamed".into(),
+            status: CameraConnectionStatus::Disconnected,
+            ..stored.clone()
+        };
+
+        let saved = apply_dialog_update(&mut mgr, payload).unwrap();
+        assert!(matches!(saved.status, CameraConnectionStatus::Streaming));
+        assert_eq!(saved.source_name, "Renamed");
+        let got = mgr.get_camera(&stored.id).unwrap();
+        assert!(matches!(got.status, CameraConnectionStatus::Streaming));
+        assert_eq!(got.source_name, "Renamed");
+
+        // load() forces Disconnected, so read the file the save just wrote.
+        let raw = std::fs::read_to_string(dir.path().join("CameraSources.json")).unwrap();
+        let on_disk: Vec<CameraSource> = serde_json::from_str(&raw).unwrap();
+        let disk = on_disk.iter().find(|c| c.id == stored.id).unwrap();
+        assert!(matches!(disk.status, CameraConnectionStatus::Streaming));
+    }
+
+    #[test]
+    fn dialog_save_does_not_activate_camera_that_is_not_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+
+        let a = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "A".into(),
+            ..Default::default()
+        };
+        let b = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "B".into(),
+            ..Default::default()
+        };
+        mgr.add_camera(a.clone()).unwrap();
+        mgr.add_camera(b.clone()).unwrap();
+        mgr.set_active_camera(b.id).unwrap();
+
+        let payload = CameraSource {
+            is_active: true,
+            ..a.clone()
+        };
+        let saved = apply_dialog_update(&mut mgr, payload).unwrap();
+        assert!(!saved.is_active);
+        assert!(!mgr.get_camera(&a.id).unwrap().is_active);
+        assert!(mgr.get_camera(&b.id).unwrap().is_active);
+        assert_eq!(mgr.get_active_camera_id(), Some(b.id));
+
+        let reloaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert!(!reloaded.get_camera(&a.id).unwrap().is_active);
+        assert!(reloaded.get_camera(&b.id).unwrap().is_active);
+        assert_eq!(reloaded.get_active_camera_id(), Some(b.id));
+    }
+
+    #[test]
+    fn dialog_save_keeps_the_live_camera_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+
+        let a = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "A".into(),
+            is_active: true,
+            ..Default::default()
+        };
+        mgr.add_camera(a.clone()).unwrap();
+        mgr.set_active_camera(a.id).unwrap();
+
+        let payload = CameraSource {
+            is_active: false,
+            source_name: "A renamed".into(),
+            ..a
+        };
+        let saved = apply_dialog_update(&mut mgr, payload).unwrap();
+        assert!(saved.is_active);
+        assert_eq!(saved.source_name, "A renamed");
+        assert!(mgr.get_camera(&saved.id).unwrap().is_active);
+        assert_eq!(mgr.get_active_camera_id(), Some(saved.id));
+
+        let reloaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert!(reloaded.get_camera(&saved.id).unwrap().is_active);
+        assert_eq!(reloaded.get_active_camera_id(), Some(saved.id));
     }
 
     #[test]
