@@ -744,12 +744,11 @@ impl InputService {
     }
 
     pub fn is_running(&self) -> bool {
-        if self.started.load(Ordering::SeqCst) || self.running.load(Ordering::SeqCst) {
-            return true;
-        }
+        let base = self.started.load(Ordering::SeqCst) || self.running.load(Ordering::SeqCst);
         #[cfg(target_os = "windows")]
         {
-            self.raw_poller
+            base || self
+                .raw_poller
                 .lock()
                 .ok()
                 .map(|g| g.is_some())
@@ -757,7 +756,7 @@ impl InputService {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            false
+            base
         }
     }
 }
