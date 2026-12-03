@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
-use crate::models::{AppError, CameraProtocol};
+use crate::models::{AppError, AppErrorDto, CameraProtocol};
 use crate::state::AppState;
 
 type JoinHandle = tokio::task::JoinHandle<()>;
@@ -45,7 +45,11 @@ impl PatrolHost for AppHandle {
     }
 
     async fn recall(&self, camera_id: Uuid, preset: u32) -> Result<(), AppError> {
-        recall_preset_for_patrol(self, camera_id, preset).await
+        let state = self.state::<AppState>();
+        let id = camera_id.to_string();
+        crate::commands::preset_commands::recall_preset_with_offset(&state, &id, preset)
+            .await
+            .map_err(app_error_from_dto)
     }
 }
 
@@ -179,6 +183,7 @@ async fn run_patrol<H: PatrolHost>(
 
             if let Err(e) = host.recall(camera_id, step.preset_number).await {
                 tracing::warn!(error = %e, "patrol recall failed");
+                let camera_gone = matches!(e, AppError::CameraNotFound(_));
                 host.emit_progress(&PatrolProgressPayload {
                     camera_id: cam_id_str.clone(),
                     preset_number: step.preset_number,
@@ -187,6 +192,13 @@ async fn run_patrol<H: PatrolHost>(
                     running: true,
                     message: format!("Error: {e}"),
                 });
+                if camera_gone {
+                    // A removed camera fails every later step. Stop instead of
+                    // emitting CameraNotFound on each dwell. The tail emit is
+                    // "Patrol stopped" unless this run was replaced.
+                    running.running.store(false, Ordering::SeqCst);
+                    break;
+                }
             }
 
             // Interruptible dwell
@@ -213,71 +225,53 @@ async fn run_patrol<H: PatrolHost>(
     });
 }
 
-async fn recall_preset_for_patrol(
-    app: &AppHandle,
-    camera_id: Uuid,
-    preset_number: u32,
-) -> Result<(), AppError> {
-    let state = app.state::<AppState>();
-    let (preset, offset, control, name) = {
-        let mgr = state
-            .camera_manager
-            .read()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let camera = mgr
-            .get_camera(&camera_id)
-            .cloned()
-            .ok_or_else(|| AppError::CameraNotFound(camera_id.to_string()))?;
-        if matches!(camera.control.protocol, CameraProtocol::None) {
-            return Err(AppError::Internal("No control on camera".to_string()));
-        }
-        let preset = camera
-            .presets
-            .iter()
-            .find(|p| p.number == preset_number)
-            .cloned()
-            .ok_or_else(|| AppError::Internal(format!("Preset {preset_number} not found")))?;
-        (
-            preset,
-            camera.preset_offset,
-            camera.control,
-            camera.source_name,
-        )
-    };
+/// `recall_preset_with_offset` returns an IPC DTO. CameraNotFound must stay
+/// that variant so the loop stops; other codes keep the original Display text.
+fn app_error_from_dto(dto: AppErrorDto) -> AppError {
+    let message = dto.message;
+    match dto.code.as_str() {
+        "CameraNotFound" => AppError::CameraNotFound(strip_prefix(&message, "Camera not found: ")),
+        "Internal" => AppError::Internal(strip_prefix(&message, "Internal error: ")),
+        "ProtocolNotSupported" => AppError::ProtocolNotSupported(protocol_from_name(
+            &strip_prefix(&message, "Protocol not supported: "),
+        )),
+        "TransportError" => transport_error_from_message(message),
+        _ => AppError::Internal(message),
+    }
+}
 
-    let (pan, tilt, zoom, focus) = crate::services::preset_math::recall_command(
-        (preset.pan, preset.tilt, preset.zoom),
-        preset.focus,
-        offset,
-        matches!(control.protocol, crate::models::CameraProtocol::ObsbotOsc),
-    );
+fn strip_prefix(message: &str, prefix: &str) -> String {
+    message.strip_prefix(prefix).unwrap_or(message).to_string()
+}
 
-    let factory = {
-        let registry = state
-            .transport_registry
-            .read()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        registry
-            .get_factory(&control.protocol)
-            .ok_or_else(|| AppError::ProtocolNotSupported(control.protocol.clone()))?
-    };
+fn protocol_from_name(name: &str) -> CameraProtocol {
+    match name {
+        "ViscaUdp" => CameraProtocol::ViscaUdp,
+        "ViscaSerial" => CameraProtocol::ViscaSerial,
+        "ObsbotOsc" => CameraProtocol::ObsbotOsc,
+        "Uvc" => CameraProtocol::Uvc,
+        "Ndi" => CameraProtocol::Ndi,
+        "Rtmp" => CameraProtocol::Rtmp,
+        "None" => CameraProtocol::None,
+        _ => CameraProtocol::Unknown,
+    }
+}
 
-    let transport = factory(control)
-        .await
-        .map_err(|e| AppError::TransportError {
-            camera: name.clone(),
-            message: e.to_string(),
-        })?;
-
-    transport
-        .recall_preset(pan, tilt, zoom, focus)
-        .await
-        .map_err(|e| AppError::TransportError {
-            camera: name,
-            message: e.to_string(),
-        })?;
-
-    Ok(())
+fn transport_error_from_message(message: String) -> AppError {
+    const PREFIX: &str = "Transport error for camera '";
+    match message
+        .strip_prefix(PREFIX)
+        .and_then(|rest| rest.split_once("': "))
+    {
+        Some((camera, detail)) => AppError::TransportError {
+            camera: camera.to_string(),
+            message: detail.to_string(),
+        },
+        None => AppError::TransportError {
+            camera: String::new(),
+            message,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -289,6 +283,7 @@ mod tests {
         emits: Vec<PatrolProgressPayload>,
         recalls: Vec<u32>,
         fail_presets: Vec<u32>,
+        missing_camera: bool,
     }
 
     #[derive(Clone, Default)]
@@ -301,6 +296,15 @@ mod tests {
             Self {
                 inner: Arc::new(Mutex::new(Record {
                     fail_presets: presets,
+                    ..Record::default()
+                })),
+            }
+        }
+
+        fn camera_not_found() -> Self {
+            Self {
+                inner: Arc::new(Mutex::new(Record {
+                    missing_camera: true,
                     ..Record::default()
                 })),
             }
@@ -328,10 +332,12 @@ mod tests {
             self.inner.lock().unwrap().emits.push(p.clone());
         }
 
-        async fn recall(&self, _camera_id: Uuid, preset: u32) -> Result<(), AppError> {
+        async fn recall(&self, camera_id: Uuid, preset: u32) -> Result<(), AppError> {
             let mut guard = self.inner.lock().unwrap();
             guard.recalls.push(preset);
-            if guard.fail_presets.contains(&preset) {
+            if guard.missing_camera {
+                Err(AppError::CameraNotFound(camera_id.to_string()))
+            } else if guard.fail_presets.contains(&preset) {
                 Err(AppError::Internal(format!("preset {preset} failed")))
             } else {
                 Ok(())
@@ -456,6 +462,63 @@ mod tests {
             "{}",
             errors[0].message
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn camera_not_found_stops_after_one_step_and_emits_stopped() {
+        let svc = PatrolService::default();
+        let host = FakeHost::camera_not_found();
+        svc.start_with(host.clone(), Uuid::new_v4(), vec![step(1, 1), step(2, 1)])
+            .unwrap();
+
+        // Long enough that a continuing loop would recall the next step.
+        tokio::time::sleep(Duration::from_millis(2_050)).await;
+
+        assert_eq!(
+            host.presets(),
+            vec![1],
+            "CameraNotFound stops the run after the first step"
+        );
+        assert!(!svc.is_running());
+
+        let emits = host.emits();
+        let errors: Vec<_> = emits
+            .iter()
+            .filter(|e| e.message.starts_with("Error:"))
+            .collect();
+        assert_eq!(errors.len(), 1, "the missing camera is reported once");
+        assert!(errors[0].running);
+
+        let stopped: Vec<_> = emits.iter().filter(|e| !e.running).collect();
+        assert_eq!(stopped.len(), 1, "one running:false emit");
+        assert_eq!(stopped[0].message, "Patrol stopped");
+    }
+
+    #[test]
+    fn recall_dto_camera_not_found_stays_that_variant() {
+        let missing = AppError::CameraNotFound("cam-removed".into());
+        let display = missing.to_string();
+        let back = app_error_from_dto(AppErrorDto::from(missing));
+        assert!(matches!(back, AppError::CameraNotFound(ref got) if got == "cam-removed"));
+        assert_eq!(back.to_string(), display);
+
+        let cases = [
+            AppError::Internal("Preset 4 not found".into()),
+            AppError::TransportError {
+                camera: "Cam A".into(),
+                message: "timed out".into(),
+            },
+            AppError::ProtocolNotSupported(CameraProtocol::Uvc),
+        ];
+        for err in cases {
+            let display = err.to_string();
+            let back = app_error_from_dto(AppErrorDto::from(err));
+            assert!(
+                !matches!(back, AppError::CameraNotFound(_)),
+                "non-missing recall errors must keep the loop running"
+            );
+            assert_eq!(back.to_string(), display);
+        }
     }
 
     #[tokio::test(start_paused = true)]
