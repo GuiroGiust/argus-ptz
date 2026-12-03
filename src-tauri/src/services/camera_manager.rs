@@ -8,10 +8,11 @@ use tokio::time::{interval_at, Duration, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::state::ReconnectGate;
+use crate::models::hotkeys::write_atomic;
 use crate::models::{
     AppError, CameraConnectionStatus, CameraProtocol, CameraSource, ControlConnectionSettings,
 };
+use crate::state::ReconnectGate;
 
 pub struct CameraManager {
     cameras: HashMap<Uuid, CameraSource>,
@@ -94,15 +95,11 @@ impl CameraManager {
         let content = serde_json::to_string_pretty(&sources)
             .map_err(|e| AppError::Internal(format!("Failed to serialize camera data: {e}")))?;
 
-        // Atomic-ish write: temp file then rename (avoids truncated JSON on crash).
-        let tmp_path = self.persist_path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, &content)
-            .map_err(|e| AppError::Internal(format!("Failed to write camera data temp: {e}")))?;
-        std::fs::rename(&tmp_path, &self.persist_path).or_else(|_| {
-            // Windows/OneDrive: rename can fail if dest exists — fall back to direct write.
-            std::fs::write(&self.persist_path, &content)
-                .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}")))
-        })?;
+        // Temp file, fsync, then rename via the shared helper. A crash or power loss
+        // mid-write cannot truncate the previous JSON. The helper keeps the
+        // Windows/OneDrive fallback: if rename fails, write in place and drop the temp.
+        write_atomic(&self.persist_path, &content)
+            .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}")))?;
 
         info!(path = %self.persist_path.display(), count = %sources.len(), "Camera sources saved");
 
@@ -636,6 +633,35 @@ mod tests {
 
         manager.remove_camera(&id).unwrap();
         assert!(manager.get_active_camera_id().is_none());
+    }
+
+    #[test]
+    fn save_leaves_no_temp_file_and_json_round_trips() {
+        let (mut manager, dir) = create_manager();
+        let source = create_test_source("Round Trip");
+        let id = source.id;
+        manager.add_camera(source).unwrap();
+
+        let mut updated = create_test_source("Round Trip Updated");
+        updated.id = id;
+        manager.update_camera(updated).unwrap();
+
+        let tmp = manager.persist_path.with_extension("json.tmp");
+        assert!(!tmp.exists(), "save left {}", tmp.display());
+
+        let saved = vec![manager.get_camera(&id).unwrap()];
+        let expected = serde_json::to_string_pretty(&saved).unwrap();
+        let on_disk = std::fs::read_to_string(&manager.persist_path).unwrap();
+        assert_eq!(on_disk, expected);
+
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert!(
+            !loaded.persist_path.with_extension("json.tmp").exists(),
+            "temp file present after reload"
+        );
+        let round_trip =
+            serde_json::to_string_pretty(&vec![loaded.get_camera(&id).unwrap()]).unwrap();
+        assert_eq!(round_trip, on_disk);
     }
 
     #[test]
