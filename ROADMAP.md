@@ -75,8 +75,8 @@ A cross-platform desktop application for independent control of multiple PTZ cam
 ### Sprint 4: Video Capture & NDI Foundation (Complete)
 * **Goal:** Live UVC video MVP + residual hardening + config Test Video preview.
 * **Scope (done):** US-004-1 … US-004-5 (+ PiP layout task 004-6.1) — see [EPIC-004](./docs/epics/EPIC-004-Video-NDI.md) + [design decisions](./docs/architecture/design-decisions-epic-004.md).
-* **As-built transport:** afpk binary is the hot path; `FramePacketDto` is leftover only.
-* **Next (optional tracks):** operator UI/memory smoke; open OBSBOT bugs B-024…B-027; **EPIC-006** AI; **EPIC-007** UVC image controls (optional). VISCA live pose landed 2026-07-17; PR #11 added UVC `query_pose` save. afpk binary is the hot path (dto leftover) — [video-binary-ipc-design.md](./docs/architecture/video-binary-ipc-design.md).
+* **As-built transport:** afpk binary is the hot path (SPEC §5.8); `FramePacketDto`/`data_b64` removed from src/src-tauri.
+* **Next (optional tracks):** operator UI/memory smoke; open OBSBOT bugs B-024…B-027; **EPIC-006** AI; **EPIC-007** UVC image controls (optional). VISCA live pose landed 2026-07-17; PR #11 added UVC `query_pose` save. afpk binary details — [video-binary-ipc-design.md](./docs/architecture/video-binary-ipc-design.md).
 * **EPIC-008 Keyboard Hotkeys:** Implemented + operator polish (hold release by key code, physical modifier latch, tilt sign, joystick no longer owns arrows). As-built: [hotkeys-runtime.md](./docs/architecture/hotkeys-runtime.md).
 * **Studio pair (2026-07-17):** VISCA live pose on preset save; **NDI video receive MVP** (Windows Runtime DLL → grid). See [ndi-integration-notes.md](./docs/architecture/ndi-integration-notes.md).
 
@@ -84,12 +84,12 @@ A cross-platform desktop application for independent control of multiple PTZ cam
 * **Expected Date:** Late July 2026
 * **Success Criteria:**
   - [x] UVC capture on dedicated thread; ring buffer size 1.
-  - [x] Canvas rAF render (no per-frame React re-renders); Channel transport (afpk binary hot path; dto leftover).
+  - [x] Canvas rAF render (no per-frame React re-renders); Channel transport (afpk binary hot path).
   - [x] Camera grid / PiP in AppShell; self-managed feed lifecycle + soft-stop reattach.
   - [x] ResizeObserver → desired resolution; software scale fallback when Closest is large.
   - [x] 30s idle → ≤2 FPS thumbnail pacing; active cam stays Live.
   - [x] NDI video receive MVP is live; only RTMP is Coming Soon.
-  - [x] Efficient (non integer-array) frame transport — **004-4.6** afpk binary hot path (dto leftover).
+  - [x] Efficient (non integer-array) frame transport — **004-4.6** afpk binary hot path.
   - [x] Protocol/cell-size/forwarder/status — **004-4.1–4.4**.
   - [ ] Memory with 4 grid cameras &lt; 250 MB; first frame &lt; 1s — **hardware verify** (`task_004_4.8_hw.md` / `docs/verification/epic-004-residual.md`).
 
@@ -98,7 +98,7 @@ A cross-platform desktop application for independent control of multiple PTZ cam
 ### Residual delivered: US-003-6 UVC / USB PTZ Control Transport
 * **Status:** Implemented 2026-07-16 (Windows DirectShow `IAMCameraControl` MVP).
 * **Docs:** [EPIC-003](./docs/epics/EPIC-003-Discovery-Protocols.md) · [uvc-control-transport.md](./docs/architecture/uvc-control-transport.md)
-* **Follow-up (optional):** shared UVC video+control session if dual-open blocks live PTZ; NDI **control** remains a separate stub.
+* **Follow-up (optional):** shared UVC video+control session if dual-open blocks live PTZ. NDI **control** is implemented (`ndi_control.rs`), hw-unverified (Windows only).
 
 ---
 

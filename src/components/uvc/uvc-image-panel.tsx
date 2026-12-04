@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../../lib/error-message";
 import { isUvcProtocol } from "../../lib/video-protocol";
 
 export interface UvcImageProp {
@@ -18,6 +19,20 @@ export interface UvcImageProp {
 interface UvcImageCaps {
   device_name: string;
   props: UvcImageProp[];
+}
+
+interface UvcIdentity {
+  cameraId: string | null;
+  deviceName: string;
+  deviceIndex: number;
+}
+
+function sameIdentity(a: UvcIdentity, b: UvcIdentity): boolean {
+  return (
+    a.cameraId === b.cameraId &&
+    a.deviceName === b.deviceName &&
+    a.deviceIndex === b.deviceIndex
+  );
 }
 
 export interface UvcImagePanelProps {
@@ -52,26 +67,61 @@ export function UvcImagePanel({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // Caps open the device on a blocking pool, so A→B can resolve B then A.
+  // Only the latest probe publishes; a set is dropped if the device changed
+  // or a newer write for that prop is already in flight.
+  const loadSeq = useRef(0);
+  const propSeqRef = useRef<Record<string, number>>({});
+  const identityRef = useRef<UvcIdentity>({ cameraId, deviceName, deviceIndex });
+  const loadedFor = useRef<UvcIdentity | null>(null);
+  const mountedRef = useRef(true);
+  identityRef.current = { cameraId, deviceName, deviceIndex };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
-    if (!isUvc || !hasDevice) {
+    const started: UvcIdentity = { cameraId, deviceName, deviceIndex };
+    const previous = loadedFor.current;
+    loadedFor.current = started;
+    if (previous && !sameIdentity(previous, started)) {
+      propSeqRef.current = {};
       setCaps(null);
+      setBusyId(null);
+    }
+    if (!isUvc || !hasDevice) {
+      loadSeq.current += 1;
+      setCaps(null);
+      setError(null);
+      setBusyId(null);
+      setLoading(false);
       return;
     }
+    const seq = ++loadSeq.current;
     setLoading(true);
     setError(null);
+    const current = () =>
+      mountedRef.current &&
+      seq === loadSeq.current &&
+      sameIdentity(started, identityRef.current);
     try {
       const c = await invoke<UvcImageCaps>("get_uvc_image_caps", {
         cameraId: cameraId || null,
         deviceName: deviceName?.trim() || null,
         deviceIndex: deviceIndex ?? null,
       });
+      if (!current()) return;
       setCaps(c);
     } catch (e) {
+      if (!current()) return;
       setCaps(null);
-      setError(String(e));
+      setError(getErrorMessage(e));
     } finally {
-      setLoading(false);
+      if (current()) setLoading(false);
     }
   }, [cameraId, deviceName, deviceIndex, isUvc, hasDevice]);
 
@@ -81,6 +131,13 @@ export function UvcImagePanel({
 
   async function setProp(prop: UvcImageProp, value: number, auto?: boolean) {
     if (!isUvc || !hasDevice) return;
+    const started: UvcIdentity = { cameraId, deviceName, deviceIndex };
+    const seq = (propSeqRef.current[prop.id] ?? 0) + 1;
+    propSeqRef.current[prop.id] = seq;
+    const stillCurrent = () =>
+      mountedRef.current &&
+      sameIdentity(started, identityRef.current) &&
+      propSeqRef.current[prop.id] === seq;
     setBusyId(prop.id);
     setError(null);
     try {
@@ -92,6 +149,7 @@ export function UvcImagePanel({
         value,
         auto: auto ?? null,
       });
+      if (!stillCurrent()) return;
       setCaps((prev) => {
         if (!prev) return prev;
         return {
@@ -100,9 +158,13 @@ export function UvcImagePanel({
         };
       });
     } catch (e) {
-      setError(String(e));
+      if (!stillCurrent()) return;
+      const message = getErrorMessage(e);
+      await load();
+      if (!stillCurrent()) return;
+      setError(message);
     } finally {
-      setBusyId(null);
+      if (stillCurrent()) setBusyId(null);
     }
   }
 
@@ -203,6 +265,21 @@ export function UvcImagePanel({
                   });
                 }}
                 onPointerUp={(e) => {
+                  const v = Number((e.target as HTMLInputElement).value);
+                  void setProp(p, v, false);
+                }}
+                onKeyUp={(e) => {
+                  const key = e.key;
+                  const commits =
+                    key === "ArrowLeft" ||
+                    key === "ArrowRight" ||
+                    key === "ArrowUp" ||
+                    key === "ArrowDown" ||
+                    key === "PageUp" ||
+                    key === "PageDown" ||
+                    key === "Home" ||
+                    key === "End";
+                  if (!commits) return;
                   const v = Number((e.target as HTMLInputElement).value);
                   void setProp(p, v, false);
                 }}

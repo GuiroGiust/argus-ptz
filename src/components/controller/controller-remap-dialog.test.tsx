@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn((command: string) => {
@@ -26,10 +26,26 @@ vi.mock("./controller-setup-wizard", () => ({
   ),
 }));
 
+vi.mock("./controller-byte-mapper", () => ({
+  ControllerByteMapper: ({
+    onDirtyChange,
+  }: {
+    onDirtyChange?: (dirty: boolean) => void;
+  }) => (
+    <div data-testid="byte-mapper">
+      <button type="button" onClick={() => onDirtyChange?.(true)}>
+        Mark byte map dirty
+      </button>
+    </div>
+  ),
+}));
+
+import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { ControllerRemapDialog } from "./controller-remap-dialog";
 import { useUiStore } from "../../stores/ui-store";
 import { useControllerStore } from "../../stores/controller-store";
-import type { ControllerInfo } from "../../lib/constants";
+import { EVENTS, type ControllerInfo, type VendorProfile } from "../../lib/constants";
 
 function zeroAxisValues() {
   return {
@@ -115,6 +131,11 @@ function makeController(): ControllerInfo {
   };
 }
 
+function defaultInvoke(command: string): Promise<unknown> {
+  if (command === "load_vendor_profile") return Promise.resolve(null);
+  return Promise.resolve([]);
+}
+
 afterEach(() => {
   cleanup();
   useUiStore.getState().closeRemapDialog();
@@ -125,6 +146,9 @@ afterEach(() => {
     profiles: [],
   });
   vi.clearAllMocks();
+  vi.mocked(invoke).mockImplementation(defaultInvoke);
+  vi.mocked(listen).mockReset();
+  vi.mocked(listen).mockImplementation(() => Promise.resolve(() => {}));
 });
 
 describe("ControllerRemapDialog default axes", () => {
@@ -273,5 +297,183 @@ describe("ControllerRemapDialog tilt defaults and preview", () => {
 
     expect(screen.getByText(/T \+1\.00/)).toBeTruthy();
     expect(screen.getByTitle("Tilt: 1.000")).toBeTruthy();
+  });
+});
+
+const RECORD_VENDOR: VendorProfile = {
+  name: "Test Pad",
+  report_id: 1,
+  axes: {
+    X: {
+      offset: 7,
+      logical_min: 0,
+      logical_max: 1,
+      mapping_type: "button",
+      inverted: false,
+      bit_index: 0,
+    },
+  },
+};
+
+function button1ForAction(action: string): HTMLSelectElement {
+  const row = screen.getByDisplayValue(action).closest("tr");
+  if (!row) throw new Error(`no row for ${action}`);
+  const selects = row.querySelectorAll("select");
+  return selects[1] as HTMLSelectElement;
+}
+
+function pressedListenCalls(): unknown[][] {
+  return vi.mocked(listen).mock.calls.filter((call) => call[0] === EVENTS.CONTROLLER_BUTTON_PRESSED);
+}
+
+describe("ControllerRemapDialog record listener", () => {
+  it("does not re-subscribe the record listener when the mapping table changes", async () => {
+    useUiStore.getState().openRemapDialog();
+    render(<ControllerRemapDialog />);
+    fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Record" })[0]);
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(pressedListenCalls()).toHaveLength(1);
+
+    fireEvent.change(screen.getByDisplayValue("Select Camera 2"), {
+      target: { value: "Focus Near" },
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(pressedListenCalls()).toHaveLength(1);
+  });
+
+  it("drops the record listener when the dialog closes before listen resolves", async () => {
+    vi.mocked(invoke).mockImplementation((command: string) => {
+      if (command === "load_vendor_profile") return Promise.resolve(RECORD_VENDOR);
+      return Promise.resolve([]);
+    });
+
+    let resolvePressed: ((fn: () => void) => void) | undefined;
+    let pressedHandler: ((evt: { payload: { controller_id: string; button: string } }) => void) | undefined;
+    const pressedUnlisten = vi.fn();
+
+    vi.mocked(listen).mockImplementation((event: string, handler: (evt: never) => void) => {
+      if (event === EVENTS.CONTROLLER_BUTTON_PRESSED) {
+        pressedHandler = handler as NonNullable<typeof pressedHandler>;
+        return new Promise<() => void>((resolve) => {
+          resolvePressed = resolve;
+        });
+      }
+      return Promise.resolve(() => {});
+    });
+
+    useControllerStore.setState({ controllers: [makeController()] });
+    useUiStore.getState().openRemapDialog();
+    render(<ControllerRemapDialog />);
+
+    await waitFor(() => {
+      expect((screen.getAllByRole("combobox")[0] as HTMLSelectElement).value).toBe(
+        "054C:09CC:test",
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
+    await waitFor(() => {
+      expect(screen.getAllByRole("option", { name: "X" }).length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Record" })[0]);
+    expect(pressedListenCalls()).toHaveLength(1);
+    expect(resolvePressed).toBeTypeOf("function");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close dialog" }));
+
+    await act(async () => {
+      resolvePressed?.(pressedUnlisten);
+      await Promise.resolve();
+    });
+
+    expect(pressedUnlisten).toHaveBeenCalledTimes(1);
+    expect(pressedListenCalls()).toHaveLength(1);
+
+    await act(async () => {
+      pressedHandler?.({ payload: { controller_id: "054C:09CC:test", button: "X" } });
+    });
+
+    await act(async () => {
+      useUiStore.getState().openRemapDialog();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
+    expect(button1ForAction("Select Camera 1").value).toBe("");
+  });
+});
+
+function openByteMapperWithCloseSpy() {
+  useUiStore.getState().openRemapDialog();
+  const originalClose = useUiStore.getState().closeRemapDialog;
+  const closeSpy = vi.fn(() => {
+    originalClose();
+  });
+  useUiStore.setState({ closeRemapDialog: closeSpy });
+  render(<ControllerRemapDialog />);
+  fireEvent.click(screen.getByRole("button", { name: "Edit Byte Map" }));
+  return {
+    closeSpy,
+    restore() {
+      useUiStore.setState({ closeRemapDialog: originalClose });
+    },
+  };
+}
+
+function pressEscape() {
+  fireEvent.keyDown(window, { key: "Escape" });
+}
+
+describe("ControllerRemapDialog byte map escape", () => {
+  it("escape in a dirty byte mapper asks to confirm and stays open on cancel", () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { closeSpy, restore } = openByteMapperWithCloseSpy();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Mark byte map dirty" }));
+      pressEscape();
+
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(confirmSpy).toHaveBeenCalledWith("Quit without saving");
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(screen.getByTestId("byte-mapper")).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Byte Map" })).toBeTruthy();
+    } finally {
+      confirmSpy.mockRestore();
+      restore();
+    }
+  });
+
+  it("escape in a dirty byte mapper closes after confirm", () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { closeSpy, restore } = openByteMapperWithCloseSpy();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Mark byte map dirty" }));
+      pressEscape();
+
+      expect(confirmSpy).toHaveBeenCalledWith("Quit without saving");
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      confirmSpy.mockRestore();
+      restore();
+    }
+  });
+
+  it("escape with a clean byte mapper closes without confirm", () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { closeSpy, restore } = openByteMapperWithCloseSpy();
+    try {
+      pressEscape();
+
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      confirmSpy.mockRestore();
+      restore();
+    }
   });
 });

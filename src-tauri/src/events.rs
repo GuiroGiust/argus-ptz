@@ -22,6 +22,8 @@ pub const DEVICE_DISCOVERED: &str = "device-discovered";
 pub const DEVICE_REMOVED: &str = "device-removed";
 pub const DISCOVERY_STOPPED: &str = "discovery-stopped";
 pub const PATROL_PROGRESS: &str = "patrol-progress";
+/// Main Cameras Speed bar / `ui_ptz_speed_scale` (f64).
+pub const UI_PTZ_SPEED_CHANGED: &str = "ui-ptz-speed-changed";
 
 // ── Event payloads ──
 

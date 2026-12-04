@@ -1,5 +1,11 @@
+#![deny(clippy::await_holding_lock)]
+
+#[cfg(test)]
+mod send_asserts;
+
 mod commands;
 mod events;
+mod logging;
 mod models;
 mod services;
 mod startup;
@@ -16,7 +22,6 @@ use state::AppState;
 /// Handle of the §8.4 reconnect loop; aborted on window close (shutdown).
 struct ReconnectLoop(std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
 use tauri::Manager;
-use tracing_subscriber::EnvFilter;
 
 use crate::models::CameraProtocol;
 use crate::transports::NdiControlTransport;
@@ -110,17 +115,12 @@ pub fn run() {
     startup::mark_process_start();
 
     // Quiet high-volume HID discovery logs during cold start (use RUST_LOG=debug to see them).
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            // Quiet HID descriptor spam unless the user opts in via RUST_LOG.
-            // If RUST_LOG is set, it fully overrides this default.
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                EnvFilter::new(
-                    "info,argus_ptz_lib::services::hid_report_parser=warn,argus_startup=info",
-                )
-            }),
-        )
-        .init();
+    // File logs go to ~/.argus/logs (injected home), not the Tauri app log dir.
+    // File logs go to ~/.argus/logs (injected home), not the Tauri app log dir.
+    // Falls back to console-only if that dir can't be opened.
+    if let Some(guard) = crate::logging::init_logging(&crate::logging::user_home_dir()) {
+        crate::logging::install_guard(guard);
+    }
 
     startup::log_milestone("tracing_ready");
 

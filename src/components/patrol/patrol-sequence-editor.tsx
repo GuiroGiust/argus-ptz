@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useTauri } from "../../hooks/use-tauri";
 import { useTauriEvent } from "../../hooks/use-tauri-event";
@@ -32,11 +32,46 @@ export function PatrolSequenceEditor() {
   const presets = activeCamera?.presets ?? [];
   const [steps, setSteps] = useState<PatrolStepUi[]>([]);
   const [running, setRunning] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [progress, setProgress] = useState<PatrolProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const startingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const prevActiveCameraIdRef = useRef<string | null | undefined>(undefined);
+
+  const hasMissingStep = steps.some(
+    (step) => !presets.some((preset) => preset.number === step.preset_number),
+  );
 
   useEffect(() => {
-    void isPatrolRunning().then(setRunning).catch(() => undefined);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Clear only when switching from one real camera to a different id. First
+  // mount, persist rehydrate (null → id), and StrictMode's second effect
+  // must not wipe steps, progress, or error.
+  useEffect(() => {
+    const previousId = prevActiveCameraIdRef.current;
+    prevActiveCameraIdRef.current = activeCameraId;
+    if (previousId == null || previousId === activeCameraId) return;
+    setSteps((current) => (current.length === 0 ? current : []));
+    setProgress(null);
+    setError(null);
+  }, [activeCameraId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void isPatrolRunning()
+      .then((isRunning) => {
+        if (!cancelled) setRunning(isRunning);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [isPatrolRunning]);
 
   useTauriEvent<PatrolProgress>(EVENTS.PATROL_PROGRESS, (p) => {
@@ -64,7 +99,12 @@ export function PatrolSequenceEditor() {
   }, []);
 
   const handleStart = useCallback(async () => {
-    if (!activeCameraId || steps.length === 0) return;
+    if (!activeCameraId || steps.length === 0 || startingRef.current) return;
+    if (steps.some((step) => !presets.some((preset) => preset.number === step.preset_number))) {
+      return;
+    }
+    startingRef.current = true;
+    setStarting(true);
     setError(null);
     try {
       await startPatrol(
@@ -74,18 +114,21 @@ export function PatrolSequenceEditor() {
           dwell_secs: Math.min(300, Math.max(1, s.dwell_secs)),
         })),
       );
-      setRunning(true);
+      if (mountedRef.current) setRunning(true);
     } catch (e) {
-      setError(getErrorMessage(e));
+      if (mountedRef.current) setError(getErrorMessage(e));
+    } finally {
+      startingRef.current = false;
+      if (mountedRef.current) setStarting(false);
     }
-  }, [activeCameraId, steps, startPatrol, getErrorMessage]);
+  }, [activeCameraId, steps, presets, startPatrol, getErrorMessage]);
 
   const handleStop = useCallback(async () => {
     try {
       await stopPatrol();
-      setRunning(false);
+      if (mountedRef.current) setRunning(false);
     } catch (e) {
-      setError(getErrorMessage(e));
+      if (mountedRef.current) setError(getErrorMessage(e));
     }
   }, [stopPatrol, getErrorMessage]);
 
@@ -118,7 +161,9 @@ export function PatrolSequenceEditor() {
               }}
               className="bg-surface-secondary border border-border rounded px-2 py-1 text-xs text-content-primary"
             >
-              {presets.length === 0 && <option value={step.preset_number}>{step.preset_number}</option>}
+              {!presets.some((preset) => preset.number === step.preset_number) && (
+                <option value={step.preset_number}>{step.preset_number}: (missing)</option>
+              )}
               {presets.map((p) => (
                 <option key={p.number} value={p.number}>
                   {p.number}: {p.name || `Preset ${p.number}`}
@@ -168,7 +213,7 @@ export function PatrolSequenceEditor() {
         {!running ? (
           <button
             type="button"
-            disabled={!activeCameraId || steps.length === 0}
+            disabled={!activeCameraId || steps.length === 0 || hasMissingStep || starting}
             onClick={() => void handleStart()}
             className="text-xs px-3 py-1.5 rounded bg-accent text-white disabled:opacity-40"
           >
@@ -184,6 +229,10 @@ export function PatrolSequenceEditor() {
           </button>
         )}
       </div>
+
+      {hasMissingStep && (
+        <p className="text-xs text-content-secondary">A step points at a missing preset.</p>
+      )}
 
       {progress && (
         <p className="text-[11px] text-content-secondary font-mono">

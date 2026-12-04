@@ -63,6 +63,8 @@ Produces `button_byte_offsets = [145, 146, 147]`, which are out of bounds for th
 `hid_report_parser.rs:discover_profile()` line 433 — `current_bit += total_bits` runs for every value cap regardless of `ReportID`. Vendor caps at different report IDs (0x11–0x19) inflate the cursor from 52 to 23,684. Button byte offsets wrap at `u8` → [145,146,147].
 
 ### Issue 2: Vendor profile prevents button automapping (frontend)
+> **Note:** the bundled DS4 vendor profile cited below was removed in #29 (DS4-BUILTIN-OFF `38c83b5`); a DS4 now only has a vendor profile if the user saves one.
+
 When `has_vendor_profile` is true (e.g., PS4 DS4 v2 with VID:PID 054C:09CC), the frontend `useEffect` skips runtime automapping and loads the saved vendor profile instead. The vendor profile for 054C:09CC contains only axes (no `bit_index` entries), so `loadedBits` stays empty → zero buttons appear.
 
 **Relevant code:**

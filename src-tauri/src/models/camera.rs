@@ -324,7 +324,9 @@ pub struct AxisDetail {
 
 // ── Layer 1: HID Vendor Profile (byte-offset mapping) ──
 
-fn default_bit_size() -> u16 { 8 }
+fn default_bit_size() -> u16 {
+    8
+}
 
 fn default_mapping_type() -> String {
     "axis".to_string()
@@ -431,10 +433,7 @@ pub enum AppError {
     #[error("No active camera selected")]
     NoActiveCamera,
     #[error("Transport error for camera '{camera}': {message}")]
-    TransportError {
-        camera: String,
-        message: String,
-    },
+    TransportError { camera: String, message: String },
     #[error("Protocol not supported: {0:?}")]
     ProtocolNotSupported(CameraProtocol),
     #[error("{0}")]
@@ -451,11 +450,30 @@ pub enum AppError {
     Internal(String),
 }
 
-impl AppError {
-    pub fn to_dto(&self) -> AppErrorDto {
+/// Stable IPC code: the variant name only. Payloads stay in `message`.
+fn app_error_code(err: &AppError) -> &'static str {
+    match err {
+        AppError::CameraNotFound(_) => "CameraNotFound",
+        AppError::CameraNotConnected(_) => "CameraNotConnected",
+        AppError::NoActiveCamera => "NoActiveCamera",
+        AppError::TransportError { .. } => "TransportError",
+        AppError::ProtocolNotSupported(_) => "ProtocolNotSupported",
+        AppError::SerialError(_) => "SerialError",
+        AppError::UdpError(_) => "UdpError",
+        AppError::VideoError(_) => "VideoError",
+        AppError::ControllerNotConnected(_) => "ControllerNotConnected",
+        AppError::ProfileParseError(_) => "ProfileParseError",
+        AppError::Internal(_) => "Internal",
+    }
+}
+
+impl From<AppError> for AppErrorDto {
+    fn from(err: AppError) -> Self {
+        let code = app_error_code(&err).to_string();
+        let message = err.to_string();
         AppErrorDto {
-            code: format!("{:?}", self),
-            message: self.to_string(),
+            code,
+            message,
             detail: None,
         }
     }
@@ -466,4 +484,250 @@ pub struct AppErrorDto {
     pub code: String,
     pub message: String,
     pub detail: Option<String>,
+}
+
+#[cfg(test)]
+mod app_error_dto_tests {
+    use super::{AppError, AppErrorDto, CameraProtocol};
+
+    #[test]
+    fn dto_code_is_bare_variant_name() {
+        let payload = "PAYLOAD_SENTINEL_9f3a";
+        let cases: Vec<(AppError, &str)> = vec![
+            (
+                AppError::SerialError(format!("open {payload} failed")),
+                "SerialError",
+            ),
+            (
+                AppError::Internal(format!("lock poisoned: {payload}")),
+                "Internal",
+            ),
+            (
+                AppError::TransportError {
+                    camera: format!("cam-{payload}"),
+                    message: "timed out".into(),
+                },
+                "TransportError",
+            ),
+            (
+                AppError::ProtocolNotSupported(CameraProtocol::ViscaUdp),
+                "ProtocolNotSupported",
+            ),
+            (AppError::NoActiveCamera, "NoActiveCamera"),
+            (AppError::CameraNotFound(payload.into()), "CameraNotFound"),
+        ];
+
+        for (err, expected_code) in cases {
+            let display = err.to_string();
+            let dto = AppErrorDto::from(err);
+            assert_eq!(dto.code, expected_code);
+            assert!(!dto.code.contains(payload));
+            assert!(!dto.code.contains('('));
+            assert!(!dto.code.contains("ViscaUdp"));
+            assert_eq!(dto.message, display);
+            assert!(dto.detail.is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod serde_compat {
+    use super::*;
+
+    #[test]
+    fn vendor_axis_def_legacy_defaults_mapping_bit_size_and_rest() {
+        let axis: VendorAxisDef =
+            serde_json::from_str(r#"{"offset":4,"logical_min":0,"logical_max":255}"#)
+                .expect("legacy VendorAxisDef");
+        assert_eq!(axis.offset, 4);
+        assert_eq!(axis.logical_min, 0);
+        assert_eq!(axis.logical_max, 255);
+        assert_eq!(axis.mapping_type, "axis");
+        assert!(!axis.inverted);
+        assert!(axis.bit_index.is_none());
+        assert_eq!(axis.bit_size, 8);
+        assert!(axis.rest.is_none());
+
+        let encoded = serde_json::to_value(&axis).expect("serialize unset rest");
+        assert!(encoded.get("rest").is_none());
+
+        let mut calibrated = axis;
+        calibrated.rest = Some(-0.5);
+        let encoded = serde_json::to_value(&calibrated).expect("serialize rest");
+        assert_eq!(encoded.get("rest").and_then(|v| v.as_f64()), Some(-0.5));
+        let back: VendorAxisDef = serde_json::from_value(encoded).expect("deserialize rest");
+        assert_eq!(back.rest, Some(-0.5));
+        assert_eq!(back.mapping_type, "axis");
+        assert_eq!(back.bit_size, 8);
+        assert_eq!(back.offset, 4);
+    }
+
+    #[test]
+    fn vendor_dpad_def_legacy_encoding_defaults_to_hat() {
+        let dpad: VendorDpadDef =
+            serde_json::from_str(r#"{"offset":5,"bit_index":1,"logical_min":0,"logical_max":7}"#)
+                .expect("legacy VendorDpadDef");
+        assert_eq!(dpad.offset, 5);
+        assert_eq!(dpad.bit_index, 1);
+        assert_eq!(dpad.logical_min, 0);
+        assert_eq!(dpad.logical_max, 7);
+        assert!(!dpad.inverted);
+        assert_eq!(dpad.encoding, "hat");
+        assert!(dpad.direction_bits.is_empty());
+    }
+
+    #[test]
+    fn vendor_profile_legacy_dpads_default_empty() {
+        let profile: VendorProfile =
+            serde_json::from_str(r#"{"name":"Pad","report_id":1,"axes":{}}"#)
+                .expect("legacy VendorProfile");
+        assert_eq!(profile.name, "Pad");
+        assert_eq!(profile.report_id, 1);
+        assert!(profile.axes.is_empty());
+        assert!(profile.dpads.is_empty());
+    }
+
+    #[test]
+    fn control_connection_settings_legacy_uvc_defaults() {
+        let settings: ControlConnectionSettings = serde_json::from_str(
+            r#"{
+                "protocol":"ViscaUdp",
+                "ip_address":"192.168.0.10",
+                "port":52381,
+                "serial_port":"COM4",
+                "default_pan_tilt_speed":0.25,
+                "default_zoom_speed":0.5
+            }"#,
+        )
+        .expect("legacy ControlConnectionSettings");
+        assert_eq!(settings.protocol, CameraProtocol::ViscaUdp);
+        assert_eq!(settings.ip_address, "192.168.0.10");
+        assert_eq!(settings.port, 52381);
+        assert_eq!(settings.serial_port, "COM4");
+        assert_eq!(settings.default_pan_tilt_speed, 0.25);
+        assert_eq!(settings.default_zoom_speed, 0.5);
+        assert_eq!(settings.uvc_device_name, "");
+        assert_eq!(settings.uvc_device_index, 0);
+    }
+
+    #[test]
+    fn uvc_settings_legacy_device_name_defaults_empty() {
+        let uvc: UvcSettings =
+            serde_json::from_str(r#"{"device_index":2,"width":1280,"height":720,"frame_rate":60}"#)
+                .expect("legacy UvcSettings");
+        assert_eq!(uvc.device_index, 2);
+        assert_eq!(uvc.device_name, "");
+        assert_eq!(uvc.width, 1280);
+        assert_eq!(uvc.height, 720);
+        assert_eq!(uvc.frame_rate, 60);
+    }
+
+    #[test]
+    fn camera_source_full_round_trip_equals() {
+        let source = CameraSource {
+            id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("id"),
+            source_name: "Stage Left".into(),
+            video: VideoConnectionSettings {
+                protocol: "NDI".into(),
+                source_name: "Feed".into(),
+                url: "ndi://stage".into(),
+            },
+            control: ControlConnectionSettings {
+                protocol: CameraProtocol::ObsbotOsc,
+                ip_address: "10.1.2.3".into(),
+                port: 52381,
+                serial_port: "COM9".into(),
+                default_pan_tilt_speed: 0.25,
+                default_zoom_speed: 0.5,
+                uvc_device_name: "Face".into(),
+                uvc_device_index: 3,
+            },
+            uvc: UvcSettings {
+                device_index: 3,
+                device_name: "Face".into(),
+                width: 1280,
+                height: 720,
+                frame_rate: 60,
+            },
+            presets: vec![CameraPreset {
+                id: Uuid::parse_str("22222222-2222-4222-8222-222222222222").expect("preset id"),
+                number: 2,
+                name: "Close".into(),
+                pan: -0.5,
+                tilt: 0.25,
+                zoom: 1.0,
+                focus: 0.5,
+            }],
+            preset_offset: (0.25, -0.5, 1.0),
+            status: CameraConnectionStatus::Streaming,
+            is_active: true,
+        };
+        let value = serde_json::to_value(&source).expect("serialize CameraSource");
+        let back: CameraSource =
+            serde_json::from_value(value.clone()).expect("deserialize CameraSource");
+        assert_eq!(
+            serde_json::to_value(&back).expect("re-serialize CameraSource"),
+            value
+        );
+    }
+
+    fn control_with(protocol: CameraProtocol, name: &str, index: u32) -> ControlConnectionSettings {
+        ControlConnectionSettings {
+            protocol,
+            ip_address: "10.0.0.2".into(),
+            port: 1259,
+            serial_port: String::new(),
+            default_pan_tilt_speed: 0.25,
+            default_zoom_speed: 0.5,
+            uvc_device_name: name.into(),
+            uvc_device_index: index,
+        }
+    }
+
+    fn uvc_named(name: &str, index: u32) -> UvcSettings {
+        UvcSettings {
+            device_index: index,
+            device_name: name.into(),
+            width: 1920,
+            height: 1080,
+            frame_rate: 30,
+        }
+    }
+
+    #[test]
+    fn with_uvc_identity_trims_name_and_copies_index() {
+        let control = control_with(CameraProtocol::Uvc, "old", 1);
+        let got = control.clone().with_uvc_identity(&uvc_named("  Cam  ", 4));
+        assert_eq!(got.protocol, CameraProtocol::Uvc);
+        assert_eq!(got.uvc_device_name, "Cam");
+        assert_eq!(got.uvc_device_index, 4);
+        assert_eq!(got.ip_address, control.ip_address);
+        assert_eq!(got.port, control.port);
+        assert_eq!(got.serial_port, control.serial_port);
+        assert_eq!(got.default_pan_tilt_speed, control.default_pan_tilt_speed);
+        assert_eq!(got.default_zoom_speed, control.default_zoom_speed);
+    }
+
+    #[test]
+    fn with_uvc_identity_blank_name_keeps_old_name_and_copies_index() {
+        let control = control_with(CameraProtocol::Uvc, "Keep Me", 1);
+        let got = control.clone().with_uvc_identity(&uvc_named("   ", 9));
+        assert_eq!(got.uvc_device_name, "Keep Me");
+        assert_eq!(got.uvc_device_index, 9);
+        assert_eq!(got.protocol, control.protocol);
+        assert_eq!(got.ip_address, control.ip_address);
+        assert_eq!(got.port, control.port);
+    }
+
+    #[test]
+    fn with_uvc_identity_visca_is_unchanged() {
+        for protocol in [CameraProtocol::ViscaUdp, CameraProtocol::ViscaSerial] {
+            let control = control_with(protocol, "Keep Me", 2);
+            let got = control.clone().with_uvc_identity(&uvc_named("  Cam  ", 9));
+            assert_eq!(
+                serde_json::to_value(&got).expect("uvc identity json"),
+                serde_json::to_value(&control).expect("original control json")
+            );
+        }
+    }
 }

@@ -51,17 +51,33 @@ export function WizardStepButton({
   const pressValRef = useRef(0);
   const unlistenRef = useRef<UnlistenFn | null>(null);
   const timeoutRef = useRef<number | null>(null);
+  const modeRef = useRef(mode);
+  const detectedOffsetRef = useRef(detectedOffset);
+  const detectedBitRef = useRef(detectedBit);
+  const mappedOffsetsRef = useRef(mappedOffsets);
+  const noisyBitsRef = useRef(noisyBits);
+  const reportLengthRef = useRef(reportLength);
 
-  function clearTimer() {
+  mappedOffsetsRef.current = mappedOffsets;
+  noisyBitsRef.current = noisyBits;
+  reportLengthRef.current = reportLength;
+
+  useEffect(() => { modeRef.current = mode; }, [mode]);
+  useEffect(() => { detectedOffsetRef.current = detectedOffset; }, [detectedOffset]);
+  useEffect(() => { detectedBitRef.current = detectedBit; }, [detectedBit]);
+
+  const clearTimer = useCallback(() => {
     if (timeoutRef.current) { clearTimeout(timeoutRef.current); timeoutRef.current = null; }
-  }
+  }, []);
 
-  function startReleaseTimer() {
+  const startReleaseTimer = useCallback(() => {
     clearTimer();
     timeoutRef.current = window.setTimeout(() => {
+      timeoutRef.current = null;
+      modeRef.current = "timedout";
       setMode("timedout");
     }, 2000);
-  }
+  }, [clearTimer]);
 
   const handleReport = useCallback((payload: RawReportPayload) => {
     const bytes = payload.bytes;
@@ -70,21 +86,31 @@ export function WizardStepButton({
 
     if (prev.length !== bytes.length) return;
 
-    if (mode === "idle") {
-      for (let i = 0; i < bytes.length && i < reportLength; i++) {
-        if (mappedOffsets.has(i)) continue;
+    const currentMode = modeRef.current;
+    const offset = detectedOffsetRef.current;
+    const bitIndex = detectedBitRef.current;
+
+    if (currentMode === "idle") {
+      const length = reportLengthRef.current;
+      const taken = mappedOffsetsRef.current;
+      const noisy = noisyBitsRef.current;
+      for (let i = 0; i < bytes.length && i < length; i++) {
+        if (taken.has(i)) continue;
         const changedBits = findChangedBits(bytes[i], prev[i]);
         if (changedBits.length !== 1) continue;
 
         const bit = changedBits[0];
         const key = `${i}:${bit}`;
-        if (noisyBits.has(key)) continue;
+        if (noisy.has(key)) continue;
 
         const currentVal = (bytes[i] >> bit) & 1;
         const prevVal = (prev[i] >> bit) & 1;
 
         if (currentVal === prevVal) continue;
 
+        detectedOffsetRef.current = i;
+        detectedBitRef.current = bit;
+        modeRef.current = "press";
         setDetectedOffset(i);
         setDetectedBit(bit);
         pressValRef.current = currentVal;
@@ -97,22 +123,23 @@ export function WizardStepButton({
       return;
     }
 
-    if (mode === "press" && detectedOffset >= 0 && detectedBit >= 0) {
-      const current = (bytes[detectedOffset] >> detectedBit) & 1;
+    if (currentMode === "press" && offset >= 0 && bitIndex >= 0) {
+      const current = (bytes[offset] >> bitIndex) & 1;
       setLiveBitValue(current);
 
       if (current !== pressValRef.current) {
         clearTimer();
+        modeRef.current = "confirm";
         setMode("confirm");
       }
       return;
     }
 
-    if (mode === "confirm" && detectedOffset >= 0 && detectedBit >= 0) {
-      const current = (bytes[detectedOffset] >> detectedBit) & 1;
+    if (currentMode === "confirm" && offset >= 0 && bitIndex >= 0) {
+      const current = (bytes[offset] >> bitIndex) & 1;
       setLiveBitValue(current);
     }
-  }, [mode, detectedOffset, detectedBit, mappedOffsets, noisyBits, reportLength]);
+  }, [clearTimer, startReleaseTimer]);
 
   useEffect(() => {
     let cancelled = false;
@@ -129,9 +156,12 @@ export function WizardStepButton({
     return () => {
       cancelled = true;
       if (unlistenRef.current) { unlistenRef.current(); unlistenRef.current = null; }
-      clearTimer();
     };
-  }, [controllerId, handleReport]);
+  }, [controllerId]);
+
+  useEffect(() => {
+    return () => { clearTimer(); };
+  }, [clearTimer]);
 
   function handleSave() {
     if (detectedOffset < 0 || detectedBit < 0) return;
@@ -147,7 +177,12 @@ export function WizardStepButton({
   }
 
   function handleRetry() {
+    clearTimer();
     prevBytesRef.current = [];
+    pressValRef.current = 0;
+    modeRef.current = "idle";
+    detectedOffsetRef.current = -1;
+    detectedBitRef.current = -1;
     setMode("idle");
     setDetectedOffset(-1);
     setDetectedBit(-1);
@@ -228,6 +263,18 @@ export function WizardStepButton({
               {inverted ? (!liveBitValue ? "ON" : "OFF") : liveBitValue ? "ON" : "OFF"}
             </span>
           </div>
+
+          {mode === "press" && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={handleRetry}
+                className="rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
           {mode === "confirm" && (
             <>

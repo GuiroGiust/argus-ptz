@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, waitFor, fireEvent, cleanup, within } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, cleanup, within, act } from "@testing-library/react";
 import { ControllerByteMapper } from "./controller-byte-mapper";
 import { useControllerStore } from "../../stores/controller-store";
 import type { ControllerInfo, VendorProfile } from "../../lib/constants";
@@ -158,5 +158,107 @@ describe("ControllerByteMapper placeholder seeding", () => {
 
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("save_vendor_profile", expect.anything()));
     expect(getSavedAxes().sort()).toEqual(["left_x"]);
+  });
+});
+
+describe("ControllerByteMapper unmount timers", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function flush() {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  }
+
+  it("unmount within 1.2 s of save does not call onProfileSaved", async () => {
+    useControllerStore.setState({ controllers: [makeController(false)] });
+    const onProfileSaved = vi.fn();
+    const { unmount } = render(
+      <ControllerByteMapper controllerId={CONTROLLER_ID} onProfileSaved={onProfileSaved} />,
+    );
+
+    await flush();
+    expect(screen.getByRole("button", { name: /^Save$/ })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
+    await flush();
+    expect(screen.getByText(/Profile saved/)).toBeTruthy();
+    expect(onProfileSaved).not.toHaveBeenCalled();
+
+    unmount();
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(onProfileSaved).toHaveBeenCalledTimes(0);
+  });
+
+  it("save then wait calls onProfileSaved once", async () => {
+    useControllerStore.setState({ controllers: [makeController(false)] });
+    const onProfileSaved = vi.fn();
+    render(<ControllerByteMapper controllerId={CONTROLLER_ID} onProfileSaved={onProfileSaved} />);
+
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
+    await flush();
+    expect(onProfileSaved).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(onProfileSaved).toHaveBeenCalledTimes(1);
+  });
+
+  it("unmount during capture rest leaves no pending timers", async () => {
+    useControllerStore.setState({ controllers: [makeController(false)] });
+    const { unmount } = render(
+      <ControllerByteMapper controllerId={CONTROLLER_ID} onProfileSaved={vi.fn()} />,
+    );
+
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: /Capture rest/ }));
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a save that resolves after unmount does not call onProfileSaved", async () => {
+    useControllerStore.setState({ controllers: [makeController(false)] });
+    let releaseSave: (value?: unknown) => void = () => {};
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "save_vendor_profile") {
+        return new Promise((resolve) => {
+          releaseSave = resolve;
+        });
+      }
+      if (command === "list_controllers") {
+        return Promise.resolve(useControllerStore.getState().controllers);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const onProfileSaved = vi.fn();
+    const { unmount } = render(
+      <ControllerByteMapper controllerId={CONTROLLER_ID} onProfileSaved={onProfileSaved} />,
+    );
+
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
+    unmount();
+
+    await act(async () => {
+      releaseSave();
+      await Promise.resolve();
+    });
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(onProfileSaved).toHaveBeenCalledTimes(0);
   });
 });

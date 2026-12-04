@@ -211,6 +211,7 @@ Replaced hardcoded `AXIS_OPTIONS` with a **dynamic per-controller axis list**:
 **Fix implemented:**
 - **Step 1 (hardcoded):** Added `VENDOR_AXIS_LAYOUTS` const table with PS4 byte offsets (LX@3, LY@4, RX@5, RY@6, lt@8, rt@9). `read_value()` falls back to raw byte extraction when `HidP_GetUsageValue` fails.
 - **Step 2 (external profiles):** Replaced the hardcoded const with external JSON profiles loaded from `app_data_dir/controller-profiles/` and embedded at compile time via `include_str!`. Profiles written to app data dir on first run. See `src-tauri/controller-profiles/` for schema.
+  - **Removed (#29, DS4-BUILTIN-OFF `38c83b5`):** the bundled DS4 profiles and their `include_str!` embedding are gone; DS4 is mapped like any other controller (runtime discovery or the wizard).
 - **Y-axis display fix:** `JoystickValues.left_y` and `AxisUpdate.left_y` now use raw (non-inverted) values. The PTZ tilt still uses the inverted value (up=positive), so camera movement stays correct.
 - **Right Y not fixed** — still inverted in JoystickPreview.
 

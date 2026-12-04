@@ -21,12 +21,12 @@ export function trackSustainedDeltas(
   }
 
   if (bestByte >= 0 && bestDelta > 0) {
-    deltaCounts.set(bestByte, (deltaCounts.get(bestByte) ?? 0) + 1);
-
-    for (const [byteOff, count] of deltaCounts) {
-      if (count >= threshold) {
-        return { bestOffset: bestByte, bestDelta, sustainedOffset: byteOff };
-      }
+    const count = (deltaCounts.get(bestByte) ?? 0) + 1;
+    deltaCounts.set(bestByte, count);
+    // Only the byte that just moved can be sustaining. An earlier byte that
+    // already reached the threshold must not keep the result stuck on it.
+    if (count >= threshold) {
+      return { bestOffset: bestByte, bestDelta, sustainedOffset: bestByte };
     }
   }
 
@@ -79,9 +79,11 @@ export interface AxisDetectionResult {
 }
 
 /**
- * Analyze collected snapshots to find the byte(s) with the largest value range.
- * If the best byte is immediately followed by another byte with significant
- * range (>=25% of the best), it's treated as 16-bit (high byte of the pair).
+ * Analyze collected snapshots to find the byte with the largest value range.
+ * Either adjacent unmapped byte that clears `sixteenBitRatio` is the other
+ * half of a 16-bit axis. HID reports are little-endian, and the axis wizard
+ * reads `bytes[offset] | (bytes[offset + 1] << 8)`, so the lower address is
+ * the low byte and `bestOffset` is that address.
  */
 export function findAxisByRange(
   snapshots: number[][],
@@ -93,7 +95,6 @@ export function findAxisByRange(
 
   const maxOffset = Math.min(reportLength, snapshots[0].length);
 
-  // Initialize min/max for each byte
   const byteRanges: ByteRange[] = [];
   for (let i = 0; i < maxOffset; i++) {
     if (mappedOffsets.has(i)) continue;
@@ -107,26 +108,40 @@ export function findAxisByRange(
     byteRanges.push({ offset: i, min, max, spread: max - min });
   }
 
-  // Sort by spread descending
-  byteRanges.sort((a, b) => b.spread - a.spread);
   if (byteRanges.length === 0) return null;
 
-  const best = byteRanges[0];
-  if (best.spread < 3) return null; // Noise threshold
+  // Equal spreads keep the earlier address, matching the previous stable sort.
+  let best = byteRanges[0];
+  for (let i = 1; i < byteRanges.length; i++) {
+    if (byteRanges[i].spread > best.spread) best = byteRanges[i];
+  }
+  if (best.spread < 3) return null;
 
-  // Check if next byte is a 16-bit high byte (adjacent, significant range)
-  const second = byteRanges[1];
+  const byOffset = new Map(byteRanges.map((range) => [range.offset, range]));
+  const minSpread = best.spread * sixteenBitRatio;
+  const following = byOffset.get(best.offset + 1);
+  const preceding = byOffset.get(best.offset - 1);
+
+  // Prefer the following byte on a tie: the widest byte is usually the low byte.
+  let partner: ByteRange | undefined;
+  if (following && following.spread >= minSpread) partner = following;
   if (
-    second &&
-    Math.abs(second.offset - best.offset) === 1 &&
-    second.spread >= best.spread * sixteenBitRatio
+    preceding &&
+    preceding.spread >= minSpread &&
+    (!partner || preceding.spread > partner.spread)
   ) {
+    partner = preceding;
+  }
+
+  if (partner) {
+    const low = partner.offset < best.offset ? partner : best;
+    const high = low === partner ? best : partner;
     return {
-      bestOffset: best.offset,
+      bestOffset: low.offset,
       bestSpread: best.spread,
       isSixteenBit: true,
-      lowByteRange: best,
-      highByteRange: second,
+      lowByteRange: low,
+      highByteRange: high,
     };
   }
 

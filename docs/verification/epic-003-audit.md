@@ -22,7 +22,7 @@
 | OBSBOT white balance / position query | Low | Feature-matrix over-claim; core PTZ shipped; optional stretch |
 | Advanced OSC helpers not in UI | Low | Auto-tracking/focus builders exist; not first-class actions |
 | UVC *control* transport | **Done** (Windows MVP 2026-07-16) | `uvc_control.rs` + UI; [uvc-control-transport.md](../architecture/uvc-control-transport.md) |
-| NDI *control* transport | Out of scope here | Spec STUB; separate future story |
+| NDI *control* transport | **Implemented**, hw-unverified | `ndi_control.rs`, registered in lib.rs; never hw-verified |
 
 ## Docs refreshed this audit
 

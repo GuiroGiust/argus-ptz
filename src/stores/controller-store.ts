@@ -49,6 +49,34 @@ interface ControllerActions {
 
 type ControllerStore = ControllerState & ControllerActions;
 
+const AXIS_NUMERIC_KEYS = [
+  "pan",
+  "tilt",
+  "pan_speed",
+  "zoom",
+  "zoom_speed",
+  "left_x",
+  "left_y",
+  "right_x",
+  "right_y",
+  "z_axis",
+] as const satisfies readonly (keyof JoystickValues)[];
+
+/** Same keys and values. Key order does not matter. A new object with the same contents is equal. */
+function namedAxesShallowEqual(
+  current: Record<string, number> | undefined,
+  next: Record<string, number>,
+): boolean {
+  if (current === next) return true;
+  if (current == null) return false;
+  const keys = Object.keys(current);
+  if (keys.length !== Object.keys(next).length) return false;
+  for (const key of keys) {
+    if (current[key] !== next[key]) return false;
+  }
+  return true;
+}
+
 export const useControllerStore = create<ControllerStore>()(
   immer((set) => ({
     controllers: [],
@@ -138,9 +166,20 @@ export const useControllerStore = create<ControllerStore>()(
         state.vendorAxisRests = rests;
       }),
 
+    // No-op when every provided number matches and named_axes is shallow-equal.
+    // Gilrs emits a fresh named_axes object every poll; assigning it churns axisValues at 50 Hz.
     updateAxisValues: (values) =>
       set((state) => {
-        Object.assign(state.axisValues, values);
+        const axes = state.axisValues;
+        for (const key of AXIS_NUMERIC_KEYS) {
+          const next = values[key];
+          if (next === undefined || next === axes[key]) continue;
+          axes[key] = next;
+        }
+        const named = values.named_axes;
+        if (named !== undefined && !namedAxesShallowEqual(axes.named_axes, named)) {
+          axes.named_axes = named;
+        }
       }),
 
     removeController: (id) =>

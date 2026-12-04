@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../../lib/error-message";
 import type { UvcSettings, VideoConnectionSettings } from "../../lib/constants";
 import type { WebcamDeviceInfo } from "../../lib/frame-packet";
 import {
@@ -26,6 +27,46 @@ interface VideoConnectionFormProps {
   testResult?: string | null;
 }
 
+/**
+ * Load `command` now and again on window focus (alt-tab back after plugging
+ * a camera or starting an NDI source). Initial load and focus share `refresh`.
+ * One flight at a time. Cleanup sets `cancelled` so a late response is ignored.
+ * A list error sets `setError` and leaves the previous list alone.
+ */
+function subscribeDeviceList<T>(
+  command: string,
+  apply: (list: T) => void,
+  setError: (message: string | null) => void,
+): () => void {
+  let cancelled = false;
+  let inFlight = false;
+
+  const refresh = () => {
+    if (cancelled || inFlight) return;
+    inFlight = true;
+    invoke<T>(command)
+      .then((list) => {
+        if (cancelled) return;
+        apply(list);
+        setError(null);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setError(getErrorMessage(error));
+      })
+      .finally(() => {
+        inFlight = false;
+      });
+  };
+
+  refresh();
+  window.addEventListener("focus", refresh);
+  return () => {
+    cancelled = true;
+    window.removeEventListener("focus", refresh);
+  };
+}
+
 export function VideoConnectionForm({
   value,
   onChange,
@@ -44,41 +85,12 @@ export function VideoConnectionForm({
 
   useEffect(() => {
     if (!isUvc) return;
-    let cancelled = false;
-    invoke<WebcamDeviceInfo[]>("list_webcam_devices")
-      .then((list) => {
-        if (!cancelled) {
-          setWebcams(list);
-          setListError(null);
-        }
-      })
-      .catch((e) => {
-        if (!cancelled) setListError(String(e));
-      });
-    return () => {
-      cancelled = true;
-    };
+    return subscribeDeviceList("list_webcam_devices", setWebcams, setListError);
   }, [isUvc]);
 
   useEffect(() => {
     if (!isNdi) return;
-    let cancelled = false;
-    invoke<string[]>("list_ndi_sources_cmd")
-      .then((list) => {
-        if (!cancelled) {
-          setNdiSources(list);
-          setListError(null);
-        }
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setNdiSources([]);
-          setListError(String(e));
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
+    return subscribeDeviceList("list_ndi_sources_cmd", setNdiSources, setListError);
   }, [isNdi]);
 
   function selectWebcam(indexStr: string) {
