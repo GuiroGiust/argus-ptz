@@ -184,6 +184,84 @@ describe("camera store", () => {
     expect(state.cameras).toEqual([]);
   });
 
+  it("camera-added event before the add_camera reply leaves one camera", async () => {
+    const draft = camera({ id: "draft", source_name: "Draft" });
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    let resolveAdd!: (value: CameraSource) => void;
+    const gate = new Promise<CameraSource>((resolve) => {
+      resolveAdd = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "add_camera") return gate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pending = useCameraStore.getState().addCamera(draft);
+    await Promise.resolve();
+    useCameraStore.getState().upsertCamera(created);
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-9"]);
+
+    resolveAdd(created);
+    const result = await pending;
+
+    expect(h.invoke).toHaveBeenCalledWith("add_camera", { source: draft });
+    expect(result).toEqual(created);
+    const state = useCameraStore.getState();
+    expect(state.cameras).toHaveLength(1);
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-9"]);
+    expect(new Set(state.cameras.map((item) => item.id)).size).toBe(1);
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
+  it("reply before the camera-added event leaves one camera", async () => {
+    const draft = camera({ id: "draft", source_name: "Draft" });
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    h.invoke.mockResolvedValue(created);
+
+    const result = await useCameraStore.getState().addCamera(draft);
+    useCameraStore.getState().upsertCamera(created);
+
+    expect(h.invoke).toHaveBeenCalledWith("add_camera", { source: draft });
+    expect(result).toEqual(created);
+    const state = useCameraStore.getState();
+    expect(state.cameras).toHaveLength(1);
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-9"]);
+    expect(state.cameras[0]).toEqual(created);
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
+  it("addCamera keeps the store status on the existing entry", async () => {
+    const draft = camera({ id: "draft", source_name: "Draft" });
+    const fromEvent = camera({ id: "cam-9", source_name: "Studio", status: "Connected" });
+    const fromReply = camera({ id: "cam-9", source_name: "Studio", status: "Disconnected" });
+    let resolveAdd!: (value: CameraSource) => void;
+    const gate = new Promise<CameraSource>((resolve) => {
+      resolveAdd = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "add_camera") return gate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pending = useCameraStore.getState().addCamera(draft);
+    await Promise.resolve();
+    useCameraStore.getState().upsertCamera(fromEvent);
+    resolveAdd(fromReply);
+    const result = await pending;
+
+    expect(h.invoke).toHaveBeenCalledWith("add_camera", { source: draft });
+    expect(result).toEqual(fromReply);
+    const state = useCameraStore.getState();
+    expect(state.cameras).toHaveLength(1);
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-9"]);
+    expect(state.cameras[0]?.status).toBe("Connected");
+    expect(state.cameras[0]?.source_name).toBe("Studio");
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
   it("updateCamera applies name and control edits and keeps live status, presets, and offset", async () => {
     const { live, snapshot, expected } = dialogSaveScene();
     const other = camera({ id: "cam-2", source_name: "Other", status: "Connected" });

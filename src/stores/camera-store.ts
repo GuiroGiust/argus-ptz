@@ -82,7 +82,15 @@ export const useCameraStore = create<CameraStore>()(
         const created = await api.addCamera(source);
         const plain = plainCamera(created);
         set((state) => {
-          state.cameras.push(plain);
+          // camera-added can upsert this id before the reply. Same merge as upsertCamera.
+          const idx = state.cameras.findIndex((c) => c.id === plain.id);
+          if (idx === -1) {
+            state.cameras.push(plain);
+          } else {
+            const merged = plainCamera(plain);
+            merged.status = state.cameras[idx].status;
+            state.cameras[idx] = merged;
+          }
           state.loading = false;
         });
         return plain;
