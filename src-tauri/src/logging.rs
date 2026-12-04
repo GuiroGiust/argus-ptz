@@ -165,36 +165,30 @@ mod tests {
 
     /// `argus.log.2026-10-01` … `argus.log.2026-10-30`, oldest date first.
     ///
-    /// Prune sorts by creation time and reads the date only when that time is
-    /// missing. A tight loop can stamp every file identically, so each later
-    /// date is rewritten until its creation time is strictly newer.
+    /// Prune sorts by creation time (the filename date is only a fallback when
+    /// that time is missing). Files are spaced past NTFS's ~16 ms timestamp tick
+    /// and never deleted and recreated, since NTFS tunneling would hand a
+    /// recreated name its old creation time.
     fn seed_october_logs(dir: &Path) {
-        let mut previous = None;
+        let mut previous: Option<std::time::SystemTime> = None;
         for day in 1..=30 {
-            previous = seed_dated_log(dir, day, previous);
-        }
-    }
-
-    fn seed_dated_log(
-        dir: &Path,
-        day: u32,
-        previous: Option<std::time::SystemTime>,
-    ) -> Option<std::time::SystemTime> {
-        let path = dir.join(format!("{LOG_FILE_PREFIX}.2026-10-{day:02}"));
-        for attempt in 0..20 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            if previous.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
+            let path = dir.join(format!("{LOG_FILE_PREFIX}.2026-10-{day:02}"));
             std::fs::write(&path, b"old").expect("seed log");
             let created = std::fs::metadata(&path)
                 .ok()
-                .and_then(|meta| meta.created().ok())?;
-            if previous.map_or(true, |prev| created > prev) {
-                return Some(created);
+                .and_then(|meta| meta.created().ok());
+            if let (Some(prev), Some(now)) = (previous, created) {
+                assert!(
+                    now > prev,
+                    "creation time did not advance for {}",
+                    path.display()
+                );
             }
-            std::fs::remove_file(&path).expect("drop same-stamp seed");
+            previous = created;
         }
-        panic!("creation time did not advance for {}", path.display());
     }
 
     fn argus_log_names(dir: &Path) -> Vec<String> {
