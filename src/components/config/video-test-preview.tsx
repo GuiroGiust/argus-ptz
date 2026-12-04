@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useTauri } from "../../hooks/use-tauri";
+import { getErrorMessage } from "../../lib/error-message";
 import { EVENTS } from "../../lib/constants";
 import { PixelFormat, parseBinaryFrame } from "../../lib/frame-packet";
 
@@ -163,10 +164,7 @@ export function VideoTestPreview({
       })
       .catch((err) => {
         if (cancelled) return;
-        const msg =
-          err && typeof err === "object" && "message" in err
-            ? String((err as { message: string }).message)
-            : String(err);
+        const msg = getErrorMessage(err);
         console.error("[VideoTestPreview]", err);
         onStatusRef.current?.(
           msg.includes("in use") || msg.includes("busy")

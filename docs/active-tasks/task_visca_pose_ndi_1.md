@@ -1,6 +1,6 @@
 # Task — VISCA live pose + NDI video MVP
 
-**Status:** In Progress  
+**Status:** Done (pending operator HW smoke)  
 **Priority:** High (day-to-day VISCA+UVC + NDI camera)  
 **Created:** 2026-07-17  
 

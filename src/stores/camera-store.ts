@@ -34,6 +34,9 @@ type CameraStore = CameraState & CameraActions;
 
 const api = useTauri();
 
+/** One in-flight `connect_camera` per id. A second caller awaits it instead of invoking again. */
+const connectInFlight = new Map<string, Promise<void>>();
+
 function plainCamera(source: CameraSource): CameraSource {
   return JSON.parse(JSON.stringify(source)) as CameraSource;
 }
@@ -97,11 +100,26 @@ export const useCameraStore = create<CameraStore>()(
       set((state) => {
         state.error = null;
       });
+      // Dialog snapshot is stale for live fields. Send the store's copies so
+      // update_camera's CAMERA_UPDATED echo is not a disconnected/inactive rewind.
+      const existing = get().cameras.find((c) => c.id === source.id);
+      const payload = plainCamera(source);
+      if (existing) {
+        payload.status = existing.status;
+        payload.is_active = existing.is_active;
+        payload.presets = plainCamera(existing).presets;
+        payload.preset_offset = [...existing.preset_offset];
+      }
       try {
-        await api.updateCamera(source);
+        await api.updateCamera(payload);
         set((state) => {
-          const idx = state.cameras.findIndex((c) => c.id === source.id);
-          if (idx !== -1) state.cameras[idx] = plainCamera(source);
+          const current = state.cameras.find((c) => c.id === source.id);
+          if (!current) return;
+          const edited = plainCamera(source);
+          current.source_name = edited.source_name;
+          current.video = edited.video;
+          current.control = edited.control;
+          current.uvc = edited.uvc;
         });
       } catch (err) {
         set((state) => {
@@ -146,36 +164,54 @@ export const useCameraStore = create<CameraStore>()(
       }
     },
 
-    connectCamera: async (id) => {
-      // Avoid flapping to Connecting when already up — backend skips the probe
-      // for Connected/Streaming and used to leave FE stuck on Connecting
-      // (common when re-selecting the active camera or double-calling connect).
-      const prev = get().cameras.find((c) => c.id === id)?.status;
-      const alreadyOk = prev === "Connected" || prev === "Streaming";
-      if (!alreadyOk) {
-        get().updateCameraStatus(id, "Connecting");
-      }
-      try {
-        await api.connectCamera(id);
-        // If still Connecting after success, status event was missed or backend
-        // short-circuited — restore previous OK status or assume Connected.
-        const cur = get().cameras.find((c) => c.id === id)?.status;
-        if (cur === "Connecting") {
-          if (alreadyOk && prev) {
-            get().updateCameraStatus(id, prev);
-          } else {
-            get().updateCameraStatus(id, "Connected");
+    connectCamera: (id) => {
+      const inflight = connectInFlight.get(id);
+      if (inflight) return inflight;
+
+      let settle!: () => void;
+      const tracked = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      connectInFlight.set(id, tracked);
+
+      void (async () => {
+        // Avoid flapping to Connecting when already up — backend skips the probe
+        // for Connected/Streaming and used to leave FE stuck on Connecting
+        // (common when re-selecting the active camera or double-calling connect).
+        const prev = get().cameras.find((c) => c.id === id)?.status;
+        const alreadyOk = prev === "Connected" || prev === "Streaming";
+        if (!alreadyOk) {
+          get().updateCameraStatus(id, "Connecting");
+        }
+        try {
+          await api.connectCamera(id);
+          // If still Connecting after success, status event was missed or backend
+          // short-circuited — restore previous OK status or assume Connected.
+          const cur = get().cameras.find((c) => c.id === id)?.status;
+          if (cur === "Connecting") {
+            if (alreadyOk && prev) {
+              get().updateCameraStatus(id, prev);
+            } else {
+              get().updateCameraStatus(id, "Connected");
+            }
           }
+        } catch (err) {
+          set((state) => {
+            state.error = api.getErrorMessage(err);
+          });
+          // Backend already set Error + emitted; keep local Error if event was missed.
+          if (get().cameras.find((c) => c.id === id)?.status === "Connecting") {
+            get().updateCameraStatus(id, "Error");
+          }
+        } finally {
+          if (connectInFlight.get(id) === tracked) {
+            connectInFlight.delete(id);
+          }
+          settle();
         }
-      } catch (err) {
-        set((state) => {
-          state.error = api.getErrorMessage(err);
-        });
-        // Backend already set Error + emitted; keep local Error if event was missed.
-        if (get().cameras.find((c) => c.id === id)?.status === "Connecting") {
-          get().updateCameraStatus(id, "Error");
-        }
-      }
+      })();
+
+      return tracked;
     },
 
     disconnectCamera: async (id) => {
@@ -218,6 +254,8 @@ export const useCameraStore = create<CameraStore>()(
         if (idx === -1) {
           state.cameras.push(plain);
         } else {
+          // updateCameraStatus is the status writer; a camera-updated upsert merges config and keeps the store status.
+          plain.status = state.cameras[idx].status;
           state.cameras[idx] = plain;
         }
       });

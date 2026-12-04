@@ -1,6 +1,9 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
-import type { AppErrorDto, CameraSource, ControllerProfile, VendorProfile } from "../lib/constants";
+import type { CameraSource, ControllerProfile, VendorProfile } from "../lib/constants";
+import { getErrorMessage } from "../lib/error-message";
+
+export { getErrorMessage };
 import type { ResolutionInfo, WebcamDeviceInfo } from "../lib/frame-packet";
 import {
   startVideoSession,
@@ -352,13 +355,6 @@ export function useTauri() {
     Record<string, { ctrl: boolean; alt: boolean; shift: boolean; key: string }>
   > {
     return invoke("reset_hotkey_defaults");
-  }
-
-  function getErrorMessage(error: unknown): string {
-    if (error && typeof error === "object" && "message" in error) {
-      return (error as AppErrorDto).message;
-    }
-    return String(error);
   }
 
   return {

@@ -1,6 +1,6 @@
 # Bug B-007 — HID event listener active during controller-byte-mapper loading state
 
-**Status:** open
+**Status:** fixed
 **Priority:** low
 **Component:** controller-byte-mapper.tsx
 **Opened:** 2026-06-17
@@ -57,3 +57,9 @@ The `cancelled` flag in the event listener effect correctly prevents stale state
 The `handleRawReport` callback is stable (wrapped in `useCallback` with `[]` deps), so it doesn't cause re-subscription. The issue is purely about wasteful re-renders and the UX gap of receiving data but not displaying it.
 
 **Impact:** Low. Loading completes within <100ms in most cases (local file read). The wasted re-renders are negligible. This is primarily a UX polish issue.
+
+---
+
+## Resolution
+
+Fixed via #27 (`1dc66af` / `94b80d8`): defer the HID raw-report listen until byte-mapper profile load finishes.

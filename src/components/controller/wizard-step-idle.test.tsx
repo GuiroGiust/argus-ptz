@@ -35,5 +35,24 @@ describe("WizardStepIdle", () => {
     });
     expect(screen.getByRole("button", { name: "Next" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Recalibrate" })).toBeTruthy();
+    expect(screen.getByText("No noisy bits detected")).toBeTruthy();
+  });
+
+  it("clears the calibration interval on unmount", () => {
+    const onComplete = vi.fn();
+    const { unmount } = render(<WizardStepIdle controllerId="c1" onComplete={onComplete} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Start Calibration" }));
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+    unmount();
+    // Unmount must drop the interval. Waiting out the 4s run would clear it too.
+    expect(vi.getTimerCount()).toBe(0);
+
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(onComplete).not.toHaveBeenCalled();
   });
 });

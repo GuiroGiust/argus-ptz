@@ -300,6 +300,7 @@ Windows uses raw HID polling via `hidapi` + Win32 `HidP_*`. Non-Windows uses `gi
 - [x] ControllerRemapDialog shows a compact editable **table** for button mappings (clickable cells/dropdowns).
 - [x] Columns: **Action**, **Button 1**, **+**, **Button 2**, **Record** (labels; fields map to `primary_button` / `secondary_button` in the profile).
 - [x] Named buttons / axes for remap inputs come **only** from the VendorProfile (Layer 1). Last Button, Record, Button 1/2 dropdowns, and Pan/Tilt/Zoom axis dropdowns ignore raw HID auto-detect names.
+  - **Removed (#29):** bundled DS4 vendor profiles (`054C_05C4.json`, `054C_09CC.json`) are no longer shipped (DS4-BUILTIN-OFF `38c83b5`); DS4 is mapped like any other controller (runtime discovery or the wizard). New profiles no longer auto-fill axis sources; Pan/Tilt/Speed/Zoom axes start empty (—) until the user picks one (AUTOGUESS-OFF `f223043`).
 - [x] D-pad directions are listed as individual buttons in 8-way form (`dpad_up`, `dpad_up_left`, `dpad_down_right`, …); hat/bitfield presses emit the same names for Record / actions.
 - [x] **Detected/Configured Capabilities** shows vendor-profile mappings when a profile exists; otherwise shows HID auto-detected caps.
 - [x] Action selector includes DEFAULT_ACTIONS (camera select, next/prev, preset load/save, focus, exposure).
@@ -441,12 +442,12 @@ Windows uses raw HID polling via `hidapi` + Win32 `HidP_*`. Non-Windows uses `gi
 **So that** speed control feels precise and natural — small accidental trigger movements are filtered out, and the speed response follows a predictable curve.
 
 **Acceptance Criteria:**
-- [ ] `ControllerProfile` stores `pan_tilt_speed_dead_zone`, `pan_tilt_speed_curve`, `pan_tilt_speed_bezier`, `zoom_speed_dead_zone`, `zoom_speed_curve`, `zoom_speed_bezier` fields (defaults: dead_zone=0.0, curve=Linear, bezier=identity).
-- [ ] `derive_speed` and `derive_zoom_speed` in `ptz_controller.rs` apply dead zone filter (`abs(value) < dead_zone → 0.0`) and curve (Linear/Exponential/Bezier) to the raw speed axis value before multiplying by `default_speed`.
-- [ ] Speed axis dead zone uses the same [0, 0.5] range slider as control axes.
-- [ ] Speed axis curve selector offers Linear/Exponential/Bezier options with Bezier editor.
-- [ ] All new fields serialize through profile save/load roundtrip.
-- [ ] `cargo clippy` + `tsc --noEmit` pass.
+- [x] `ControllerProfile` stores `pan_tilt_speed_dead_zone`, `pan_tilt_speed_curve`, `pan_tilt_speed_bezier`, `zoom_speed_dead_zone`, `zoom_speed_curve`, `zoom_speed_bezier` fields (defaults: dead_zone=0.0, curve=Linear, bezier=identity).
+- [x] `derive_speed` and `derive_zoom_speed` in `ptz_controller.rs` apply dead zone filter (`abs(value) < dead_zone → 0.0`) and curve (Linear/Exponential/Bezier) to the raw speed axis value before multiplying by `default_speed`. *(As-built, #28 `0c34dcd`: `resolve_speed_mult` at `src-tauri/src/services/ptz_controller.rs` l139–159 applies dead zone then `curve_engine::apply_curve`; a press at or under the dead zone falls back to the default multiplier instead of 0. Callers `derive_speed` l161–178, `derive_zoom_speed` l180–197; tests `speed_curve_*` l660–804.)*
+- [x] Speed axis dead zone uses the same [0, 0.5] range slider as control axes.
+- [x] Speed axis curve selector offers Linear/Exponential/Bezier options with Bezier editor.
+- [x] All new fields serialize through profile save/load roundtrip.
+- [x] `cargo clippy` + `tsc --noEmit` pass.
 
 **Tasks:**
 

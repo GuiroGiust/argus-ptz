@@ -1,17 +1,18 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use std::future::Future;
 use std::sync::{Arc, RwLock};
 
 use tokio::time::{interval_at, Duration, Instant, MissedTickBehavior};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::state::ReconnectGate;
+use crate::models::hotkeys::write_atomic;
 use crate::models::{
     AppError, CameraConnectionStatus, CameraProtocol, CameraSource, ControlConnectionSettings,
 };
+use crate::state::ReconnectGate;
 
 pub struct CameraManager {
     cameras: HashMap<Uuid, CameraSource>,
@@ -43,10 +44,33 @@ impl CameraManager {
         let mut manager = Self::new(data_dir);
 
         if persist_path.exists() {
-            let content = std::fs::read_to_string(&persist_path)
-                .map_err(|e| AppError::Internal(format!("Failed to read camera data: {e}")))?;
-            let sources: Vec<CameraSource> = serde_json::from_str(&content)
-                .map_err(|e| AppError::Internal(format!("Failed to parse camera data: {e}")))?;
+            // One bad entry used to fail the whole file. lib.rs then swaps in an empty
+            // manager on this same path, and the next save overwrites every camera.
+            // Bytes, not a String: a torn write can end mid UTF-8 char, and that must
+            // be quarantined like any other unreadable file.
+            let parsed = std::fs::read(&persist_path)
+                .map_err(|e| AppError::Internal(format!("Failed to read camera data: {e}")))
+                .and_then(|bytes| parse_camera_sources(&bytes));
+            let sources = match parsed {
+                Ok(parsed) => {
+                    // A failed backup must not fail the load, for the same reason: keep
+                    // the good cameras rather than hand lib.rs an Err.
+                    if parsed.skipped > 0 {
+                        if let Err(e) = backup_skipped_entries(&persist_path, parsed.skipped) {
+                            warn!(error = %e, "Loading remaining cameras without a backup");
+                        }
+                    }
+                    parsed.sources
+                }
+                Err(e) => {
+                    if let Err(quarantine_err) = quarantine_unreadable(&persist_path) {
+                        return Err(AppError::Internal(format!(
+                            "{e}; also failed to quarantine camera data: {quarantine_err}"
+                        )));
+                    }
+                    return Err(e);
+                }
+            };
 
             for mut source in sources {
                 let is_active = source.is_active;
@@ -71,15 +95,11 @@ impl CameraManager {
         let content = serde_json::to_string_pretty(&sources)
             .map_err(|e| AppError::Internal(format!("Failed to serialize camera data: {e}")))?;
 
-        // Atomic-ish write: temp file then rename (avoids truncated JSON on crash).
-        let tmp_path = self.persist_path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, &content)
-            .map_err(|e| AppError::Internal(format!("Failed to write camera data temp: {e}")))?;
-        std::fs::rename(&tmp_path, &self.persist_path).or_else(|_| {
-            // Windows/OneDrive: rename can fail if dest exists — fall back to direct write.
-            std::fs::write(&self.persist_path, &content)
-                .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}")))
-        })?;
+        // Temp file, fsync, then rename via the shared helper. A crash or power loss
+        // mid-write cannot truncate the previous JSON. The helper keeps the
+        // Windows/OneDrive fallback: if rename fails, write in place and drop the temp.
+        write_atomic(&self.persist_path, &content)
+            .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}")))?;
 
         info!(path = %self.persist_path.display(), count = %sources.len(), "Camera sources saved");
 
@@ -248,6 +268,77 @@ impl CameraManager {
     {
         run_reconnect_loop(manager, gate, probe, on_change)
     }
+}
+
+struct ParsedCameraSources {
+    sources: Vec<CameraSource>,
+    skipped: usize,
+}
+
+/// Parse a camera file entry by entry. A truncated document is an error. A single
+/// unreadable entry is skipped so the cameras around it still load.
+fn parse_camera_sources(content: &[u8]) -> Result<ParsedCameraSources, AppError> {
+    let values: Vec<serde_json::Value> = serde_json::from_slice(content)
+        .map_err(|e| AppError::Internal(format!("Failed to parse camera data: {e}")))?;
+
+    let mut sources = Vec::with_capacity(values.len());
+    let mut skipped = 0usize;
+    for (index, value) in values.into_iter().enumerate() {
+        match serde_json::from_value::<CameraSource>(value) {
+            Ok(source) => sources.push(source),
+            Err(e) => {
+                skipped += 1;
+                warn!(index, error = %e, "Skipping unparseable camera entry");
+            }
+        }
+    }
+    Ok(ParsedCameraSources { sources, skipped })
+}
+
+fn corrupt_backup_path(persist_path: &Path) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let parent = match persist_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let base = persist_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("CameraSources.json");
+    let mut candidate = parent.join(format!("{base}.corrupt-{secs}"));
+    let mut n = 1u32;
+    while candidate.exists() && n < 10_000 {
+        candidate = parent.join(format!("{base}.corrupt-{secs}-{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// Rename an unreadable file to `CameraSources.json.corrupt-<unix_secs>` before load returns Err.
+fn quarantine_unreadable(persist_path: &Path) -> Result<(), AppError> {
+    let backup = corrupt_backup_path(persist_path);
+    std::fs::rename(persist_path, &backup).map_err(|e| {
+        AppError::Internal(format!("Failed to quarantine corrupt camera data: {e}"))
+    })?;
+    warn!(path = %backup.display(), "Quarantined unreadable CameraSources.json");
+    Ok(())
+}
+
+/// Keep a byte-for-byte copy when some entries were skipped. The canonical file stays,
+/// so a later save replaces only `CameraSources.json` and leaves this backup alone.
+fn backup_skipped_entries(persist_path: &Path, skipped: usize) -> Result<(), AppError> {
+    let backup = corrupt_backup_path(persist_path);
+    std::fs::copy(persist_path, &backup)
+        .map_err(|e| AppError::Internal(format!("Failed to back up camera data: {e}")))?;
+    warn!(
+        path = %backup.display(),
+        skipped,
+        "Backed up CameraSources.json after skipping unparseable entries"
+    );
+    Ok(())
 }
 
 pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
@@ -545,6 +636,35 @@ mod tests {
     }
 
     #[test]
+    fn save_leaves_no_temp_file_and_json_round_trips() {
+        let (mut manager, dir) = create_manager();
+        let source = create_test_source("Round Trip");
+        let id = source.id;
+        manager.add_camera(source).unwrap();
+
+        let mut updated = create_test_source("Round Trip Updated");
+        updated.id = id;
+        manager.update_camera(updated).unwrap();
+
+        let tmp = manager.persist_path.with_extension("json.tmp");
+        assert!(!tmp.exists(), "save left {}", tmp.display());
+
+        let saved = vec![manager.get_camera(&id).unwrap()];
+        let expected = serde_json::to_string_pretty(&saved).unwrap();
+        let on_disk = std::fs::read_to_string(&manager.persist_path).unwrap();
+        assert_eq!(on_disk, expected);
+
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert!(
+            !loaded.persist_path.with_extension("json.tmp").exists(),
+            "temp file present after reload"
+        );
+        let round_trip =
+            serde_json::to_string_pretty(&vec![loaded.get_camera(&id).unwrap()]).unwrap();
+        assert_eq!(round_trip, on_disk);
+    }
+
+    #[test]
     fn test_save_and_load_empty() {
         let dir = tempfile::tempdir().expect("Failed to create temp dir");
         let data_dir = dir.path().to_path_buf();
@@ -581,6 +701,138 @@ mod tests {
             assert_eq!(manager.camera_count(), 1);
             assert!(manager.get_camera(&id).is_some());
         }
+    }
+
+    fn corrupt_backups(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("read data dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| name.starts_with("CameraSources.json.corrupt-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn truncated_json_is_quarantined_and_load_returns_err() {
+        let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let data_dir = dir.path().to_path_buf();
+        let original = "[\n  {\n    \"id\": \"11111111-1111-1111-1111-111111111111\",\n    \"source_name\": \"Stage Left\"\n";
+        std::fs::write(data_dir.join("CameraSources.json"), original).unwrap();
+
+        let loaded = CameraManager::load(data_dir.clone());
+        assert!(loaded.is_err(), "truncated CameraSources.json must not load");
+
+        assert!(
+            !data_dir.join("CameraSources.json").exists(),
+            "unreadable CameraSources.json must be moved aside"
+        );
+        let backups = corrupt_backups(dir.path());
+        assert_eq!(backups.len(), 1, "expected one .corrupt-* backup");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn invalid_utf8_is_quarantined_and_load_returns_err() {
+        let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let data_dir = dir.path().to_path_buf();
+        // Torn write ending inside a multi-byte char.
+        let original: &[u8] = b"[{\"source_name\": \"C\xC3";
+        std::fs::write(data_dir.join("CameraSources.json"), original).unwrap();
+
+        assert!(CameraManager::load(data_dir.clone()).is_err());
+        assert!(!data_dir.join("CameraSources.json").exists());
+        let backups = corrupt_backups(dir.path());
+        assert_eq!(backups.len(), 1, "expected one .corrupt-* backup");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
+    }
+
+    #[test]
+    fn save_after_failed_load_leaves_corrupt_backup_untouched() {
+        let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let data_dir = dir.path().to_path_buf();
+        let original = "[\n  {\n    \"id\": \"22222222-2222-2222-2222-222222222222\",\n    \"source_name\": \"Stage Right\"\n";
+        std::fs::write(data_dir.join("CameraSources.json"), original).unwrap();
+
+        assert!(CameraManager::load(data_dir.clone()).is_err());
+        let backups = corrupt_backups(dir.path());
+        assert_eq!(backups.len(), 1);
+        let backup_bytes = std::fs::read(&backups[0]).unwrap();
+        assert_eq!(backup_bytes, original.as_bytes());
+
+        // lib.rs swaps in CameraManager::new on the same path, then a later save runs.
+        let mut manager = CameraManager::new(data_dir.clone());
+        manager.add_camera(create_test_source("Replacement")).unwrap();
+
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), backup_bytes);
+        let rewritten = std::fs::read_to_string(data_dir.join("CameraSources.json")).unwrap();
+        assert!(rewritten.contains("Replacement"));
+        assert!(!rewritten.contains("Stage Right"));
+    }
+
+    #[test]
+    fn one_bad_entry_loads_the_rest_and_backs_up_original() {
+        let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let data_dir = dir.path().to_path_buf();
+
+        let good_a = create_test_source("Alpha");
+        let good_b = create_test_source("Beta");
+        let id_a = good_a.id;
+        let id_b = good_b.id;
+        let mut broken = serde_json::to_value(create_test_source("Broken")).unwrap();
+        broken["control"]["protocol"] = serde_json::Value::String("NotARealProtocol".to_string());
+        let entries = vec![
+            serde_json::to_value(&good_a).unwrap(),
+            broken,
+            serde_json::to_value(&good_b).unwrap(),
+        ];
+        let original = serde_json::to_string_pretty(&entries).unwrap();
+        std::fs::write(data_dir.join("CameraSources.json"), &original).unwrap();
+
+        let mut manager = CameraManager::load(data_dir.clone()).expect("good entries should load");
+        assert_eq!(manager.camera_count(), 2);
+        assert_eq!(manager.get_camera(&id_a).unwrap().source_name, "Alpha");
+        assert_eq!(manager.get_camera(&id_b).unwrap().source_name, "Beta");
+        assert!(manager.get_cameras().iter().all(|cam| cam.source_name != "Broken"));
+
+        let backups = corrupt_backups(dir.path());
+        assert_eq!(backups.len(), 1, "skipped entry must leave a backup");
+        let backup_bytes = std::fs::read(&backups[0]).unwrap();
+        assert_eq!(backup_bytes, original.as_bytes());
+
+        manager.add_camera(create_test_source("After")).unwrap();
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), backup_bytes);
+        assert_eq!(manager.camera_count(), 3);
+    }
+
+    #[test]
+    fn valid_file_loads_without_backup() {
+        let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let data_dir = dir.path().to_path_buf();
+        let mut source = create_test_source("Keep Me");
+        source.status = CameraConnectionStatus::Streaming;
+        source.is_active = true;
+        let id = source.id;
+        {
+            let mut manager = CameraManager::load(data_dir.clone()).unwrap();
+            manager.add_camera(source).unwrap();
+        }
+        assert!(corrupt_backups(dir.path()).is_empty());
+
+        let manager = CameraManager::load(data_dir).unwrap();
+        assert!(corrupt_backups(dir.path()).is_empty());
+        assert_eq!(manager.camera_count(), 1);
+        let cam = manager.get_camera(&id).unwrap();
+        assert_eq!(cam.source_name, "Keep Me");
+        assert!(cam.is_active);
+        assert_eq!(manager.get_active_camera_id(), Some(id));
+        assert!(matches!(cam.status, CameraConnectionStatus::Disconnected));
     }
 
     // --- §8.4 reconnect loop (paused tokio time, mock probe) ---

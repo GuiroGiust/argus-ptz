@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useUiStore } from "../../stores/ui-store";
 import { useControllerStore } from "../../stores/controller-store";
 import { useTauri } from "../../hooks/use-tauri";
+import { getErrorMessage } from "../../lib/error-message";
 import { JoystickPreview } from "../ptz/joystick-preview";
 import { BezierCurveEditor } from "./bezier-curve-editor";
 import { AxisValueIndicator } from "./axis-value-indicator";
@@ -334,11 +335,18 @@ export function ControllerRemapDialog() {
     );
   }
 
+  // The dialog mounts only while open, so this listener is not re-bound when
+  // the byte mapper opens or becomes dirty. Read those flags through refs.
+  const showByteMapperRef = useRef(showByteMapper);
+  const byteMapperDirtyRef = useRef(byteMapperDirty);
+  showByteMapperRef.current = showByteMapper;
+  byteMapperDirtyRef.current = byteMapperDirty;
+
   useEffect(() => {
     if (!remapDialogOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (showByteMapper && byteMapperDirty && !window.confirm("Quit without saving")) return;
+        if (showByteMapperRef.current && byteMapperDirtyRef.current && !window.confirm("Quit without saving")) return;
         closeRemapDialog();
         setShowByteMapper(false);
         setShowWizard(false);
@@ -504,7 +512,7 @@ export function ControllerRemapDialog() {
       await refreshProfiles();
       setTimeout(() => setSaveMsg(null), 1500);
     } catch (err: unknown) {
-      setError(String(err));
+      setError(getErrorMessage(err));
     }
   }
 
@@ -556,7 +564,7 @@ export function ControllerRemapDialog() {
         await setActiveProfile(controllerId, cp.name);
       }
     } catch (err: unknown) {
-      setError(String(err));
+      setError(getErrorMessage(err));
     }
   }
 
@@ -649,69 +657,96 @@ export function ControllerRemapDialog() {
     [recordMode, recordHighlight, recordCombo, mappings, reverseButtonMap, buttonOptions],
   );
 
+  const handleRecordButtonRef = useRef(handleRecordButton);
+  handleRecordButtonRef.current = handleRecordButton;
+
   useEffect(() => {
     if (!remapDialogOpen || !recordMode) return;
 
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
-    listen<{ controller_id: string; button: string }>(
+    void listen<{ controller_id: string; button: string }>(
       EVENTS.CONTROLLER_BUTTON_PRESSED,
       (evt) => {
-        handleRecordButton(evt.payload.button);
+        if (cancelled) return;
+        handleRecordButtonRef.current(evt.payload.button);
       },
     ).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
       unlisten = fn;
     });
 
     return () => {
-      unlisten?.();
+      cancelled = true;
+      if (unlisten) {
+        unlisten();
+        unlisten = undefined;
+      }
     };
-  }, [remapDialogOpen, recordMode, handleRecordButton]);
+  }, [remapDialogOpen, recordMode]);
 
   // Last Button = full pressed chord; Command = last valid mapping (≤2 buttons).
+  const onButtonsChangedRef = useRef<(raw: string[]) => void>(() => {});
+  onButtonsChangedRef.current = (raw) => {
+    // Map any legacy bit labels → friendly UPPERCASE names.
+    const friendly = raw
+      .map(
+        (b) =>
+          reverseButtonMap.get(b) ??
+          reverseButtonMap.get(normalizeControlName(b)) ??
+          (buttonOptions.includes(normalizeControlName(b))
+            ? normalizeControlName(b)
+            : null),
+      )
+      .filter((b): b is string => !!b);
+
+    // Prefer vendor-resolved names; if backend already sent friendly names, use those.
+    const display =
+      friendly.length > 0
+        ? friendly
+        : raw.map(normalizeControlName).filter(Boolean);
+
+    setLastButton(formatPressedButtons(display) || "");
+
+    const resolved = resolveButtonCommand(display, mappings);
+    if (resolved) {
+      setCurrentCommand(`${resolved.action} (${resolved.chord})`);
+    } else if (display.length > 2) {
+      // Explicitly ignore 3+ (including dpad) for Command.
+      setCurrentCommand("");
+    } else {
+      setCurrentCommand("");
+    }
+  };
+
   useEffect(() => {
     if (!remapDialogOpen) return;
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
-    listen<{ controller_id: string; buttons: string[] }>(
+    void listen<{ controller_id: string; buttons: string[] }>(
       EVENTS.CONTROLLER_BUTTONS_CHANGED,
       (evt) => {
-        const raw = evt.payload.buttons ?? [];
-        // Map any legacy bit labels → friendly UPPERCASE names.
-        const friendly = raw
-          .map(
-            (b) =>
-              reverseButtonMap.get(b) ??
-              reverseButtonMap.get(normalizeControlName(b)) ??
-              (buttonOptions.includes(normalizeControlName(b))
-                ? normalizeControlName(b)
-                : null),
-          )
-          .filter((b): b is string => !!b);
-
-        // Prefer vendor-resolved names; if backend already sent friendly names, use those.
-        const display =
-          friendly.length > 0
-            ? friendly
-            : raw.map(normalizeControlName).filter(Boolean);
-
-        setLastButton(formatPressedButtons(display) || "");
-
-        const resolved = resolveButtonCommand(display, mappings);
-        if (resolved) {
-          setCurrentCommand(`${resolved.action} (${resolved.chord})`);
-        } else if (display.length > 2) {
-          // Explicitly ignore 3+ (including dpad) for Command.
-          setCurrentCommand("");
-        } else {
-          setCurrentCommand("");
-        }
+        if (cancelled) return;
+        onButtonsChangedRef.current(evt.payload.buttons ?? []);
       },
     ).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
       unlisten = fn;
     });
     return () => {
-      unlisten?.();
+      cancelled = true;
+      if (unlisten) {
+        unlisten();
+        unlisten = undefined;
+      }
     };
-  }, [remapDialogOpen, mappings, reverseButtonMap, buttonOptions]);
+  }, [remapDialogOpen]);
 
   async function loadVendorProfileForController(ctrlId: string): Promise<VendorProfile | null> {
     const parts = ctrlId.split(":");

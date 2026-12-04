@@ -17,7 +17,30 @@ function extractVidPid(controllerId: string): string {
   return controllerId;
 }
 
+/** Derived rests/axes/mappings are global. With no active controller, keep applying them. */
+function isDerivedStateTarget(controllerId: string): boolean {
+  const activeId = useControllerStore.getState().activeControllerId;
+  return !activeId || activeId === controllerId;
+}
+
+/** Latest hydrate per controller. A newer active-profile event, including clear, wins. */
+const hydrateGenerationByController = new Map<string, number>();
+
+function beginHydrate(controllerId: string): number {
+  const generation = (hydrateGenerationByController.get(controllerId) ?? 0) + 1;
+  hydrateGenerationByController.set(controllerId, generation);
+  return generation;
+}
+
+function isCurrentHydrate(controllerId: string, generation: number): boolean {
+  return (
+    hydrateGenerationByController.get(controllerId) === generation &&
+    isDerivedStateTarget(controllerId)
+  );
+}
+
 async function hydrateVendorAndSpeedAxes(controllerId: string, profileName: string | null) {
+  const generation = beginHydrate(controllerId);
   const { applyVendorProfileRests, setSpeedAxisNames, setButtonMappings } =
     useControllerStore.getState();
   if (!profileName) {
@@ -28,20 +51,24 @@ async function hydrateVendorAndSpeedAxes(controllerId: string, profileName: stri
   }
   try {
     const cp = await invoke<ControllerProfile>("load_controller_profile", { name: profileName });
+    if (!isCurrentHydrate(controllerId, generation)) return;
     setSpeedAxisNames({
       panTilt: cp.pan_tilt_speed_axis ?? "",
       zoom: cp.zoom_speed_axis ?? "",
     });
     setButtonMappings(cp.mappings ?? []);
   } catch {
+    if (!isCurrentHydrate(controllerId, generation)) return;
     setSpeedAxisNames({ panTilt: "", zoom: "" });
     setButtonMappings([]);
   }
   try {
     const vidPid = extractVidPid(controllerId);
     const vp = await invoke<VendorProfile>("load_vendor_profile", { vidPid });
+    if (!isCurrentHydrate(controllerId, generation)) return;
     applyVendorProfileRests(vp);
   } catch {
+    if (!isCurrentHydrate(controllerId, generation)) return;
     applyVendorProfileRests(null);
   }
 }
@@ -126,6 +153,8 @@ export function useControllerPoll() {
   // Backend auto-activate on connect/restart (and clear on disconnect).
   useTauriEvent<ActiveProfilePayload>("active-profile-changed", (payload) => {
     applyActiveProfileEvent(payload.controller_id, payload.profile_name);
+    const activeId = useControllerStore.getState().activeControllerId;
+    if (activeId && payload.controller_id !== activeId) return;
     void hydrateVendorAndSpeedAxes(payload.controller_id, payload.profile_name);
   });
 

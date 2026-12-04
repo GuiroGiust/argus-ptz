@@ -12,10 +12,7 @@ pub async fn get_obs_settings(state: State<'_, AppState>) -> CmdResult<ObsSettin
 }
 
 #[tauri::command]
-pub async fn set_obs_settings(
-    state: State<'_, AppState>,
-    settings: ObsSettings,
-) -> CmdResult<()> {
+pub async fn set_obs_settings(state: State<'_, AppState>, settings: ObsSettings) -> CmdResult<()> {
     state.obs_service.set_settings(settings).await;
     Ok(())
 }
@@ -26,7 +23,7 @@ pub async fn test_obs_connection(state: State<'_, AppState>) -> CmdResult<String
         .obs_service
         .test_connection()
         .await
-        .map_err(|e| e.to_dto())
+        .map_err(AppErrorDto::from)
 }
 
 #[tauri::command]
@@ -39,5 +36,5 @@ pub async fn obs_set_scene_for_camera(
         .obs_service
         .on_camera_selected(&camera_id, &camera_name)
         .await
-        .map_err(|e| e.to_dto())
+        .map_err(AppErrorDto::from)
 }

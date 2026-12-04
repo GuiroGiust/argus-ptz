@@ -39,26 +39,6 @@ pub const FRAME_MAGIC: &[u8; 4] = b"AFPk";
 pub const FRAME_WIRE_VERSION: u8 = 1;
 pub const FRAME_HEADER_FIXED: usize = 28; // through id_len
 
-/// Wire format for legacy base64 JSON path (kept for tests / optional fallback).
-// Spec §5 interim base64 DTO path (SPECIFICATION-TAURI.md "JPEG base64 over Tauri Channel DTO"); kept as fallback, not wired.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize)]
-pub struct FramePacketDto {
-    pub camera_id: String,
-    pub width: u32,
-    pub height: u32,
-    #[serde(serialize_with = "serialize_format_u8")]
-    pub format: PixelFormat,
-    pub timestamp_ms: u64,
-    pub data_b64: String,
-}
-
-// Spec §5 interim base64 DTO path (SPECIFICATION-TAURI.md "JPEG base64 over Tauri Channel DTO"); kept as fallback, not wired.
-#[allow(dead_code)]
-fn serialize_format_u8<S: serde::Serializer>(f: &PixelFormat, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_u8(*f as u8)
-}
-
 impl FramePacket {
     /// Pack for binary Channel (no base64).
     pub fn to_binary_wire(&self) -> Vec<u8> {
@@ -85,21 +65,6 @@ impl FramePacket {
         out.extend_from_slice(id_bytes);
         out.extend_from_slice(&self.data);
         out
-    }
-
-    /// Legacy base64 DTO (tests / debug only).
-    #[allow(dead_code)] // spec interim DTO path, see FramePacketDto
-    pub fn to_dto(&self) -> FramePacketDto {
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&self.data);
-        FramePacketDto {
-            camera_id: self.camera_id.clone(),
-            width: self.width,
-            height: self.height,
-            format: self.format,
-            timestamp_ms: self.timestamp_ms,
-            data_b64: b64,
-        }
     }
 }
 

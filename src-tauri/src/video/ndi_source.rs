@@ -13,9 +13,9 @@ use std::thread;
 #[cfg(windows)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use image::codecs::jpeg::JpegEncoder;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use image::{ExtendedColorType, ImageEncoder};
 
 use crate::models::{AppError, VideoSourceConfig};
@@ -228,7 +228,7 @@ fn capture_loop(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn bgra_to_jpeg(bgra: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
     let mut rgb = Vec::with_capacity((w * h * 3) as usize);
     for px in bgra.chunks_exact(4) {
@@ -243,7 +243,7 @@ fn bgra_to_jpeg(bgra: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, Str
     Ok(out)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn downscale_bgra(bgra: &[u8], w: u32, h: u32, max_w: u32) -> Option<(u32, u32, Vec<u8>)> {
     if w <= max_w {
         return None;
@@ -272,4 +272,107 @@ pub fn list_ndi_sources() -> Result<Vec<String>, AppError> {
 #[cfg(not(windows))]
 pub fn list_ndi_sources() -> Result<Vec<String>, AppError> {
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bgra_to_jpeg, downscale_bgra};
+    use image::codecs::jpeg::JpegDecoder;
+    use image::ImageDecoder;
+    use std::collections::HashSet;
+    use std::io::Cursor;
+
+    fn solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+        px.repeat((w * h) as usize)
+    }
+
+    #[test]
+    fn downscale_none_when_width_within_max() {
+        let bgra = solid(320, 180, [1, 2, 3, 255]);
+        assert!(downscale_bgra(&bgra, 320, 180, 320).is_none());
+        assert!(downscale_bgra(&bgra, 319, 180, 320).is_none());
+    }
+
+    #[test]
+    fn downscale_1280x720_is_320x180() {
+        let bgra = solid(1280, 720, [8, 16, 32, 255]);
+        let (nw, nh, out) = downscale_bgra(&bgra, 1280, 720, 320).expect("wider than max");
+        assert_eq!((nw, nh), (320, 180));
+        assert_eq!(out.len(), (320 * 180 * 4) as usize);
+        assert!(out.chunks_exact(4).all(|px| px == [8, 16, 32, 255]));
+    }
+
+    #[test]
+    fn downscale_1920x1440_is_320x240() {
+        let bgra = vec![0u8; (1920 * 1440 * 4) as usize];
+        let (nw, nh, out) = downscale_bgra(&bgra, 1920, 1440, 320).expect("wider than max");
+        assert_eq!((nw, nh), (320, 240));
+        assert_eq!(out.len(), (nw * nh * 4) as usize);
+    }
+
+    #[test]
+    fn downscale_4000x1_keeps_height_at_least_one() {
+        let bgra = solid(4000, 1, [9, 9, 9, 255]);
+        let (nw, nh, out) = downscale_bgra(&bgra, 4000, 1, 320).expect("wider than max");
+        assert_eq!(nw, 320);
+        assert!(nh >= 1);
+        assert_eq!(out.len(), (nw * nh * 4) as usize);
+    }
+
+    #[test]
+    fn downscale_copies_a_source_pixel() {
+        let w = 80u32;
+        let h = 45u32;
+        let max_w = 20u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut source = HashSet::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let id = y * w + x;
+                let px = id.to_le_bytes();
+                let i = (id * 4) as usize;
+                bgra[i..i + 4].copy_from_slice(&px);
+                source.insert(id);
+            }
+        }
+
+        let (nw, nh, out) = downscale_bgra(&bgra, w, h, max_w).expect("wider than max");
+        assert!(nw < w && nh >= 1);
+        let scale = max_w as f32 / w as f32;
+        for y in 0..nh {
+            let sy = ((y as f32 / scale) as u32).min(h - 1);
+            for x in 0..nw {
+                let sx = ((x as f32 / scale) as u32).min(w - 1);
+                let di = ((y * nw + x) * 4) as usize;
+                let copied = u32::from_le_bytes(out[di..di + 4].try_into().unwrap());
+                assert!(
+                    source.contains(&copied),
+                    "output pixel is not a source pixel"
+                );
+                assert_eq!(copied, sy * w + sx);
+            }
+        }
+    }
+
+    #[test]
+    fn bgra_to_jpeg_2x2_swaps_blue_and_red() {
+        // Flat 2×2 so 4:2:0 chroma has nothing to average across pixels.
+        let (b, g, r) = (20u8, 140u8, 230u8);
+        let bgra = solid(2, 2, [b, g, r, 255]);
+        let jpeg = bgra_to_jpeg(&bgra, 2, 2, 95).expect("encode");
+
+        let decoder = JpegDecoder::new(Cursor::new(jpeg)).expect("jpeg decoder");
+        assert_eq!(decoder.dimensions(), (2, 2));
+        assert_eq!(decoder.color_type(), image::ColorType::Rgb8);
+        let mut rgb = vec![0u8; decoder.total_bytes() as usize];
+        decoder.read_image(&mut rgb).expect("decode");
+        assert_eq!(rgb.len(), 2 * 2 * 3);
+
+        const TOLERANCE: i16 = 3;
+        for px in rgb.chunks_exact(3) {
+            assert!((px[0] as i16 - r as i16).abs() <= TOLERANCE, "R {}", px[0]);
+            assert!((px[1] as i16 - g as i16).abs() <= TOLERANCE, "G {}", px[1]);
+            assert!((px[2] as i16 - b as i16).abs() <= TOLERANCE, "B {}", px[2]);
+        }
+    }
 }

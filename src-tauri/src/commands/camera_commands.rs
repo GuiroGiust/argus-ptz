@@ -1,17 +1,13 @@
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
+use crate::models::PtzPose;
 use crate::models::{
     AppError, AppErrorDto, CameraConnectionStatus, CameraPreset, CameraProtocol, CameraSource,
     ControlConnectionSettings, UvcSettings,
 };
 use crate::state::AppState;
-use crate::models::PtzPose;
 use crate::transports::traits::CameraTransport;
-
-fn to_dto(e: AppError) -> AppErrorDto {
-    e.to_dto()
-}
 
 type CmdResult<T> = Result<T, AppErrorDto>;
 
@@ -42,6 +38,89 @@ mod protocol_tests {
         assert_eq!(normalize_video_protocol("Ndi"), "Ndi");
         assert_eq!(normalize_video_protocol("NDI"), "Ndi");
     }
+
+    #[test]
+    fn normalizes_usb_webcam_rtmp_none_and_unknown() {
+        assert_eq!(normalize_video_protocol(" usb "), "Uvc");
+        assert_eq!(normalize_video_protocol("USB"), "Uvc");
+        assert_eq!(normalize_video_protocol("WEBCAM"), "Uvc");
+        assert_eq!(normalize_video_protocol(" Webcam "), "Uvc");
+        assert_eq!(normalize_video_protocol("rtmp"), "Rtmp");
+        assert_eq!(normalize_video_protocol(" RTMP "), "Rtmp");
+        assert_eq!(normalize_video_protocol("none"), "None");
+        assert_eq!(normalize_video_protocol("NONE"), "None");
+        // Unknown tokens keep their trimmed spelling.
+        assert_eq!(normalize_video_protocol("Foo"), "Foo");
+        assert_eq!(normalize_video_protocol("  Foo  "), "Foo");
+    }
+
+    #[test]
+    fn whitespace_only_collapses_to_uvc() {
+        assert_eq!(normalize_video_protocol("   "), "Uvc");
+        assert_eq!(normalize_video_protocol("\t"), "Uvc");
+        assert_eq!(normalize_video_protocol(" \n "), "Uvc");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_control_settings;
+    use crate::models::{CameraProtocol, ControlConnectionSettings};
+
+    fn sample(protocol: CameraProtocol, port: u16) -> ControlConnectionSettings {
+        ControlConnectionSettings {
+            protocol,
+            ip_address: "10.1.2.3".into(),
+            port,
+            serial_port: "COM4".into(),
+            default_pan_tilt_speed: 0.42,
+            default_zoom_speed: 0.77,
+            uvc_device_name: "Face Cam".into(),
+            uvc_device_index: 3,
+        }
+    }
+
+    fn assert_only_port_may_change(input: &ControlConnectionSettings, port: u16) {
+        let out = resolve_control_settings(input);
+        assert_eq!(out.protocol, input.protocol);
+        assert_eq!(out.ip_address, input.ip_address);
+        assert_eq!(out.serial_port, input.serial_port);
+        assert_eq!(
+            out.default_pan_tilt_speed.to_bits(),
+            input.default_pan_tilt_speed.to_bits()
+        );
+        assert_eq!(
+            out.default_zoom_speed.to_bits(),
+            input.default_zoom_speed.to_bits()
+        );
+        assert_eq!(out.uvc_device_name, input.uvc_device_name);
+        assert_eq!(out.uvc_device_index, input.uvc_device_index);
+        assert_eq!(out.port, port);
+    }
+
+    #[test]
+    fn port_zero_visca_udp_defaults_to_52381() {
+        assert_only_port_may_change(&sample(CameraProtocol::ViscaUdp, 0), 52381);
+    }
+
+    #[test]
+    fn port_zero_obsbot_osc_defaults_to_16284() {
+        assert_only_port_may_change(&sample(CameraProtocol::ObsbotOsc, 0), 16284);
+    }
+
+    #[test]
+    fn port_zero_uvc_and_none_stay_zero() {
+        assert_only_port_may_change(&sample(CameraProtocol::Uvc, 0), 0);
+        assert_only_port_may_change(&sample(CameraProtocol::None, 0), 0);
+    }
+
+    #[test]
+    fn nonzero_port_is_kept() {
+        assert_only_port_may_change(&sample(CameraProtocol::ViscaUdp, 1259), 1259);
+        assert_only_port_may_change(&sample(CameraProtocol::ObsbotOsc, 9000), 9000);
+        assert_only_port_may_change(&sample(CameraProtocol::Uvc, 1), 1);
+        assert_only_port_may_change(&sample(CameraProtocol::None, 80), 80);
+    }
 }
 
 #[tauri::command]
@@ -49,7 +128,7 @@ pub async fn get_cameras(state: State<'_, AppState>) -> CmdResult<Vec<CameraSour
     let mgr = state
         .camera_manager
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
     // Legacy configs may still say "UVC"; surface canonical form to the UI.
     Ok(mgr
         .get_cameras()
@@ -63,15 +142,15 @@ pub async fn get_cameras(state: State<'_, AppState>) -> CmdResult<Vec<CameraSour
 
 #[tauri::command]
 pub async fn get_camera(state: State<'_, AppState>, id: String) -> CmdResult<CameraSource> {
-    let uuid =
-        Uuid::parse_str(&id).map_err(|_| AppError::Internal(format!("Invalid UUID: {id}")).to_dto())?;
+    let uuid = Uuid::parse_str(&id)
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
     let mgr = state
         .camera_manager
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
     mgr.get_camera(&uuid)
         .cloned()
-        .ok_or_else(|| AppError::CameraNotFound(id).to_dto())
+        .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(id)))
 }
 
 #[tauri::command]
@@ -118,9 +197,9 @@ pub async fn add_camera(
     let mut mgr = state
         .camera_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
-    mgr.add_camera(source.clone()).map_err(to_dto)?;
+    mgr.add_camera(source.clone()).map_err(AppErrorDto::from)?;
     drop(mgr);
 
     let _ = app.emit(crate::events::CAMERA_ADDED, &source);
@@ -129,9 +208,11 @@ pub async fn add_camera(
 }
 
 /// Config-dialog save. The dialog sends its open-time snapshot, so it must never own
-/// `preset_offset` or `presets` (New Center / Reset / preset Save may have changed them
-/// while it was open). Those two are taken from the stored camera; every other field
-/// saves from the payload as before. Unknown id -> CameraNotFound, as before.
+/// `preset_offset`, `presets`, `status`, or `is_active` (New Center / Reset / preset
+/// Save, the reconnect loop, and controller Select/Next may have changed them while it
+/// was open). Offset, presets, and status come from the stored camera. `is_active` is
+/// whether this id is the live active camera. Every other field saves from the payload.
+/// Unknown id -> CameraNotFound, as before.
 pub(crate) fn apply_dialog_update(
     mgr: &mut crate::services::CameraManager,
     mut source: CameraSource,
@@ -140,7 +221,9 @@ pub(crate) fn apply_dialog_update(
     if let Some(stored) = mgr.get_camera(&source.id) {
         source.preset_offset = stored.preset_offset;
         source.presets = stored.presets.clone();
+        source.status = stored.status.clone();
     }
+    source.is_active = mgr.get_active_camera_id() == Some(source.id);
     mgr.update_camera(source.clone())?;
     Ok(source)
 }
@@ -154,8 +237,8 @@ pub async fn update_camera(
     let mut mgr = state
         .camera_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-    let saved = apply_dialog_update(&mut mgr, source).map_err(to_dto)?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    let saved = apply_dialog_update(&mut mgr, source).map_err(AppErrorDto::from)?;
     let _ = app.emit(crate::events::CAMERA_UPDATED, &saved);
     Ok(())
 }
@@ -166,15 +249,15 @@ pub async fn remove_camera(
     state: State<'_, AppState>,
     id: String,
 ) -> CmdResult<()> {
-    let uuid =
-        Uuid::parse_str(&id).map_err(|_| AppError::Internal(format!("Invalid UUID: {id}")).to_dto())?;
+    let uuid = Uuid::parse_str(&id)
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
     let mut mgr = state
         .camera_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
-    mgr.remove_camera(&uuid).map_err(to_dto)?;
+    mgr.remove_camera(&uuid).map_err(AppErrorDto::from)?;
 
     let _ = app.emit(crate::events::CAMERA_REMOVED, &id);
     Ok(())
@@ -186,15 +269,15 @@ pub async fn select_active_camera(
     state: State<'_, AppState>,
     id: String,
 ) -> CmdResult<()> {
-    let uuid =
-        Uuid::parse_str(&id).map_err(|_| AppError::Internal(format!("Invalid UUID: {id}")).to_dto())?;
+    let uuid = Uuid::parse_str(&id)
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
     let camera_name = {
         let mut mgr = state
             .camera_manager
             .write()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-        mgr.set_active_camera(uuid).map_err(to_dto)?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        mgr.set_active_camera(uuid).map_err(AppErrorDto::from)?;
         mgr.get_camera(&uuid)
             .map(|c| c.source_name.clone())
             .unwrap_or_default()
@@ -219,7 +302,7 @@ pub async fn get_active_camera(state: State<'_, AppState>) -> CmdResult<Option<C
     let mgr = state
         .camera_manager
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
     Ok(mgr.get_active_camera().cloned())
 }
 
@@ -421,27 +504,24 @@ pub async fn connect_camera(
     state: State<'_, AppState>,
     id: String,
 ) -> CmdResult<()> {
-    let uuid =
-        Uuid::parse_str(&id).map_err(|_| AppError::Internal(format!("Invalid UUID: {id}")).to_dto())?;
+    let uuid = Uuid::parse_str(&id)
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
     // Snapshot control settings (+ UVC identity) and whether video is already streaming.
     let (control, was_streaming, already_ready) = {
         let mgr = state
             .camera_manager
             .read()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         let camera = mgr
             .get_camera(&uuid)
-            .ok_or_else(|| AppError::CameraNotFound(id.clone()).to_dto())?;
+            .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(id.clone())))?;
         let streaming = matches!(camera.status, CameraConnectionStatus::Streaming);
         let ready = matches!(
             camera.status,
             CameraConnectionStatus::Connected | CameraConnectionStatus::Streaming
         );
-        let control = camera
-            .control
-            .clone()
-            .with_uvc_identity(&camera.uvc);
+        let control = camera.control.clone().with_uvc_identity(&camera.uvc);
         (control, streaming, ready)
     };
 
@@ -449,7 +529,11 @@ pub async fn connect_camera(
     // when CameraGrid remounts and re-fetches cameras).
     // Still re-emit status so FE optimistic "Connecting" cannot get stuck.
     if already_ready {
-        let status_str = if was_streaming { "Streaming" } else { "Connected" };
+        let status_str = if was_streaming {
+            "Streaming"
+        } else {
+            "Connected"
+        };
         state.reconnect_gate.set_auto_reconnect(uuid, true);
         emit_camera_status(&app, &id, status_str);
         tracing::debug!(id = %id, %status_str, "connect_camera: already ready — re-emit, skip probe");
@@ -459,14 +543,16 @@ pub async fn connect_camera(
     // Single-flight with the §8.4 reconnect loop: one connect/probe per camera at a time.
     let Some(_flight) = state.reconnect_gate.try_begin(uuid) else {
         tracing::debug!(id = %id, "connect_camera: connect/probe already in flight");
-        return Err(AppError::Internal("Connect already in progress".into()).to_dto());
+        return Err(AppErrorDto::from(AppError::Internal(
+            "Connect already in progress".into(),
+        )));
     };
 
     {
         let mut mgr = state
             .camera_manager
             .write()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         mgr.mark_control_connecting(&uuid);
     }
     emit_camera_status(&app, &id, "Connecting");
@@ -477,7 +563,7 @@ pub async fn connect_camera(
             let mut mgr = state
                 .camera_manager
                 .write()
-                .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+                .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
             mgr.mark_control_connected(&uuid)
         };
         state.reconnect_gate.set_auto_reconnect(uuid, true);
@@ -495,7 +581,7 @@ pub async fn connect_camera(
                 let mut mgr = state
                     .camera_manager
                     .write()
-                    .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+                    .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
                 mgr.mark_control_connected(&uuid)
             };
             state.reconnect_gate.set_auto_reconnect(uuid, true);
@@ -510,12 +596,12 @@ pub async fn connect_camera(
                 let mut mgr = state
                     .camera_manager
                     .write()
-                    .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+                    .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
                 mgr.update_camera_status(&uuid, CameraConnectionStatus::Error);
             }
             emit_camera_status(&app, &id, "Error");
             tracing::warn!(id = %id, error = %e, "connect_camera: probe failed");
-            Err(e.to_dto())
+            Err(AppErrorDto::from(e))
         }
     }
 }
@@ -526,17 +612,19 @@ pub async fn disconnect_camera(
     state: State<'_, AppState>,
     id: String,
 ) -> CmdResult<()> {
-    let uuid =
-        Uuid::parse_str(&id).map_err(|_| AppError::Internal(format!("Invalid UUID: {id}")).to_dto())?;
+    let uuid = Uuid::parse_str(&id)
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
     // Stop any live video session so the grid cannot keep streaming after disconnect.
     {
         let mut vm = state
             .video_manager
             .write()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         if let Some(mut session) = vm.remove(&id) {
-            session.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            session
+                .cancel
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = session.source.stop();
         }
     }
@@ -544,10 +632,10 @@ pub async fn disconnect_camera(
     let mut mgr = state
         .camera_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     if mgr.get_camera(&uuid).is_none() {
-        return Err(AppError::CameraNotFound(id).to_dto());
+        return Err(AppErrorDto::from(AppError::CameraNotFound(id)));
     }
 
     // User Disconnect: never auto-reconnect (cleared under the manager write lock so an
@@ -605,77 +693,10 @@ pub async fn save_preset(
     app: AppHandle,
     state: State<'_, AppState>,
     camera_id: String,
-    mut preset: CameraPreset,
+    preset: CameraPreset,
 ) -> CmdResult<()> {
-    let uuid = Uuid::parse_str(&camera_id)
-        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
-
-    // Frontend may send nil UUID for new presets — assign a real id before persist.
-    if preset.id.is_nil() {
-        preset.id = Uuid::new_v4();
-    }
-    if preset.name.trim().is_empty() {
-        preset.name = format!("Preset {}", preset.number);
-    }
-
-    // Prefer a live hardware readback (VISCA inquiry, UVC GET_CUR); else software pose.
-    let live = capture_live_pose(&state, &uuid).await;
-    let captured_live = live.is_some();
-    if let Some(pose) = live {
-        (preset.pan, preset.tilt, preset.zoom) =
-            crate::commands::preset_commands::stored_from_pose(&state, &uuid, &camera_id, pose)?;
-        tracing::info!(
-            camera = %camera_id,
-            pan = pose.pan,
-            tilt = pose.tilt,
-            zoom = pose.zoom,
-            "save_preset: live pose readback"
-        );
-    }
-
-    if !captured_live {
-        if let Some(pose) = state.get_last_pose(&uuid) {
-            (preset.pan, preset.tilt, preset.zoom) =
-                crate::commands::preset_commands::stored_from_pose(&state, &uuid, &camera_id, pose)?;
-            tracing::info!(
-                camera = %camera_id,
-                pan = pose.pan,
-                tilt = pose.tilt,
-                zoom = pose.zoom,
-                "save_preset: captured last software PTZ pose"
-            );
-        } else if preset.pan.abs() < 1e-9 && preset.tilt.abs() < 1e-9 && preset.zoom.abs() < 1e-9 {
-            tracing::warn!(
-                camera = %camera_id,
-                "save_preset: no tracked pose yet — move the camera first, then save"
-            );
-        }
-    }
-
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-
-    let mut camera = mgr
-        .get_camera(&uuid)
-        .cloned()
-        .ok_or_else(|| AppError::CameraNotFound(camera_id.clone()).to_dto())?;
-
-    if let Some(existing) = camera.presets.iter_mut().find(|p| p.number == preset.number) {
-        // Keep existing id on overwrite unless client sent a non-nil id.
-        if preset.id.is_nil() {
-            preset.id = existing.id;
-        }
-        *existing = preset.clone();
-    } else {
-        camera.presets.push(preset.clone());
-        camera.presets.sort_by_key(|p| p.number);
-    }
-
-    mgr.update_camera(camera.clone()).map_err(to_dto)?;
-    drop(mgr);
-
+    let (camera, preset) =
+        crate::commands::preset_commands::save_preset_core(&state, &camera_id, preset).await?;
     let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
     let _ = app.emit(
         "preset-saved",
@@ -695,25 +716,28 @@ pub async fn delete_preset(
     preset_number: u32,
 ) -> CmdResult<()> {
     let uuid = Uuid::parse_str(&camera_id)
-        .map_err(|_| AppError::Internal(format!("Invalid UUID: {camera_id}")).to_dto())?;
+        .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
 
     let mut mgr = state
         .camera_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     let mut camera = mgr
         .get_camera(&uuid)
         .cloned()
-        .ok_or_else(|| AppError::CameraNotFound(camera_id.clone()).to_dto())?;
+        .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(camera_id.clone())))?;
 
     camera.presets.retain(|p| p.number != preset_number);
-    mgr.update_camera(camera).map_err(to_dto)?;
+    mgr.update_camera(camera).map_err(AppErrorDto::from)?;
 
-    let _ = app.emit("preset-deleted", &serde_json::json!({
-        "camera_id": camera_id,
-        "preset_number": preset_number,
-    }));
+    let _ = app.emit(
+        "preset-deleted",
+        &serde_json::json!({
+            "camera_id": camera_id,
+            "preset_number": preset_number,
+        }),
+    );
     Ok(())
 }
 
@@ -728,7 +752,7 @@ pub async fn test_control_connection(
 ) -> CmdResult<String> {
     probe_control_connection_with_uvc(&settings, uvc.as_ref())
         .await
-        .map_err(|e| e.to_dto())
+        .map_err(AppErrorDto::from)
 }
 
 #[cfg(test)]
@@ -787,7 +811,12 @@ mod live_pose_tests {
             ..Default::default()
         };
         let uuid = cam.id;
-        state.camera_manager.write().unwrap().add_camera(cam).unwrap();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .add_camera(cam)
+            .unwrap();
 
         let readback = (0.25, -0.5, 0.75);
         state.transport_registry.write().unwrap().register(
@@ -823,15 +852,27 @@ mod live_pose_tests {
             ..Default::default()
         };
         let uuid = cam.id;
-        state.camera_manager.write().unwrap().add_camera(cam).unwrap();
-        state.set_last_pose(uuid, PtzPose { pan: -0.31, tilt: -0.30, zoom: 0.0 });
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .add_camera(cam)
+            .unwrap();
+        state.set_last_pose(
+            uuid,
+            PtzPose {
+                pan: -0.31,
+                tilt: -0.30,
+                zoom: 0.0,
+            },
+        );
         let live = (-0.46, -0.45, 0.0);
         state.transport_registry.write().unwrap().register(
             CameraProtocol::Uvc,
             Arc::new(move |_s| {
-                Box::pin(async move {
-                    Ok(Box::new(PosedTransport(live)) as Box<dyn CameraTransport>)
-                })
+                Box::pin(
+                    async move { Ok(Box::new(PosedTransport(live)) as Box<dyn CameraTransport>) },
+                )
             }),
         );
 
@@ -865,14 +906,21 @@ mod live_pose_tests {
             mgr.add_camera(cam).unwrap();
             mgr.set_active_camera(uuid).unwrap();
         }
-        state.set_last_pose(uuid, PtzPose { pan: -0.31, tilt: -0.30, zoom: 0.0 });
+        state.set_last_pose(
+            uuid,
+            PtzPose {
+                pan: -0.31,
+                tilt: -0.30,
+                zoom: 0.0,
+            },
+        );
         let live = (-0.46, -0.45, 0.0);
         state.transport_registry.write().unwrap().register(
             CameraProtocol::Uvc,
             Arc::new(move |_s| {
-                Box::pin(async move {
-                    Ok(Box::new(PosedTransport(live)) as Box<dyn CameraTransport>)
-                })
+                Box::pin(
+                    async move { Ok(Box::new(PosedTransport(live)) as Box<dyn CameraTransport>) },
+                )
             }),
         );
 
@@ -880,8 +928,15 @@ mod live_pose_tests {
             .await
             .unwrap();
         let mgr = state.camera_manager.read().unwrap();
-        let p = mgr.get_camera(&uuid).unwrap().presets.iter().find(|p| p.number == 3).unwrap();
-        let want = crate::services::preset_math::preset_from_pose(-0.46, -0.45, 0.0, (0.10, -0.05, 0.0));
+        let p = mgr
+            .get_camera(&uuid)
+            .unwrap()
+            .presets
+            .iter()
+            .find(|p| p.number == 3)
+            .unwrap();
+        let want =
+            crate::services::preset_math::preset_from_pose(-0.46, -0.45, 0.0, (0.10, -0.05, 0.0));
         assert_eq!((p.pan, p.tilt, p.zoom), want);
     }
 
@@ -959,6 +1014,104 @@ mod dialog_update_tests {
         assert_eq!(got.preset_offset, (0.1, -0.2, 0.3));
         assert_eq!(got.presets.len(), 1);
         assert_eq!(got.presets[0].name, "P1");
+    }
+
+    #[test]
+    fn dialog_save_keeps_stored_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+
+        let stored = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "Live".into(),
+            status: CameraConnectionStatus::Streaming,
+            ..Default::default()
+        };
+        mgr.add_camera(stored.clone()).unwrap();
+
+        let payload = CameraSource {
+            source_name: "Renamed".into(),
+            status: CameraConnectionStatus::Disconnected,
+            ..stored.clone()
+        };
+
+        let saved = apply_dialog_update(&mut mgr, payload).unwrap();
+        assert!(matches!(saved.status, CameraConnectionStatus::Streaming));
+        assert_eq!(saved.source_name, "Renamed");
+        let got = mgr.get_camera(&stored.id).unwrap();
+        assert!(matches!(got.status, CameraConnectionStatus::Streaming));
+        assert_eq!(got.source_name, "Renamed");
+
+        // load() forces Disconnected, so read the file the save just wrote.
+        let raw = std::fs::read_to_string(dir.path().join("CameraSources.json")).unwrap();
+        let on_disk: Vec<CameraSource> = serde_json::from_str(&raw).unwrap();
+        let disk = on_disk.iter().find(|c| c.id == stored.id).unwrap();
+        assert!(matches!(disk.status, CameraConnectionStatus::Streaming));
+    }
+
+    #[test]
+    fn dialog_save_does_not_activate_camera_that_is_not_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+
+        let a = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "A".into(),
+            ..Default::default()
+        };
+        let b = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "B".into(),
+            ..Default::default()
+        };
+        mgr.add_camera(a.clone()).unwrap();
+        mgr.add_camera(b.clone()).unwrap();
+        mgr.set_active_camera(b.id).unwrap();
+
+        let payload = CameraSource {
+            is_active: true,
+            ..a.clone()
+        };
+        let saved = apply_dialog_update(&mut mgr, payload).unwrap();
+        assert!(!saved.is_active);
+        assert!(!mgr.get_camera(&a.id).unwrap().is_active);
+        assert!(mgr.get_camera(&b.id).unwrap().is_active);
+        assert_eq!(mgr.get_active_camera_id(), Some(b.id));
+
+        let reloaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert!(!reloaded.get_camera(&a.id).unwrap().is_active);
+        assert!(reloaded.get_camera(&b.id).unwrap().is_active);
+        assert_eq!(reloaded.get_active_camera_id(), Some(b.id));
+    }
+
+    #[test]
+    fn dialog_save_keeps_the_live_camera_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+
+        let a = CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "A".into(),
+            is_active: true,
+            ..Default::default()
+        };
+        mgr.add_camera(a.clone()).unwrap();
+        mgr.set_active_camera(a.id).unwrap();
+
+        let payload = CameraSource {
+            is_active: false,
+            source_name: "A renamed".into(),
+            ..a
+        };
+        let saved = apply_dialog_update(&mut mgr, payload).unwrap();
+        assert!(saved.is_active);
+        assert_eq!(saved.source_name, "A renamed");
+        assert!(mgr.get_camera(&saved.id).unwrap().is_active);
+        assert_eq!(mgr.get_active_camera_id(), Some(saved.id));
+
+        let reloaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert!(reloaded.get_camera(&saved.id).unwrap().is_active);
+        assert_eq!(reloaded.get_active_camera_id(), Some(saved.id));
     }
 
     #[test]

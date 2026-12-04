@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useTauri } from "../../hooks/use-tauri";
 import { useTauriEvent } from "../../hooks/use-tauri-event";
@@ -30,6 +30,7 @@ export function LatencyDashboard() {
 
   const [enabled, setEnabled] = useState(false);
   const [history, setHistory] = useState<number[]>([]);
+  const historyCameraIdRef = useRef<string | null>(null);
   const [stats, setStats] = useState({ min: 0, max: 0, avg: 0, last: null as number | null });
   const [message, setMessage] = useState("Idle");
   const [error, setError] = useState<string | null>(null);
@@ -41,6 +42,13 @@ export function LatencyDashboard() {
   }, [isLatencyMonitorRunning]);
 
   useTauriEvent<LatencySample>(EVENTS.LATENCY_SAMPLE, (s) => {
+    const activeId = useCameraStore.getState().activeCameraId;
+    if (activeId == null || s.camera_id !== activeId) return;
+
+    const previousId = historyCameraIdRef.current;
+    const cameraChanged = previousId !== null && previousId !== s.camera_id;
+    historyCameraIdRef.current = s.camera_id;
+
     setMessage(s.message);
     setStats({
       min: s.min_ms,
@@ -50,9 +58,12 @@ export function LatencyDashboard() {
     });
     if (s.rtt_ms != null && s.ok) {
       setHistory((h) => {
-        const next = [...h, s.rtt_ms as number];
+        const base = cameraChanged ? [] : h;
+        const next = [...base, s.rtt_ms as number];
         return next.length > HISTORY_MAX ? next.slice(-HISTORY_MAX) : next;
       });
+    } else if (cameraChanged) {
+      setHistory([]);
     }
   });
 
@@ -62,6 +73,7 @@ export function LatencyDashboard() {
       const next = await toggleLatencyMonitor(!enabled);
       setEnabled(next);
       if (!next) {
+        historyCameraIdRef.current = null;
         setHistory([]);
         setMessage("Stopped");
       }
@@ -141,7 +153,7 @@ export function LatencyDashboard() {
           strokeOpacity={0.5}
           strokeDasharray="4 3"
         />
-        {history.length > 1 && (
+        {history.length >= 1 && (
           <polyline fill="none" stroke="#e27500" strokeWidth={2} points={points} />
         )}
       </svg>

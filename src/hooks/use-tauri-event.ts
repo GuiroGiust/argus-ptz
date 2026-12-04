@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 type EventCallback<T> = (payload: T) => void;
@@ -8,19 +8,30 @@ export function useTauriEvent<T>(
   handler: EventCallback<T>,
   deps: unknown[] = [],
 ): void {
+  const handlerRef = useRef(handler);
+  handlerRef.current = handler;
+
   useEffect(() => {
-    let unlisten: UnlistenFn;
+    let cancelled = false;
+    let unlisten: UnlistenFn | undefined;
 
-    const setup = async () => {
-      unlisten = await listen<T>(event, (e) => {
-        handler(e.payload);
-      });
-    };
-
-    setup();
+    void listen<T>(event, (e) => {
+      if (cancelled) return;
+      handlerRef.current(e.payload);
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+    });
 
     return () => {
-      if (unlisten) unlisten();
+      cancelled = true;
+      if (unlisten) {
+        unlisten();
+        unlisten = undefined;
+      }
     };
   }, [event, ...deps]);
 }

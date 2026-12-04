@@ -1,4 +1,4 @@
-use tauri::State;
+use tauri::{Emitter, State};
 use uuid::Uuid;
 
 use crate::models::{AppError, AppErrorDto, CameraProtocol, CameraSource, PtzPose};
@@ -11,23 +11,31 @@ type CmdResult<T> = Result<T, AppErrorDto>;
 /// Does **not** require Connected status — active camera + valid control is enough.
 async fn create_transport_for_active_camera(
     state: &State<'_, AppState>,
-) -> Result<(Box<dyn crate::transports::CameraTransport>, String, uuid::Uuid), AppErrorDto> {
+) -> Result<
+    (
+        Box<dyn crate::transports::CameraTransport>,
+        String,
+        uuid::Uuid,
+    ),
+    AppErrorDto,
+> {
     let (control, name, camera_id) = {
         let mgr = state
             .camera_manager
             .read()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         let camera = mgr
             .get_active_camera()
             .cloned()
-            .ok_or_else(|| AppError::NoActiveCamera.to_dto())?;
+            .ok_or_else(|| AppErrorDto::from(AppError::NoActiveCamera))?;
         let control = camera.control.clone().with_uvc_identity(&camera.uvc);
         (control, camera.source_name, camera.id)
     };
 
     if matches!(control.protocol, CameraProtocol::None) {
-        return Err(AppError::Internal("No control configured for active camera".to_string())
-            .to_dto());
+        return Err(AppErrorDto::from(AppError::Internal(
+            "No control configured for active camera".to_string(),
+        )));
     }
 
     // Apply default ports when form left port at 0 (same as connect probe).
@@ -44,24 +52,21 @@ async fn create_transport_for_active_camera(
         CameraProtocol::ViscaUdp | CameraProtocol::ObsbotOsc
             if control.ip_address.trim().is_empty() =>
         {
-            return Err(AppError::Internal(format!(
+            return Err(AppErrorDto::from(AppError::Internal(format!(
                 "Camera '{name}' has no control IP address"
-            ))
-            .to_dto());
+            ))));
         }
         CameraProtocol::Ndi
             if control.ip_address.trim().is_empty() && control.serial_port.trim().is_empty() =>
         {
-            return Err(AppError::Internal(format!(
+            return Err(AppErrorDto::from(AppError::Internal(format!(
                 "Camera '{name}' has no NDI source name for control"
-            ))
-            .to_dto());
+            ))));
         }
         CameraProtocol::ViscaSerial if control.serial_port.trim().is_empty() => {
-            return Err(AppError::Internal(format!(
+            return Err(AppErrorDto::from(AppError::Internal(format!(
                 "Camera '{name}' has no serial port configured"
-            ))
-            .to_dto());
+            ))));
         }
         CameraProtocol::Uvc
             if control.uvc_device_name.trim().is_empty() && control.uvc_device_index == 0 =>
@@ -75,19 +80,18 @@ async fn create_transport_for_active_camera(
         let registry = state
             .transport_registry
             .read()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
-        registry
-            .get_factory(&control.protocol)
-            .ok_or_else(|| AppError::ProtocolNotSupported(control.protocol.clone()).to_dto())?
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        registry.get_factory(&control.protocol).ok_or_else(|| {
+            AppErrorDto::from(AppError::ProtocolNotSupported(control.protocol.clone()))
+        })?
     };
 
-    let transport = factory(control)
-        .await
-        .map_err(|e| AppError::TransportError {
+    let transport = factory(control).await.map_err(|e| {
+        AppErrorDto::from(AppError::TransportError {
             camera: name.clone(),
             message: e.to_string(),
-        }
-        .to_dto())?;
+        })
+    })?;
 
     // Continue OBSBOT (and similar) software pose from last known for this camera.
     state.seed_transport_pose(&camera_id, transport.as_ref());
@@ -103,14 +107,14 @@ pub async fn get_last_ptz_pose(
 ) -> CmdResult<Option<PtzPose>> {
     let id = if let Some(raw) = camera_id.filter(|s| !s.trim().is_empty()) {
         Uuid::parse_str(&raw)
-            .map_err(|_| AppError::Internal(format!("Invalid UUID: {raw}")).to_dto())?
+            .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {raw}"))))?
     } else {
         let mgr = state
             .camera_manager
             .read()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         mgr.get_active_camera_id()
-            .ok_or_else(|| AppError::NoActiveCamera.to_dto())?
+            .ok_or_else(|| AppErrorDto::from(AppError::NoActiveCamera))?
     };
     Ok(state.get_last_pose(&id))
 }
@@ -178,10 +182,22 @@ pub async fn clear_manual_ptz_axes(state: State<'_, AppState>) -> CmdResult<()> 
     Ok(())
 }
 
+/// Clamp `requested` into `0.05..=1.0` and store it when that differs from `slot`.
+/// `Some(clamped)` is the value written; `None` means the stored scale is unchanged.
+fn apply_ui_ptz_speed_scale(slot: &mut f64, requested: f64) -> Option<f64> {
+    let next = requested.clamp(0.05, 1.0);
+    if next == *slot {
+        return None;
+    }
+    *slot = next;
+    Some(next)
+}
+
 /// One-shot PTZ (rarely needed). Prefer `set_manual_ptz_axes` for continuous drag.
 /// Still used as a fallback when the control loop is not running.
 #[tauri::command]
 pub async fn send_ptz_one_shot(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     pan: f64,
     tilt: f64,
@@ -196,9 +212,16 @@ pub async fn send_ptz_one_shot(
         .unwrap_or(false);
     if loop_running {
         // Update default mult + axes; loop applies mult × camera defaults.
-        let s = speed.clamp(0.05, 1.0);
-        if let Ok(mut slot) = state.ui_ptz_speed_scale.write() {
-            *slot = s;
+        // Emit only when the stored scale changes. `set_ui_ptz_speed_scale` does not
+        // emit — the UI slider is the source of that write.
+        let changed = {
+            let Ok(mut slot) = state.ui_ptz_speed_scale.write() else {
+                return set_manual_ptz_axes(state, pan, tilt, zoom).await;
+            };
+            apply_ui_ptz_speed_scale(&mut slot, speed)
+        };
+        if let Some(scale) = changed {
+            let _ = app.emit(crate::events::UI_PTZ_SPEED_CHANGED, scale);
         }
         return set_manual_ptz_axes(state, pan, tilt, zoom).await;
     }
@@ -209,21 +232,23 @@ pub async fn send_ptz_one_shot(
     transport
         .send_pan_tilt_relative(pan, tilt, speed)
         .await
-        .map_err(|e| AppError::TransportError {
-            camera: camera_name.clone(),
-            message: e.to_string(),
-        }
-        .to_dto())?;
+        .map_err(|e| {
+            AppErrorDto::from(AppError::TransportError {
+                camera: camera_name.clone(),
+                message: e.to_string(),
+            })
+        })?;
 
     if zoom.abs() > 0.01 {
         transport
             .send_zoom_relative(zoom, speed)
             .await
-            .map_err(|e| AppError::TransportError {
-                camera: name,
-                message: e.to_string(),
-            }
-            .to_dto())?;
+            .map_err(|e| {
+                AppErrorDto::from(AppError::TransportError {
+                    camera: name,
+                    message: e.to_string(),
+                })
+            })?;
     }
 
     state.record_transport_pose(camera_id, transport.as_ref());
@@ -252,11 +277,12 @@ pub async fn send_ptz_stop(state: State<'_, AppState>) -> CmdResult<()> {
     transport
         .send_pan_tilt_relative(0.0, 0.0, 0.0)
         .await
-        .map_err(|e| AppError::TransportError {
-            camera: name,
-            message: e.to_string(),
-        }
-        .to_dto())?;
+        .map_err(|e| {
+            AppErrorDto::from(AppError::TransportError {
+                camera: name,
+                message: e.to_string(),
+            })
+        })?;
 
     state.record_transport_pose(camera_id, transport.as_ref());
     Ok(())
@@ -272,7 +298,7 @@ pub async fn dispatch_button_action(
 ) -> CmdResult<()> {
     crate::services::button_action_service::execute_action(&app, &state, action.trim())
         .await
-        .map_err(|e| e.to_dto())
+        .map_err(AppErrorDto::from)
 }
 
 #[tauri::command]
@@ -286,20 +312,15 @@ pub async fn recall_preset(
 }
 
 #[tauri::command]
-pub async fn send_raw_command(
-    state: State<'_, AppState>,
-    command: Vec<u8>,
-) -> CmdResult<()> {
+pub async fn send_raw_command(state: State<'_, AppState>, command: Vec<u8>) -> CmdResult<()> {
     let (transport, name, _id) = create_transport_for_active_camera(&state).await?;
 
-    transport
-        .send_command(command)
-        .await
-        .map_err(|e| AppError::TransportError {
+    transport.send_command(command).await.map_err(|e| {
+        AppErrorDto::from(AppError::TransportError {
             camera: name,
             message: e.to_string(),
-        }
-        .to_dto())?;
+        })
+    })?;
 
     Ok(())
 }
@@ -310,12 +331,12 @@ pub async fn export_cameras(state: State<'_, AppState>) -> CmdResult<String> {
         let mgr = state
             .camera_manager
             .read()
-            .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         mgr.get_cameras()
     };
 
     serde_json::to_string_pretty(&cameras)
-        .map_err(|e| AppError::Internal(format!("Failed to serialize: {e}")).to_dto())
+        .map_err(|e| AppErrorDto::from(AppError::Internal(format!("Failed to serialize: {e}"))))
 }
 
 #[tauri::command]
@@ -326,7 +347,7 @@ pub async fn start_ptz_control(
     let controller = state
         .ptz_controller
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
     controller.start(app_handle);
     Ok(())
 }
@@ -336,26 +357,23 @@ pub async fn stop_ptz_control(state: State<'_, AppState>) -> CmdResult<()> {
     let controller = state
         .ptz_controller
         .read()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
     controller.stop();
     Ok(())
 }
 
 #[tauri::command]
-pub async fn import_cameras(
-    state: State<'_, AppState>,
-    json: String,
-) -> CmdResult<usize> {
+pub async fn import_cameras(state: State<'_, AppState>, json: String) -> CmdResult<usize> {
     let mut mgr = state
         .camera_manager
         .write()
-        .map_err(|e| AppError::Internal(e.to_string()).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
     import_cameras_json(&mut mgr, &json)
 }
 
 fn import_cameras_json(mgr: &mut CameraManager, json: &str) -> CmdResult<usize> {
     let sources: Vec<CameraSource> = serde_json::from_str(json)
-        .map_err(|e| AppError::Internal(format!("Failed to parse: {e}")).to_dto())?;
+        .map_err(|e| AppErrorDto::from(AppError::Internal(format!("Failed to parse: {e}"))))?;
 
     let mut added_count = 0;
     for source in sources {
@@ -401,6 +419,31 @@ mod tests {
 
     fn to_json(sources: &[CameraSource]) -> String {
         serde_json::to_string(sources).expect("Failed to serialize sources")
+    }
+
+    #[test]
+    fn apply_ui_ptz_speed_scale_clamps_and_skips_unchanged() {
+        let mut slot = 0.5;
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 0.0), Some(0.05));
+        assert_eq!(slot, 0.05);
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, -10.0), None);
+        assert_eq!(slot, 0.05);
+
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 2.0), Some(1.0));
+        assert_eq!(slot, 1.0);
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 1.5), None);
+        assert_eq!(slot, 1.0);
+
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 0.05), Some(0.05));
+        assert_eq!(slot, 0.05);
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 1.0), Some(1.0));
+        assert_eq!(slot, 1.0);
+
+        slot = 0.4;
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 0.4), None);
+        assert_eq!(slot, 0.4);
+        assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 0.75), Some(0.75));
+        assert_eq!(slot, 0.75);
     }
 
     #[test]
