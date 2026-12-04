@@ -24,28 +24,26 @@ const VISCA_VERSION_INQ: &[u8] = &[0x81, 0x09, 0x00, 0x02, 0xFF];
 /// Sequence stamped on the version-inquiry probe. A reply must echo it.
 const PROBE_SEQUENCE: u32 = 1;
 
-/// VISCA-over-IP reply for `seq`: type `0x0111`, matching sequence, and a
-/// 2-byte ack (`9x 4y`), completion (`9x 5y`), or error (`9x 6y`) in the payload.
+/// Reply to the probe: a VISCA ack (`9x 4y`), completion (`9x 5y`) or error
+/// (`9x 6y`), either framed as a `0x0111` reply echoing `seq`, or raw `9x .. FF`
+/// (cameras without the IP header, same as `visca_udp::unframe_visca_ip`).
 fn is_probe_reply(datagram: &[u8], seq: u32) -> bool {
-    let Some(header) = datagram.get(..8) else {
-        return false;
+    let is_reply = |p: &[u8]| {
+        p.len() >= 2
+            && (0x90..=0xF0).contains(&p[0])
+            && p[0] & 0x0F == 0
+            && matches!(p[1] >> 4, 4..=6)
     };
-    if u16::from_be_bytes([header[0], header[1]]) != 0x0111 {
-        return false;
+    if datagram.first() == Some(&0x01) {
+        let Some(header) = datagram.get(..8) else {
+            return false;
+        };
+        let payload_len = u16::from_be_bytes([header[2], header[3]]) as usize;
+        return u16::from_be_bytes([header[0], header[1]]) == 0x0111
+            && u32::from_be_bytes([header[4], header[5], header[6], header[7]]) == seq
+            && datagram.get(8..8 + payload_len).is_some_and(is_reply);
     }
-    let payload_len = u16::from_be_bytes([header[2], header[3]]) as usize;
-    if payload_len < 2 {
-        return false;
-    }
-    let Some(payload) = datagram.get(8..8 + payload_len) else {
-        return false;
-    };
-    if u32::from_be_bytes([header[4], header[5], header[6], header[7]]) != seq {
-        return false;
-    }
-    payload
-        .windows(2)
-        .any(|w| (0x90..=0xF0).contains(&w[0]) && w[0] & 0x0F == 0 && matches!(w[1] >> 4, 4..=6))
+    datagram.last() == Some(&0xFF) && is_reply(datagram)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -292,11 +290,7 @@ async fn run_monitor<P: LatencyProbe>(probe: P, token: Arc<RunToken>) {
 async fn measure_rtt(control: &ControlConnectionSettings) -> Result<f64, String> {
     match &control.protocol {
         CameraProtocol::ViscaUdp => {
-            let port = if control.port == 0 {
-                52381
-            } else {
-                control.port
-            };
+            let port = if control.port == 0 { 52381 } else { control.port };
             if control.ip_address.trim().is_empty() {
                 return Err("No IP configured".into());
             }
@@ -638,6 +632,19 @@ mod tests {
             .expect("VISCA reply");
             assert!((0.0..800.0).contains(&ms), "rtt {ms} ms");
         }
+    }
+
+    #[tokio::test]
+    async fn raw_unframed_reply_counts() {
+        // Cameras that answer without the IP header (accepted by visca_udp too).
+        let ms = rtt_with_reply("127.0.0.1:0", None, &[0x90, 0x50, 0x00, 0x01, 0xFF])
+            .await
+            .expect("raw VISCA reply");
+        assert!((0.0..800.0).contains(&ms), "rtt {ms} ms");
+        let err = rtt_with_reply("127.0.0.1:0", None, &[0x90, 0x50, 0x00])
+            .await
+            .expect_err("raw reply without FF terminator");
+        assert_eq!(err, "Not a VISCA reply");
     }
 
     #[tokio::test]
