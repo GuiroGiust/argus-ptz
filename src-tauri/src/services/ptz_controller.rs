@@ -10,11 +10,12 @@ use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 use crate::models::{
-    BezierParams, CameraProtocol, ControllerProfile, CurveType, JoystickValues, VendorProfile,
+    BezierParams, CameraProtocol, CameraSource, ControllerProfile, CurveType, JoystickValues,
+    VendorProfile,
 };
 use crate::services::latency_window::LatencyWindow;
 use crate::state::AppState;
-use crate::transports::CameraTransport;
+use crate::transports::{CameraTransport, TransportFactory};
 
 type JoinHandle = tauri::async_runtime::JoinHandle<()>;
 
@@ -356,6 +357,145 @@ async fn send_stop_if_moving(transport: &dyn CameraTransport, last: &JoystickVal
     }
 }
 
+/// Pan/tilt stop then zoom stop. Errors are ignored so a switch or disarm is
+/// never blocked on a transport that already failed.
+///
+/// Cancel uses [`send_stop_if_moving`] instead: that helper stays quiet when
+/// the last sample was already centered and logs cancel-specific errors.
+async fn best_effort_stop(transport: &dyn CameraTransport) {
+    let _ = transport.send_pan_tilt_relative(0.0, 0.0, 0.0).await;
+    let _ = transport.send_zoom_relative(0.0, 0.0).await;
+}
+
+/// One stop, then drop. Empty cache is a no-op, so a second call does not
+/// send a second stop.
+async fn stop_and_clear_cached(cached: &mut Option<(Uuid, Box<dyn CameraTransport>)>) {
+    if let Some((_, transport)) = cached.take() {
+        best_effort_stop(transport.as_ref()).await;
+    }
+}
+
+/// What the loop should drive on this tick.
+enum TickTarget<'a> {
+    /// PTZ input is disarmed (not on Main Cameras, or Remap is open).
+    Disarmed,
+    /// Armed, but nothing is selected.
+    NoCamera,
+    Camera(&'a CameraSource),
+}
+
+enum SyncFail {
+    NoFactory,
+    Create(String),
+}
+
+enum CacheSync {
+    /// Input disarmed. Caller resets the stick sample and skips the send.
+    Disarmed,
+    /// No transport to drive. `fail` is set when create was attempted and failed.
+    Idle { fail: Option<SyncFail> },
+    /// `cached` holds the active camera's transport. `created` means this tick built it.
+    Ready { created: bool },
+}
+
+/// Keep `cached` aligned with the active camera.
+///
+/// A replaced transport (different id, no camera, video-only protocol, or the
+/// disarm transition) gets exactly one [`best_effort_stop`] before it is dropped.
+/// The same camera id is left alone, including the recreate after re-arm, because
+/// disarm already stopped the transport it dropped.
+async fn sync_cached_transport(
+    cached: &mut Option<(Uuid, Box<dyn CameraTransport>)>,
+    was_armed: &mut bool,
+    target: TickTarget<'_>,
+    factory_for: impl FnOnce(&CameraProtocol) -> Option<TransportFactory>,
+) -> CacheSync {
+    let camera = match target {
+        TickTarget::Disarmed => {
+            if *was_armed {
+                // Best-effort stop on cached transport when leaving Cameras.
+                stop_and_clear_cached(cached).await;
+                *was_armed = false;
+            } else {
+                *cached = None;
+            }
+            return CacheSync::Disarmed;
+        }
+        TickTarget::NoCamera => {
+            *was_armed = true;
+            stop_and_clear_cached(cached).await;
+            return CacheSync::Idle { fail: None };
+        }
+        TickTarget::Camera(camera) => {
+            *was_armed = true;
+            camera
+        }
+    };
+
+    // Video-only cameras: no transport, quiet skip (do not spam warnings).
+    if matches!(camera.control.protocol, CameraProtocol::None) {
+        stop_and_clear_cached(cached).await;
+        return CacheSync::Idle { fail: None };
+    }
+
+    if cached.as_ref().is_some_and(|(id, _)| *id == camera.id) {
+        return CacheSync::Ready { created: false };
+    }
+    // Different camera, or nothing cached. Empty cache does not send a stop.
+    stop_and_clear_cached(cached).await;
+
+    let mut control = camera.control.clone().with_uvc_identity(&camera.uvc);
+    if control.port == 0 {
+        control.port = match control.protocol {
+            CameraProtocol::ViscaUdp => 52381,
+            CameraProtocol::ObsbotOsc => 16284,
+            _ => control.port,
+        };
+    }
+
+    let Some(factory) = factory_for(&control.protocol) else {
+        *cached = None;
+        return CacheSync::Idle {
+            fail: Some(SyncFail::NoFactory),
+        };
+    };
+
+    match factory(control).await {
+        Ok(transport) => {
+            *cached = Some((camera.id, transport));
+            CacheSync::Ready { created: true }
+        }
+        Err(e) => {
+            *cached = None;
+            CacheSync::Idle {
+                fail: Some(SyncFail::Create(e.to_string())),
+            }
+        }
+    }
+}
+
+fn warn_transport_create_fail(
+    last_log: &mut Option<(Uuid, Instant)>,
+    camera: &CameraSource,
+    fail: &SyncFail,
+) {
+    let should_log = last_log
+        .map(|(id, at)| id != camera.id || at.elapsed() >= Duration::from_secs(5))
+        .unwrap_or(true);
+    if !should_log {
+        return;
+    }
+    match fail {
+        SyncFail::NoFactory => {
+            tracing::warn!("No transport factory for {:?}", camera.control.protocol);
+        }
+        SyncFail::Create(e) => {
+            tracing::warn!("Failed to create transport for {}: {e}", camera.source_name);
+        }
+    }
+    *last_log = Some((camera.id, Instant::now()));
+}
+
 async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
     let mut interval = tokio::time::interval(PTZ_LOOP_INTERVAL);
     let mut cached_transport: Option<(Uuid, Box<dyn CameraTransport>)> = None;
@@ -416,93 +556,52 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
 
         // Outside Main Cameras (or Remap open): no stick/mouse PTZ. Drop transport so
         // reconnect seeds cleanly; do not send continuous motion.
-        if !armed {
-            if was_armed {
-                // Best-effort stop on cached transport when leaving Cameras.
-                if let Some((_, ref transport)) = cached_transport {
-                    let _ = transport.send_pan_tilt_relative(0.0, 0.0, 0.0).await;
-                    let _ = transport.send_zoom_relative(0.0, 0.0).await;
-                }
-                was_armed = false;
-            }
-            cached_transport = None;
-            last_values = JoystickValues::default();
-            continue;
-        }
-        was_armed = true;
-
-        let Some(camera) = active_camera else {
-            cached_transport = None;
-            continue;
+        let target = if !armed {
+            TickTarget::Disarmed
+        } else if let Some(camera) = active_camera.as_ref() {
+            TickTarget::Camera(camera)
+        } else {
+            TickTarget::NoCamera
         };
+        let outcome =
+            sync_cached_transport(&mut cached_transport, &mut was_armed, target, |protocol| {
+                app_handle
+                    .state::<AppState>()
+                    .transport_registry
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_factory(protocol)
+            })
+            .await;
 
-        // Video-only cameras: no transport, quiet skip (do not spam warnings).
-        if matches!(camera.control.protocol, CameraProtocol::None) {
-            cached_transport = None;
-            continue;
-        }
-
-        let needs_recreate = cached_transport
-            .as_ref()
-            .map(|(id, _)| *id != camera.id)
-            .unwrap_or(true);
-
-        if needs_recreate {
-            let transport_registry = app_handle
-                .state::<AppState>()
-                .transport_registry
-                .clone();
-            let mut control = camera.control.clone().with_uvc_identity(&camera.uvc);
-            if control.port == 0 {
-                control.port = match control.protocol {
-                    CameraProtocol::ViscaUdp => 52381,
-                    CameraProtocol::ObsbotOsc => 16284,
-                    _ => control.port,
-                };
+        let camera = match outcome {
+            CacheSync::Disarmed => {
+                last_values = JoystickValues::default();
+                continue;
             }
-            let factory = transport_registry
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_factory(&control.protocol);
-            match factory {
-                Some(f) => match f(control).await {
-                    Ok(t) => {
-                        // Seed OBSBOT software pose so relative steps continue across recreates.
-                        {
-                            let state = app_handle.state::<AppState>();
-                            state.seed_transport_pose(&camera.id, t.as_ref());
-                        }
-                        cached_transport = Some((camera.id, t));
-                        last_create_fail_log = None;
+            CacheSync::Idle { fail } => {
+                if let Some(fail) = fail {
+                    if let Some(camera) = active_camera.as_ref() {
+                        warn_transport_create_fail(&mut last_create_fail_log, camera, &fail);
                     }
-                    Err(e) => {
-                        cached_transport = None;
-                        let should_log = last_create_fail_log
-                            .map(|(id, t)| id != camera.id || t.elapsed() >= Duration::from_secs(5))
-                            .unwrap_or(true);
-                        if should_log {
-                            tracing::warn!(
-                                "Failed to create transport for {}: {e}",
-                                camera.source_name
-                            );
-                            last_create_fail_log = Some((camera.id, Instant::now()));
-                        }
-                        continue;
-                    }
-                },
-                None => {
-                    cached_transport = None;
-                    let should_log = last_create_fail_log
-                        .map(|(id, t)| id != camera.id || t.elapsed() >= Duration::from_secs(5))
-                        .unwrap_or(true);
-                    if should_log {
-                        tracing::warn!("No transport factory for {:?}", camera.control.protocol);
-                        last_create_fail_log = Some((camera.id, Instant::now()));
-                    }
-                    continue;
                 }
+                continue;
             }
-        }
+            CacheSync::Ready { created } => {
+                let Some(camera) = active_camera else {
+                    continue;
+                };
+                if created {
+                    // Seed OBSBOT software pose so relative steps continue across recreates.
+                    last_create_fail_log = None;
+                    if let Some((_, ref transport)) = cached_transport {
+                        let state = app_handle.state::<AppState>();
+                        state.seed_transport_pose(&camera.id, transport.as_ref());
+                    }
+                }
+                camera
+            }
+        };
 
         let Some((_, ref transport)) = cached_transport else {
             continue;
@@ -639,10 +738,13 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::Barrier;
+    use std::sync::{Arc, Barrier, Mutex};
 
     use super::*;
+    use crate::models::{CameraSource, ControlConnectionSettings};
+    use crate::transports::{TransportFactory, TransportResult};
 
     #[test]
     fn speed_press_from_trigger_rest() {
@@ -1293,5 +1395,271 @@ mod tests {
                 "failing tick {cancel_tick}: {channel:?} move has no matching stop before idle; log={sent:?}"
             );
         }
+    }
+
+    /// Stop calls on one camera. A stop is the disarm pair: pan/tilt `(0, 0, 0)` and zoom `(0, 0)`.
+    #[derive(Debug, Default)]
+    struct StopCounts {
+        pan_tilt_stops: AtomicUsize,
+        zoom_stops: AtomicUsize,
+        moves: AtomicUsize,
+    }
+
+    #[derive(Debug)]
+    struct SwitchTransport {
+        counts: Arc<StopCounts>,
+    }
+
+    #[async_trait::async_trait]
+    impl CameraTransport for SwitchTransport {
+        async fn send_async(&self, _cmd: Vec<u8>, _delay_ms: u64) -> TransportResult<()> {
+            Ok(())
+        }
+
+        async fn send_pan_tilt_relative(
+            &self,
+            pan: f64,
+            tilt: f64,
+            speed: f64,
+        ) -> TransportResult<()> {
+            if pan == 0.0 && tilt == 0.0 && speed == 0.0 {
+                self.counts.pan_tilt_stops.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.counts.moves.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        async fn send_zoom_relative(&self, zoom: f64, speed: f64) -> TransportResult<()> {
+            if zoom == 0.0 && speed == 0.0 {
+                self.counts.zoom_stops.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        async fn send_pan_tilt_absolute(
+            &self,
+            _pan: f64,
+            _tilt: f64,
+            _speed: f64,
+        ) -> TransportResult<()> {
+            Ok(())
+        }
+
+        async fn send_zoom_absolute(&self, _zoom: f64, _speed: f64) -> TransportResult<()> {
+            Ok(())
+        }
+
+        async fn recall_preset(
+            &self,
+            _pan: f64,
+            _tilt: f64,
+            _zoom: f64,
+            _focus: f64,
+        ) -> TransportResult<()> {
+            Ok(())
+        }
+
+        async fn send_command(&self, _cmd: Vec<u8>) -> TransportResult<()> {
+            Ok(())
+        }
+    }
+
+    struct SwitchRig {
+        logs: Arc<Mutex<HashMap<String, Arc<StopCounts>>>>,
+        calls: Arc<AtomicUsize>,
+        factory: TransportFactory,
+        cached: Option<(Uuid, Box<dyn CameraTransport>)>,
+        was_armed: bool,
+    }
+
+    impl SwitchRig {
+        fn new() -> Self {
+            let logs: Arc<Mutex<HashMap<String, Arc<StopCounts>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let logs_for_factory = Arc::clone(&logs);
+            let calls_for_factory = Arc::clone(&calls);
+            let factory: TransportFactory = Arc::new(move |settings| {
+                calls_for_factory.fetch_add(1, Ordering::SeqCst);
+                let key = settings.ip_address.clone();
+                let logs = Arc::clone(&logs_for_factory);
+                Box::pin(async move {
+                    let counts = logs.lock().unwrap().entry(key).or_default().clone();
+                    Ok(Box::new(SwitchTransport { counts }) as Box<dyn CameraTransport>)
+                })
+            });
+            Self {
+                logs,
+                calls,
+                factory,
+                cached: None,
+                was_armed: true,
+            }
+        }
+
+        fn camera(name: &str, protocol: CameraProtocol) -> CameraSource {
+            CameraSource {
+                id: Uuid::new_v4(),
+                source_name: name.to_string(),
+                control: ControlConnectionSettings {
+                    protocol,
+                    ip_address: name.to_string(),
+                    port: 1259,
+                    ..ControlConnectionSettings::default()
+                },
+                ..CameraSource::default()
+            }
+        }
+
+        async fn apply(&mut self, target: TickTarget<'_>) -> CacheSync {
+            let factory = Arc::clone(&self.factory);
+            sync_cached_transport(
+                &mut self.cached,
+                &mut self.was_armed,
+                target,
+                move |_protocol| Some(factory),
+            )
+            .await
+        }
+
+        async fn move_cached(&self) {
+            let (_, transport) = self.cached.as_ref().expect("cached transport");
+            transport
+                .send_pan_tilt_relative(0.8, 0.1, 0.4)
+                .await
+                .expect("mid-move pan/tilt");
+            transport
+                .send_zoom_relative(0.3, 0.4)
+                .await
+                .expect("mid-move zoom");
+        }
+
+        fn counts(&self, name: &str) -> Arc<StopCounts> {
+            self.logs
+                .lock()
+                .unwrap()
+                .get(name)
+                .unwrap_or_else(|| panic!("factory never built a transport for {name}"))
+                .clone()
+        }
+
+        fn saw_factory(&self, name: &str) -> bool {
+            self.logs.lock().unwrap().contains_key(name)
+        }
+    }
+
+    fn assert_one_stop(counts: &StopCounts) {
+        assert_eq!(
+            counts.pan_tilt_stops.load(Ordering::SeqCst),
+            1,
+            "pan/tilt stop count"
+        );
+        assert_eq!(
+            counts.zoom_stops.load(Ordering::SeqCst),
+            1,
+            "zoom stop count"
+        );
+    }
+
+    fn assert_no_stop(counts: &StopCounts) {
+        assert_eq!(counts.pan_tilt_stops.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.zoom_stops.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn switch_a_to_b_mid_move_stops_only_the_old_transport() {
+        let mut rig = SwitchRig::new();
+        let a = SwitchRig::camera("cam-a", CameraProtocol::ViscaUdp);
+        let b = SwitchRig::camera("cam-b", CameraProtocol::ViscaUdp);
+
+        let created = rig.apply(TickTarget::Camera(&a)).await;
+        assert!(matches!(created, CacheSync::Ready { created: true }));
+        rig.move_cached().await;
+        assert_eq!(rig.counts("cam-a").moves.load(Ordering::SeqCst), 1);
+        assert_no_stop(&rig.counts("cam-a"));
+
+        let switched = rig.apply(TickTarget::Camera(&b)).await;
+        assert!(matches!(switched, CacheSync::Ready { created: true }));
+        assert_eq!(rig.cached.as_ref().map(|(id, _)| *id), Some(b.id));
+        assert_one_stop(&rig.counts("cam-a"));
+        assert_no_stop(&rig.counts("cam-b"));
+        assert_eq!(rig.counts("cam-b").moves.load(Ordering::SeqCst), 0);
+
+        // Same id on the next tick is not a replacement.
+        let held = rig.apply(TickTarget::Camera(&b)).await;
+        assert!(matches!(held, CacheSync::Ready { created: false }));
+        assert_one_stop(&rig.counts("cam-a"));
+        assert_no_stop(&rig.counts("cam-b"));
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn switch_to_none_protocol_stops_the_old_transport_once() {
+        let mut rig = SwitchRig::new();
+        let a = SwitchRig::camera("cam-a", CameraProtocol::ViscaUdp);
+        let video_only = SwitchRig::camera("cam-video", CameraProtocol::None);
+
+        rig.apply(TickTarget::Camera(&a)).await;
+        rig.move_cached().await;
+
+        let cleared = rig.apply(TickTarget::Camera(&video_only)).await;
+        assert!(matches!(cleared, CacheSync::Idle { fail: None }));
+        assert!(rig.cached.is_none());
+        assert_one_stop(&rig.counts("cam-a"));
+        assert!(
+            !rig.saw_factory("cam-video"),
+            "a None-protocol camera has no transport"
+        );
+
+        rig.apply(TickTarget::Camera(&video_only)).await;
+        assert_one_stop(&rig.counts("cam-a"));
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn clearing_active_camera_stops_the_old_transport_once() {
+        let mut rig = SwitchRig::new();
+        let a = SwitchRig::camera("cam-a", CameraProtocol::ViscaUdp);
+
+        rig.apply(TickTarget::Camera(&a)).await;
+        rig.move_cached().await;
+
+        let cleared = rig.apply(TickTarget::NoCamera).await;
+        assert!(matches!(cleared, CacheSync::Idle { fail: None }));
+        assert!(rig.cached.is_none());
+        assert_one_stop(&rig.counts("cam-a"));
+
+        rig.apply(TickTarget::NoCamera).await;
+        assert_one_stop(&rig.counts("cam-a"));
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn same_camera_rearm_does_not_send_another_stop() {
+        let mut rig = SwitchRig::new();
+        let a = SwitchRig::camera("cam-a", CameraProtocol::ViscaUdp);
+
+        let created = rig.apply(TickTarget::Camera(&a)).await;
+        assert!(matches!(created, CacheSync::Ready { created: true }));
+        rig.move_cached().await;
+
+        // Id unchanged while still armed: not a replacement.
+        let held = rig.apply(TickTarget::Camera(&a)).await;
+        assert!(matches!(held, CacheSync::Ready { created: false }));
+        assert_no_stop(&rig.counts("cam-a"));
+        assert_eq!(rig.counts("cam-a").moves.load(Ordering::SeqCst), 1);
+
+        let disarmed = rig.apply(TickTarget::Disarmed).await;
+        assert!(matches!(disarmed, CacheSync::Disarmed));
+        assert!(rig.cached.is_none());
+        assert_one_stop(&rig.counts("cam-a"));
+
+        // Re-arm builds a new transport for the same id and must not stop it.
+        let rearmed = rig.apply(TickTarget::Camera(&a)).await;
+        assert!(matches!(rearmed, CacheSync::Ready { created: true }));
+        assert_eq!(rig.cached.as_ref().map(|(id, _)| *id), Some(a.id));
+        assert_one_stop(&rig.counts("cam-a"));
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 2);
     }
 }
