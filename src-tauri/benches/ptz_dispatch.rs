@@ -15,8 +15,13 @@ use std::time::{Duration, Instant};
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use latency_window::LatencyWindow;
 
-fn frame(seq: u8, raw: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x01, 0x00, (1 + raw.len()) as u8, seq];
+/// 8-byte VISCA-over-IP frame, same layout as `visca_udp::frame_visca_ip` (crate-private):
+/// payload type u16 BE, payload length u16 BE (payload only), sequence u32 BE, payload.
+fn frame(payload_type: u16, seq: u32, raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + raw.len());
+    out.extend_from_slice(&payload_type.to_be_bytes());
+    out.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(raw);
     out
 }
@@ -28,8 +33,12 @@ fn spawn_fake_camera() -> SocketAddr {
         let mut buf = [0u8; 1024];
         loop {
             if let Ok((n, peer)) = cam.recv_from(&mut buf) {
-                let seq = if n > 3 { buf[3] } else { 0 };
-                let reply = frame(seq, &[0x90, 0x41, 0xFF]);
+                let seq = if n >= 8 {
+                    u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]])
+                } else {
+                    0
+                };
+                let reply = frame(0x0111, seq, &[0x90, 0x41, 0xFF]);
                 let _ = cam.send_to(&reply, peer);
             }
         }
@@ -49,13 +58,13 @@ fn loopback_percentiles(_c: &mut Criterion) {
     let cam = spawn_fake_camera();
     let client = connect(cam);
     let drive = visca_commands::build_pan_tilt_drive(0.5, -0.3, 0.6, 0.6);
-    let packet = frame(0, &drive);
+    let packet = frame(0x0100, 0, &drive);
     let mut window = LatencyWindow::new(500);
     let mut buf = [0u8; 1024];
 
-    for seq in 0..500u16 {
+    for seq in 0..500u32 {
         let mut req = packet.clone();
-        req[3] = (seq % 256) as u8;
+        req[4..8].copy_from_slice(&seq.to_be_bytes());
         let start = Instant::now();
         client.send(&req).expect("send");
         client.recv(&mut buf).expect("recv ack");
@@ -75,7 +84,7 @@ fn ptz_dispatch(c: &mut Criterion) {
     let cam = spawn_fake_camera();
     let client = connect(cam);
     let drive = visca_commands::build_pan_tilt_drive(0.5, -0.3, 0.6, 0.6);
-    let packet = frame(0, &drive);
+    let packet = frame(0x0100, 0, &drive);
     let mut buf = [0u8; 1024];
 
     let mut group = c.benchmark_group("ptz_dispatch");

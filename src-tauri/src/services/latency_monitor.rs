@@ -12,6 +12,7 @@ use tokio::net::UdpSocket;
 use crate::models::{CameraProtocol, ControlConnectionSettings};
 use crate::services::latency_window::LatencyWindow;
 use crate::state::AppState;
+use crate::transports::visca_udp::frame_visca_ip;
 
 type JoinHandle = tokio::task::JoinHandle<()>;
 
@@ -281,9 +282,8 @@ async fn measure_rtt(control: &ControlConnectionSettings) -> Result<f64, String>
                 .await
                 .map_err(|e| format!("Connect failed: {e}"))?;
 
-            // VISCA-over-UDP framing: 01 00 len seq payload
-            let mut packet = vec![0x01, 0x00, (1 + VISCA_VERSION_INQ.len()) as u8, 0x01];
-            packet.extend_from_slice(VISCA_VERSION_INQ);
+            // VISCA-over-IP inquiry: 8-byte header, payload type 0x0110.
+            let packet = frame_visca_ip(0x0110, 1, VISCA_VERSION_INQ);
 
             let start = Instant::now();
             socket
