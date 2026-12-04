@@ -120,10 +120,11 @@ mod tests {
 
         if let Some(home) = real_home() {
             assert_ne!(base, home.as_path(), "tempdir must not be the real home");
-            assert!(
-                !dir.starts_with(&home),
-                "must not write under the real home ({})",
-                home.display()
+            // Windows temp lives under %USERPROFILE%, so only rule out the real logs dir.
+            assert_ne!(
+                dir,
+                home.join(".argus").join("logs"),
+                "must not write to the real home logs dir"
             );
         }
     }
