@@ -21,6 +21,32 @@ const RECV_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// VISCA version inquiry (safe read-only).
 const VISCA_VERSION_INQ: &[u8] = &[0x81, 0x09, 0x00, 0x02, 0xFF];
+/// Sequence stamped on the version-inquiry probe. A reply must echo it.
+const PROBE_SEQUENCE: u32 = 1;
+
+/// VISCA-over-IP reply for `seq`: type `0x0111`, matching sequence, and a
+/// 2-byte ack (`9x 4y`), completion (`9x 5y`), or error (`9x 6y`) in the payload.
+fn is_probe_reply(datagram: &[u8], seq: u32) -> bool {
+    let Some(header) = datagram.get(..8) else {
+        return false;
+    };
+    if u16::from_be_bytes([header[0], header[1]]) != 0x0111 {
+        return false;
+    }
+    let payload_len = u16::from_be_bytes([header[2], header[3]]) as usize;
+    if payload_len < 2 {
+        return false;
+    }
+    let Some(payload) = datagram.get(8..8 + payload_len) else {
+        return false;
+    };
+    if u32::from_be_bytes([header[4], header[5], header[6], header[7]]) != seq {
+        return false;
+    }
+    payload
+        .windows(2)
+        .any(|w| (0x90..=0xF0).contains(&w[0]) && w[0] & 0x0F == 0 && matches!(w[1] >> 4, 4..=6))
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LatencySamplePayload {
@@ -266,7 +292,11 @@ async fn run_monitor<P: LatencyProbe>(probe: P, token: Arc<RunToken>) {
 async fn measure_rtt(control: &ControlConnectionSettings) -> Result<f64, String> {
     match &control.protocol {
         CameraProtocol::ViscaUdp => {
-            let port = if control.port == 0 { 52381 } else { control.port };
+            let port = if control.port == 0 {
+                52381
+            } else {
+                control.port
+            };
             if control.ip_address.trim().is_empty() {
                 return Err("No IP configured".into());
             }
@@ -283,7 +313,7 @@ async fn measure_rtt(control: &ControlConnectionSettings) -> Result<f64, String>
                 .map_err(|e| format!("Connect failed: {e}"))?;
 
             // VISCA-over-IP inquiry: 8-byte header, payload type 0x0110.
-            let packet = frame_visca_ip(0x0110, 1, VISCA_VERSION_INQ);
+            let packet = frame_visca_ip(0x0110, PROBE_SEQUENCE, VISCA_VERSION_INQ);
 
             let start = Instant::now();
             socket
@@ -292,8 +322,13 @@ async fn measure_rtt(control: &ControlConnectionSettings) -> Result<f64, String>
                 .map_err(|e| format!("Send failed: {e}"))?;
 
             let mut buf = [0u8; 256];
+            // One datagram, same timeout as before. Junk or a wrong sequence is
+            // Err immediately; this does not keep reading until the timeout.
             match tokio::time::timeout(RECV_TIMEOUT, socket.recv(&mut buf)).await {
-                Ok(Ok(_n)) => Ok(start.elapsed().as_secs_f64() * 1000.0),
+                Ok(Ok(n)) if is_probe_reply(&buf[..n], PROBE_SEQUENCE) => {
+                    Ok(start.elapsed().as_secs_f64() * 1000.0)
+                }
+                Ok(Ok(_)) => Err("Not a VISCA reply".into()),
                 Ok(Err(e)) => Err(format!("Recv error: {e}")),
                 Err(_) => {
                     // No reply: still report one-way send time as soft RTT upper bound
@@ -317,9 +352,12 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use tokio::net::UdpSocket;
     use tokio::sync::Notify;
 
     use super::{LatencyMonitor, LatencyProbe, LatencySamplePayload, LoopWatch, ProbeSample};
+    use crate::models::{CameraProtocol, ControlConnectionSettings};
+    use crate::transports::visca_udp::frame_visca_ip;
 
     struct ProbeInner {
         emits: Mutex<Vec<LatencySamplePayload>>,
@@ -552,5 +590,125 @@ mod tests {
         );
         assert_eq!(emitted[0].message, "4.0 ms");
         mon.stop();
+    }
+
+    fn udp_control(ip: &str, port: u16) -> ControlConnectionSettings {
+        ControlConnectionSettings {
+            protocol: CameraProtocol::ViscaUdp,
+            ip_address: ip.to_string(),
+            port,
+            ..ControlConnectionSettings::default()
+        }
+    }
+
+    fn framed_reply(seq: u32, payload: &[u8]) -> Vec<u8> {
+        frame_visca_ip(0x0111, seq, payload)
+    }
+
+    /// Bind `bind`, answer once, and run `measure_rtt`.
+    /// `control_port` overrides the bound port (`Some(0)` is the port-0 → 52381 case).
+    async fn rtt_with_reply(
+        bind: &str,
+        control_port: Option<u16>,
+        reply: &[u8],
+    ) -> Result<f64, String> {
+        let listener = UdpSocket::bind(bind).await.expect("bind mock");
+        let port = control_port.unwrap_or_else(|| listener.local_addr().expect("addr").port());
+        let reply = reply.to_vec();
+        let serve = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (_, src) = listener.recv_from(&mut buf).await.expect("recv inquiry");
+            listener.send_to(&reply, src).await.expect("send reply");
+        });
+        let result = super::measure_rtt(&udp_control("127.0.0.1", port)).await;
+        serve.await.expect("mock task");
+        result
+    }
+
+    #[tokio::test]
+    async fn reply_returns_ok_under_800ms() {
+        let completion = [0x90, 0x50, 0x00, 0x01, 0x04, 0x14, 0x00, 0x01, 0xFF];
+        for payload in [&[0x90, 0x41, 0xFF][..], &completion[..]] {
+            let ms = rtt_with_reply(
+                "127.0.0.1:0",
+                None,
+                &framed_reply(super::PROBE_SEQUENCE, payload),
+            )
+            .await
+            .expect("VISCA reply");
+            assert!((0.0..800.0).contains(&ms), "rtt {ms} ms");
+        }
+    }
+
+    #[tokio::test]
+    async fn silence_is_timeout() {
+        let listener = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let err = super::measure_rtt(&udp_control("127.0.0.1", port))
+            .await
+            .expect_err("silence");
+        assert!(err.starts_with("Timeout"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn junk_and_wrong_sequence_are_not_replies() {
+        let cases = [
+            b"not-visca".to_vec(),
+            framed_reply(99, &[0x90, 0x50, 0xFF]),
+            frame_visca_ip(0x0110, super::PROBE_SEQUENCE, &[0x90, 0x50, 0xFF]),
+            framed_reply(super::PROBE_SEQUENCE, &[0x81, 0x09, 0x00, 0x02, 0xFF]),
+        ];
+        for reply in cases {
+            let err = rtt_with_reply("127.0.0.1:0", None, &reply)
+                .await
+                .expect_err("non-reply");
+            assert_eq!(err, "Not a VISCA reply");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_ip_and_bad_address_are_err() {
+        let empty = super::measure_rtt(&udp_control("   ", 52381))
+            .await
+            .expect_err("blank ip");
+        assert_eq!(empty, "No IP configured");
+
+        let bad = super::measure_rtt(&udp_control("not-an-ip", 52381))
+            .await
+            .expect_err("bad address");
+        assert!(bad.starts_with("Bad address"), "{bad}");
+    }
+
+    #[tokio::test]
+    async fn port_zero_uses_52381() {
+        let reply = framed_reply(super::PROBE_SEQUENCE, &[0x90, 0x50, 0x00, 0x01, 0xFF]);
+        let ms = rtt_with_reply("127.0.0.1:52381", Some(0), &reply)
+            .await
+            .expect("port 0 reaches 52381");
+        assert!((0.0..800.0).contains(&ms), "rtt {ms} ms");
+    }
+
+    #[tokio::test]
+    async fn non_udp_protocols_are_err() {
+        let cases = [
+            (
+                CameraProtocol::ViscaSerial,
+                "Serial RTT not supported (use VISCA UDP)",
+            ),
+            (CameraProtocol::ObsbotOsc, "OBSBOT OSC has no RTT inquiry"),
+            (CameraProtocol::None, "No control protocol"),
+            (CameraProtocol::Uvc, "Unsupported for latency: Uvc"),
+            (CameraProtocol::Ndi, "Unsupported for latency: Ndi"),
+            (CameraProtocol::Rtmp, "Unsupported for latency: Rtmp"),
+            (CameraProtocol::Unknown, "Unsupported for latency: Unknown"),
+        ];
+        for (protocol, expected) in cases {
+            let control = ControlConnectionSettings {
+                protocol,
+                ..ControlConnectionSettings::default()
+            };
+            let err = super::measure_rtt(&control).await.expect_err("non-udp");
+            assert_eq!(err, expected);
+        }
     }
 }
