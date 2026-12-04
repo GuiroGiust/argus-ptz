@@ -338,6 +338,24 @@ impl PtzController {
     }
 }
 
+/// If the last sample was still moving, send a relative stop.
+///
+/// `run_loop` leaves its `while` when the run token is cleared between ticks,
+/// after a non-zero pan/tilt/zoom may already be on the wire. A centered sample
+/// sends nothing. A transport error is logged and does not panic the task.
+async fn send_stop_if_moving(transport: &dyn CameraTransport, last: &JoystickValues) {
+    let moving = last.pan != 0.0 || last.tilt != 0.0 || last.zoom != 0.0;
+    if !moving {
+        return;
+    }
+    if let Err(e) = transport.send_pan_tilt_relative(0.0, 0.0, 0.0).await {
+        tracing::warn!("failed to send pan/tilt stop after PTZ cancel: {e}");
+    }
+    if let Err(e) = transport.send_zoom_relative(0.0, 0.0).await {
+        tracing::warn!("failed to send zoom stop after PTZ cancel: {e}");
+    }
+}
+
 async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
     let mut interval = tokio::time::interval(PTZ_LOOP_INTERVAL);
     let mut cached_transport: Option<(Uuid, Box<dyn CameraTransport>)> = None;
@@ -612,6 +630,10 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
             z_axis: joystick.z_axis,
             named_axes: joystick.named_axes.clone(),
         };
+    }
+
+    if let Some((_, ref transport)) = cached_transport {
+        send_stop_if_moving(transport.as_ref(), &last_values).await;
     }
 }
 
@@ -1104,5 +1126,172 @@ mod tests {
         assert_eq!(live.load(Ordering::SeqCst), 1);
         assert!(ctl.is_running());
         ctl.stop();
+    }
+
+    /// One recorded transport send. A non-zero axis is a move; a zero axis is the matching
+    /// stop (`run_loop` sends pan/tilt `0, 0, 0` and zoom `0, 0`).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum PtzSend {
+        PanTilt { pan: f64, tilt: f64, speed: f64 },
+        Zoom { zoom: f64, speed: f64 },
+    }
+
+    #[derive(Debug)]
+    struct RecordingTransport {
+        log: Arc<std::sync::Mutex<Vec<PtzSend>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CameraTransport for RecordingTransport {
+        async fn send_async(
+            &self,
+            _cmd: Vec<u8>,
+            _delay_ms: u64,
+        ) -> crate::transports::TransportResult<()> {
+            Ok(())
+        }
+
+        async fn send_pan_tilt_relative(
+            &self,
+            pan: f64,
+            tilt: f64,
+            speed: f64,
+        ) -> crate::transports::TransportResult<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(PtzSend::PanTilt { pan, tilt, speed });
+            Ok(())
+        }
+
+        async fn send_zoom_relative(
+            &self,
+            zoom: f64,
+            speed: f64,
+        ) -> crate::transports::TransportResult<()> {
+            self.log.lock().unwrap().push(PtzSend::Zoom { zoom, speed });
+            Ok(())
+        }
+
+        async fn send_pan_tilt_absolute(
+            &self,
+            _pan: f64,
+            _tilt: f64,
+            _speed: f64,
+        ) -> crate::transports::TransportResult<()> {
+            Ok(())
+        }
+
+        async fn send_zoom_absolute(
+            &self,
+            _zoom: f64,
+            _speed: f64,
+        ) -> crate::transports::TransportResult<()> {
+            Ok(())
+        }
+
+        async fn recall_preset(
+            &self,
+            _pan: f64,
+            _tilt: f64,
+            _zoom: f64,
+            _focus: f64,
+        ) -> crate::transports::TransportResult<()> {
+            Ok(())
+        }
+
+        async fn send_command(&self, _cmd: Vec<u8>) -> crate::transports::TransportResult<()> {
+            Ok(())
+        }
+    }
+
+    /// `Some` when the log ends with a move that has no later stop on that channel.
+    fn open_move(log: &[PtzSend]) -> Option<&'static str> {
+        let mut pan_open = false;
+        let mut zoom_open = false;
+        for cmd in log {
+            match *cmd {
+                PtzSend::PanTilt { pan, tilt, .. } => pan_open = pan != 0.0 || tilt != 0.0,
+                PtzSend::Zoom { zoom, .. } => zoom_open = zoom != 0.0,
+            }
+        }
+        match (pan_open, zoom_open) {
+            (false, false) => None,
+            (true, false) => Some("pan/tilt"),
+            (false, true) => Some("zoom"),
+            (true, true) => Some("pan/tilt+zoom"),
+        }
+    }
+
+    /// Cancel tick `k` in `0..8` is `k` moving dispatches already on the transport,
+    /// then `send_stop_if_moving`. That function is the real tail of `run_loop`.
+    /// This test does not run `run_loop` (it needs an `AppHandle`) and does not
+    /// use a stand-in loop body. The move pair below is only the prior send a
+    /// moving tick would have put on the wire. Tick 0 passes a centered sample,
+    /// so the function sends nothing. Each tick in `1..8` was still moving, so
+    /// the function appends pan/tilt `(0, 0, 0)` and zoom `(0, 0)`.
+    #[tokio::test]
+    async fn cancel_at_any_tick_pairs_every_move_with_stop() {
+        const N: usize = 8;
+
+        for cancel_tick in 0..N {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let transport = RecordingTransport {
+                log: Arc::clone(&log),
+            };
+            for _ in 0..cancel_tick {
+                transport
+                    .send_pan_tilt_relative(1.0, 0.0, 0.5)
+                    .await
+                    .expect("recording pan/tilt");
+                transport
+                    .send_zoom_relative(0.25, 0.5)
+                    .await
+                    .expect("recording zoom");
+            }
+            let last = if cancel_tick == 0 {
+                JoystickValues::default()
+            } else {
+                JoystickValues {
+                    pan: 1.0,
+                    tilt: 0.0,
+                    pan_speed: 0.5,
+                    zoom: 0.25,
+                    zoom_speed: 0.5,
+                    ..JoystickValues::default()
+                }
+            };
+            send_stop_if_moving(&transport, &last).await;
+            let sent = log.lock().unwrap().clone();
+            if cancel_tick == 0 {
+                assert!(
+                    sent.is_empty(),
+                    "tick 0: centered sample must not send, log={sent:?}"
+                );
+            } else {
+                assert_eq!(
+                    sent.get(sent.len().wrapping_sub(2)).copied(),
+                    Some(PtzSend::PanTilt {
+                        pan: 0.0,
+                        tilt: 0.0,
+                        speed: 0.0,
+                    }),
+                    "tick {cancel_tick}: pan/tilt stop"
+                );
+                assert_eq!(
+                    sent.last().copied(),
+                    Some(PtzSend::Zoom {
+                        zoom: 0.0,
+                        speed: 0.0,
+                    }),
+                    "tick {cancel_tick}: zoom stop"
+                );
+            }
+            let channel = open_move(&sent);
+            assert!(
+                channel.is_none(),
+                "failing tick {cancel_tick}: {channel:?} move has no matching stop before idle; log={sent:?}"
+            );
+        }
     }
 }
