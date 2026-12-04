@@ -37,6 +37,10 @@ const api = useTauri();
 /** One in-flight `connect_camera` per id. A second caller awaits it instead of invoking again. */
 const connectInFlight = new Map<string, Promise<void>>();
 
+/** Ids dropped while an add_camera invoke is in flight; the reply must not push them back. */
+const removedWhileAddInFlight = new Set<string>();
+let addInFlightCount = 0;
+
 function plainCamera(source: CameraSource): CameraSource {
   return JSON.parse(JSON.stringify(source)) as CameraSource;
 }
@@ -78,14 +82,18 @@ export const useCameraStore = create<CameraStore>()(
         state.loading = true;
         state.error = null;
       });
+      addInFlightCount += 1;
       try {
         const created = await api.addCamera(source);
         const plain = plainCamera(created);
         set((state) => {
           // camera-added can upsert this id before the reply. Same merge as upsertCamera.
+          // After await, merge against fresh state and only touch this id + loading.
           const idx = state.cameras.findIndex((c) => c.id === plain.id);
           if (idx === -1) {
-            state.cameras.push(plain);
+            if (!removedWhileAddInFlight.has(plain.id)) {
+              state.cameras.push(plain);
+            }
           } else {
             const merged = plainCamera(plain);
             merged.status = state.cameras[idx].status;
@@ -101,6 +109,11 @@ export const useCameraStore = create<CameraStore>()(
           state.loading = false;
         });
         return null;
+      } finally {
+        addInFlightCount -= 1;
+        if (addInFlightCount === 0) {
+          removedWhileAddInFlight.clear();
+        }
       }
     },
 
@@ -270,6 +283,9 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     removeCameraLocal: (id) => {
+      if (addInFlightCount > 0) {
+        removedWhileAddInFlight.add(id);
+      }
       set((state) => {
         state.cameras = state.cameras.filter((c) => c.id !== id);
         if (state.activeCameraId === id) {
