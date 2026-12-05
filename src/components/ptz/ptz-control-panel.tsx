@@ -21,6 +21,17 @@ interface LivePose {
   zoom: number;
 }
 
+/** Skip a pose write when pan, tilt, and zoom each changed by less than this. */
+const POSE_EPSILON = 1e-6;
+
+function posesClose(a: LivePose, b: LivePose): boolean {
+  return (
+    Math.abs(a.pan - b.pan) < POSE_EPSILON &&
+    Math.abs(a.tilt - b.tilt) < POSE_EPSILON &&
+    Math.abs(a.zoom - b.zoom) < POSE_EPSILON
+  );
+}
+
 /** Fallback dead zone when profile DZ is not available on this panel. */
 const SPEED_AXIS_DEAD_ZONE = 0.05;
 
@@ -103,8 +114,10 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
   const [mouseActive, setMouseActive] = useState(false);
   const [ptzError, setPtzError] = useState<string | null>(null);
   const [livePose, setLivePose] = useState<LivePose | null>(null);
+  const livePoseRef = useRef<LivePose | null>(null);
   const splitRowRef = useRef<HTMLDivElement>(null);
   const draggingSplit = useRef(false);
+  const splitDragEndRef = useRef<(() => void) | null>(null);
   const mouseAxesRef = useRef({ pan: 0, tilt: 0, zoom: 0 });
 
   const controlProtocol = activeCamera?.control?.protocol;
@@ -205,12 +218,14 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
     setMouseZoom(0);
     setMouseActive(false);
     mouseAxesRef.current = { pan: 0, tilt: 0, zoom: 0 };
+    // Always drop the override. A None/Unknown/removed camera must not leave
+    // stale axes armed; the head stop is only valid while this camera can PTZ.
+    void clearManualPtzAxes().catch(() => {});
     if (!canPtz) return;
-    // Clears override; loop sends stop on cached transport (no connect/wake spam).
     void sendPtzStop().catch((err) => {
       setPtzError(getErrorMessage(err));
     });
-  }, [canPtz, sendPtzStop, getErrorMessage]);
+  }, [canPtz, clearManualPtzAxes, sendPtzStop, getErrorMessage]);
 
   /** Same exact action strings as Controller Remap → HID / OBSBOT OSC. */
   const fireCameraAction = useCallback(
@@ -249,27 +264,52 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
     [canPtz],
   );
 
+  // Joystick unmounts with `canPtz`, so pointerup never reaches stopCommand
+  // when the active camera loses PTZ mid-drag. Clear the override immediately.
+  useEffect(() => {
+    if (canPtz || !mouseActive) return;
+    stopCommand();
+  }, [canPtz, mouseActive, stopCommand]);
+
   // On unmount, clear mouse override so HID takes over.
   // Keyboard holds are cleared by app-level `useHotkeys` on blur/unmount.
   useEffect(() => {
     return () => {
       axisIpcThrottleRef.current?.cancel();
+      splitDragEndRef.current?.();
       void clearManualPtzAxes().catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- unmount only
   }, []);
 
   // Poll software-tracked camera pose (absolute coords used by presets).
+  // Skip hidden windows and unchanged poses so an idle panel does not re-render.
   useEffect(() => {
     if (!canPtz || !activeCameraId) {
-      setLivePose(null);
+      if (livePoseRef.current !== null) {
+        livePoseRef.current = null;
+        setLivePose(null);
+      }
       return;
     }
     let cancelled = false;
+    const publish = (pose: LivePose | null) => {
+      if (cancelled) return;
+      const prev = livePoseRef.current;
+      if (!pose) {
+        if (prev === null) return;
+        livePoseRef.current = null;
+        setLivePose(null);
+        return;
+      }
+      if (prev && posesClose(prev, pose)) return;
+      livePoseRef.current = pose;
+      setLivePose(pose);
+    };
     const tick = async () => {
+      if (cancelled || document.visibilityState === "hidden") return;
       try {
-        const pose = await getLastPtzPose(activeCameraId);
-        if (!cancelled) setLivePose(pose);
+        publish(await getLastPtzPose(activeCameraId));
       } catch {
         /* ignore transient IPC errors */
       }
@@ -285,6 +325,7 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
   const onSplitPointerDown = useCallback(
     (e: React.PointerEvent) => {
       e.preventDefault();
+      splitDragEndRef.current?.();
       draggingSplit.current = true;
       (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
       const onMove = (ev: PointerEvent) => {
@@ -295,13 +336,17 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
         const leftPct = ((ev.clientX - rect.left) / rect.width) * 100;
         setSplitPct(100 - leftPct);
       };
-      const onUp = () => {
+      const end = () => {
         draggingSplit.current = false;
         window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointerup", end);
+        window.removeEventListener("pointercancel", end);
+        if (splitDragEndRef.current === end) splitDragEndRef.current = null;
       };
+      splitDragEndRef.current = end;
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointerup", end);
+      window.addEventListener("pointercancel", end);
     },
     [setSplitPct],
   );

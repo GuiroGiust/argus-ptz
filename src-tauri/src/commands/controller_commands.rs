@@ -6,11 +6,16 @@ use std::sync::atomic::Ordering;
 use tauri::AppHandle;
 use tauri::{Emitter, Manager};
 
+use crate::models::hotkeys::write_atomic;
 use crate::models::ActiveProfileChanged;
+use crate::models::AppError;
+use crate::models::AppErrorDto;
 use crate::models::ControllerInfo;
 use crate::models::ControllerProfile;
 use crate::models::VendorProfile;
 use crate::state::AppState;
+
+type CmdResult<T> = Result<T, AppErrorDto>;
 
 fn sanitize_name(name: &str) -> String {
     name.to_lowercase()
@@ -19,29 +24,28 @@ fn sanitize_name(name: &str) -> String {
         .collect::<String>()
 }
 
-fn profiles_dir(app: &AppHandle) -> Result<PathBuf, String> {
+fn profiles_dir(app: &AppHandle) -> CmdResult<PathBuf> {
     let mut dir = app
         .path()
         .app_data_dir()
-        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
+        .map_err(|e| AppError::Internal(format!("Failed to resolve app data dir: {e}")))?;
     dir.push("profiles");
     Ok(dir)
 }
 
 #[tauri::command]
-pub async fn save_controller_profile(
-    app: AppHandle,
-    profile: ControllerProfile,
-) -> Result<(), String> {
+pub async fn save_controller_profile(app: AppHandle, profile: ControllerProfile) -> CmdResult<()> {
     let dir = profiles_dir(&app)?;
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create profiles dir: {e}"))?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| AppError::Internal(format!("Failed to create profiles dir: {e}")))?;
 
     let mut path = dir;
     path.push(format!("{}.json", sanitize_name(&profile.name)));
 
-    let json =
-        serde_json::to_string_pretty(&profile).map_err(|e| format!("Serialization error: {e}"))?;
-    fs::write(&path, &json).map_err(|e| format!("Failed to write profile: {e}"))?;
+    let json = serde_json::to_string_pretty(&profile)
+        .map_err(|e| AppError::Internal(format!("Serialization error: {e}")))?;
+    write_atomic(&path, &json)
+        .map_err(|e| AppError::Internal(format!("Failed to write profile: {e}")))?;
 
     // Register the controller display name so connect/disconnect sounds play
     let state = app.state::<AppState>();
@@ -53,32 +57,31 @@ pub async fn save_controller_profile(
 }
 
 #[tauri::command]
-pub async fn load_controller_profile(
-    app: AppHandle,
-    name: String,
-) -> Result<ControllerProfile, String> {
+pub async fn load_controller_profile(app: AppHandle, name: String) -> CmdResult<ControllerProfile> {
     let mut path = profiles_dir(&app)?;
     path.push(format!("{}.json", sanitize_name(&name)));
 
     let json = fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read profile '{name}': {e}"))?;
-    let profile: ControllerProfile = serde_json::from_str(&json)
-        .map_err(|e| format!("Failed to parse profile '{name}': {e}"))?;
+        .map_err(|e| AppError::Internal(format!("Failed to read profile '{name}': {e}")))?;
+    let profile: ControllerProfile = serde_json::from_str(&json).map_err(|e| {
+        AppError::ProfileParseError(format!("Failed to parse profile '{name}': {e}"))
+    })?;
     Ok(profile)
 }
 
 #[tauri::command]
-pub async fn list_controller_profiles(app: AppHandle) -> Result<Vec<String>, String> {
+pub async fn list_controller_profiles(app: AppHandle) -> CmdResult<Vec<String>> {
     let dir = profiles_dir(&app)?;
     if !dir.exists() {
         return Ok(Vec::new());
     }
 
     let mut profiles: Vec<String> = Vec::new();
-    let entries = fs::read_dir(&dir).map_err(|e| format!("Failed to list profiles: {e}"))?;
+    let entries = fs::read_dir(&dir)
+        .map_err(|e| AppError::Internal(format!("Failed to list profiles: {e}")))?;
 
     for entry in entries {
-        let entry = entry.map_err(|e| format!("Failed to read entry: {e}"))?;
+        let entry = entry.map_err(|e| AppError::Internal(format!("Failed to read entry: {e}")))?;
         let path = entry.path();
         if path.extension().is_some_and(|ext| ext == "json") {
             // Prefer the human-readable `name` field from the JSON (not the sanitized filename).
@@ -87,10 +90,7 @@ pub async fn list_controller_profiles(app: AppHandle) -> Result<Vec<String>, Str
                 .and_then(|json| serde_json::from_str::<ControllerProfile>(&json).ok())
                 .map(|p| p.name)
                 .filter(|n| !n.trim().is_empty())
-                .or_else(|| {
-                    path.file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                });
+                .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()));
             if let Some(name) = label {
                 profiles.push(name);
             }
@@ -103,19 +103,19 @@ pub async fn list_controller_profiles(app: AppHandle) -> Result<Vec<String>, Str
 }
 
 #[tauri::command]
-pub fn list_controllers(state: tauri::State<'_, AppState>) -> Result<Vec<ControllerInfo>, String> {
+pub fn list_controllers(state: tauri::State<'_, AppState>) -> CmdResult<Vec<ControllerInfo>> {
     let service = state
         .input_service
         .read()
-        .map_err(|e| format!("Lock error: {e}"))?;
+        .map_err(|e| AppError::Internal(format!("Lock error: {e}")))?;
     Ok(service.list_controllers())
 }
 
-fn vendor_profiles_dir(app: &AppHandle) -> Result<PathBuf, String> {
+fn vendor_profiles_dir(app: &AppHandle) -> CmdResult<PathBuf> {
     let mut dir = app
         .path()
         .app_data_dir()
-        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
+        .map_err(|e| AppError::Internal(format!("Failed to resolve app data dir: {e}")))?;
     dir.push("controller-profiles");
     Ok(dir)
 }
@@ -131,17 +131,32 @@ fn desanitize_vid_pid(filename: &str) -> String {
 
 /// List of common HID axis names that should be shown as suggestions.
 const COMMON_AXIS_NAMES: &[&str] = &[
-    "left_x", "left_y", "right_x", "right_y",
-    "lt", "rt", "dpad_x", "dpad_y",
-    "left_stick_x", "left_stick_y", "right_stick_x", "right_stick_y",
-    "accel_x", "accel_y", "accel_z",
-    "gyro_x", "gyro_y", "gyro_z",
-    "touch_x", "touch_y",
-    "battery", "temperature",
+    "left_x",
+    "left_y",
+    "right_x",
+    "right_y",
+    "lt",
+    "rt",
+    "dpad_x",
+    "dpad_y",
+    "left_stick_x",
+    "left_stick_y",
+    "right_stick_x",
+    "right_stick_y",
+    "accel_x",
+    "accel_y",
+    "accel_z",
+    "gyro_x",
+    "gyro_y",
+    "gyro_z",
+    "touch_x",
+    "touch_y",
+    "battery",
+    "temperature",
 ];
 
 #[tauri::command]
-pub fn has_vendor_profile(app: AppHandle, vid_pid: String) -> Result<bool, String> {
+pub fn has_vendor_profile(app: AppHandle, vid_pid: String) -> CmdResult<bool> {
     let dir = vendor_profiles_dir(&app)?;
     let mut path = dir;
     path.push(format!("{}.json", sanitize_vid_pid(&vid_pid)));
@@ -149,14 +164,18 @@ pub fn has_vendor_profile(app: AppHandle, vid_pid: String) -> Result<bool, Strin
 }
 
 #[tauri::command]
-pub fn load_vendor_profile(app: AppHandle, vid_pid: String) -> Result<VendorProfile, String> {
+pub fn load_vendor_profile(app: AppHandle, vid_pid: String) -> CmdResult<VendorProfile> {
     let dir = vendor_profiles_dir(&app)?;
     let mut path = dir;
     path.push(format!("{}.json", sanitize_vid_pid(&vid_pid)));
-    let json = fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read vendor profile '{vid_pid}': {e}"))?;
-    serde_json::from_str(&json)
-        .map_err(|e| format!("Failed to parse vendor profile '{vid_pid}': {e}"))
+    let json = fs::read_to_string(&path).map_err(|e| {
+        AppError::Internal(format!("Failed to read vendor profile '{vid_pid}': {e}"))
+    })?;
+    serde_json::from_str(&json).map_err(|e| {
+        AppErrorDto::from(AppError::ProfileParseError(format!(
+            "Failed to parse vendor profile '{vid_pid}': {e}"
+        )))
+    })
 }
 
 #[tauri::command]
@@ -165,14 +184,16 @@ pub fn save_vendor_profile(
     state: tauri::State<'_, AppState>,
     vid_pid: String,
     profile: VendorProfile,
-) -> Result<(), String> {
+) -> CmdResult<()> {
     let dir = vendor_profiles_dir(&app)?;
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create vendor profiles dir: {e}"))?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| AppError::Internal(format!("Failed to create vendor profiles dir: {e}")))?;
     let mut path = dir;
     path.push(format!("{}.json", sanitize_vid_pid(&vid_pid)));
     let json = serde_json::to_string_pretty(&profile)
-        .map_err(|e| format!("Serialization error: {e}"))?;
-    fs::write(&path, &json).map_err(|e| format!("Failed to write vendor profile: {e}"))?;
+        .map_err(|e| AppError::Internal(format!("Serialization error: {e}")))?;
+    write_atomic(&path, &json)
+        .map_err(|e| AppError::Internal(format!("Failed to write vendor profile: {e}")))?;
 
     // Update in-memory state so list_controllers returns correct has_vendor_profile
     if let Ok(service) = state.input_service.read() {
@@ -186,15 +207,16 @@ pub fn save_vendor_profile(
 }
 
 #[tauri::command]
-pub fn list_common_axis_names() -> Result<Vec<String>, String> {
+pub fn list_common_axis_names() -> CmdResult<Vec<String>> {
     Ok(COMMON_AXIS_NAMES.iter().map(|s| s.to_string()).collect())
 }
 
 #[tauri::command]
-pub fn open_profiles_folder(app: AppHandle) -> Result<(), String> {
+pub fn open_profiles_folder(app: AppHandle) -> CmdResult<()> {
     let dir = profiles_dir(&app)?;
     if !dir.exists() {
-        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create profiles dir: {e}"))?;
+        fs::create_dir_all(&dir)
+            .map_err(|e| AppError::Internal(format!("Failed to create profiles dir: {e}")))?;
     }
 
     #[cfg(target_os = "windows")]
@@ -202,21 +224,21 @@ pub fn open_profiles_folder(app: AppHandle) -> Result<(), String> {
         std::process::Command::new("explorer")
             .arg(&dir)
             .spawn()
-            .map_err(|e| format!("Failed to open explorer: {e}"))?;
+            .map_err(|e| AppError::Internal(format!("Failed to open explorer: {e}")))?;
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
             .arg(&dir)
             .spawn()
-            .map_err(|e| format!("Failed to open Finder: {e}"))?;
+            .map_err(|e| AppError::Internal(format!("Failed to open Finder: {e}")))?;
     }
     #[cfg(target_os = "linux")]
     {
         std::process::Command::new("xdg-open")
             .arg(&dir)
             .spawn()
-            .map_err(|e| format!("Failed to open file manager: {e}"))?;
+            .map_err(|e| AppError::Internal(format!("Failed to open file manager: {e}")))?;
     }
 
     Ok(())
@@ -233,11 +255,11 @@ pub fn stable_controller_key(controller_id: &str) -> String {
 }
 
 /// Path to the last-used-profiles mapping file
-fn last_used_profiles_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn last_used_profiles_path(app: &AppHandle) -> CmdResult<PathBuf> {
     let mut dir = app
         .path()
         .app_data_dir()
-        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
+        .map_err(|e| AppError::Internal(format!("Failed to resolve app data dir: {e}")))?;
     dir.push("last_used_profiles.json");
     Ok(dir)
 }
@@ -256,14 +278,16 @@ fn load_last_used_profiles(app: &AppHandle) -> HashMap<String, String> {
 }
 
 /// Save the last-used-profiles mapping to disk
-fn save_last_used_profiles(app: &AppHandle, mapping: &HashMap<String, String>) -> Result<(), String> {
+fn save_last_used_profiles(app: &AppHandle, mapping: &HashMap<String, String>) -> CmdResult<()> {
     let path = last_used_profiles_path(app)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create app data dir: {e}"))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| AppError::Internal(format!("Failed to create app data dir: {e}")))?;
     }
     let json = serde_json::to_string_pretty(mapping)
-        .map_err(|e| format!("Serialization error: {e}"))?;
-    fs::write(&path, &json).map_err(|e| format!("Failed to write last-used profiles: {e}"))?;
+        .map_err(|e| AppError::Internal(format!("Serialization error: {e}")))?;
+    write_atomic(&path, &json)
+        .map_err(|e| AppError::Internal(format!("Failed to write last-used profiles: {e}")))?;
     Ok(())
 }
 
@@ -273,14 +297,15 @@ pub async fn set_active_profile(
     state: tauri::State<'_, AppState>,
     controller_id: String,
     profile_name: String,
-) -> Result<(), String> {
+) -> CmdResult<()> {
     // Load profile from disk
     let mut path = profiles_dir(&app)?;
     path.push(format!("{}.json", sanitize_name(&profile_name)));
     let json = fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read profile '{profile_name}': {e}"))?;
-    let profile: ControllerProfile = serde_json::from_str(&json)
-        .map_err(|e| format!("Failed to parse profile '{profile_name}': {e}"))?;
+        .map_err(|e| AppError::Internal(format!("Failed to read profile '{profile_name}': {e}")))?;
+    let profile: ControllerProfile = serde_json::from_str(&json).map_err(|e| {
+        AppError::ProfileParseError(format!("Failed to parse profile '{profile_name}': {e}"))
+    })?;
 
     // Runtime map is per connected instance (full controller_id).
     if let Ok(mut profiles) = state.active_profiles.write() {
@@ -309,7 +334,7 @@ pub async fn clear_active_profile(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     controller_id: String,
-) -> Result<(), String> {
+) -> CmdResult<()> {
     if let Ok(mut profiles) = state.active_profiles.write() {
         profiles.remove(&controller_id);
     }
@@ -325,7 +350,77 @@ pub async fn clear_active_profile(
 
 #[cfg(test)]
 mod tests {
-    use super::stable_controller_key;
+    use super::{stable_controller_key, write_atomic};
+    use std::path::{Path, PathBuf};
+
+    fn scratch_file(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "argus_cfg_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("profile.json")
+    }
+
+    fn assert_no_tmp(path: &Path) {
+        let tmp = path.with_extension("json.tmp");
+        assert!(!tmp.exists(), "save left {}", tmp.display());
+    }
+
+    #[test]
+    fn atomic_write_round_trips_and_leaves_no_tmp() {
+        let path = scratch_file("roundtrip");
+        let contents = "{\"name\":\"a\"}";
+        write_atomic(&path, contents).unwrap();
+        assert_no_tmp(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_target() {
+        let path = scratch_file("replace");
+        write_atomic(&path, "first").unwrap();
+        write_atomic(&path, "second").unwrap();
+        assert_no_tmp(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn atomic_write_preplanted_stale_tmp_does_not_break_save() {
+        let path = scratch_file("stale");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::write(path.with_extension("json.tmp"), "STALE").unwrap();
+        write_atomic(&path, "new").unwrap();
+        assert_no_tmp(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// In-place `std::fs::write` keeps the same inode. Atomic replace publishes a new one.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_replaces_existing_file_without_truncating_in_place() {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = scratch_file("inode");
+        write_atomic(&path, "first").unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+        write_atomic(&path, "second").unwrap();
+        let after = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(
+            before, after,
+            "write truncated the existing file in place (inode unchanged)"
+        );
+        assert_no_tmp(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 
     #[test]
     fn stable_key_strips_instance_suffix() {

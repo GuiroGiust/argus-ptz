@@ -529,4 +529,130 @@ mod tests {
         assert_eq!(cmd[6], 0x03); // pan stop
         assert_eq!(cmd[7], 0x03); // tilt stop
     }
+
+    // ── Zoom position normalisation ──
+
+    #[test]
+    fn test_visca_raw_zoom_to_norm_range_and_clamp() {
+        // Optical range is 0…0x4000. Above that clamps to 1.0.
+        assert!((visca_raw_zoom_to_norm(0) - 0.0).abs() < 1e-12);
+        assert!((visca_raw_zoom_to_norm(0x2000) - 0.5).abs() < 1e-12);
+        assert!((visca_raw_zoom_to_norm(0x4000) - 1.0).abs() < 1e-12);
+        assert!((visca_raw_zoom_to_norm(0xFFFF) - 1.0).abs() < 1e-12);
+    }
+
+    // ── Stop / clear / inquiry exact bytes ──
+    //
+    // Command header is `0x80 | camera`. These builders take no address
+    // argument and always emit camera 1 (`0x81`). Camera 7 would be `0x87`
+    // with the same payload; the builders do not produce that header.
+
+    fn visca_addressed(camera: u8, payload: &[u8]) -> Vec<u8> {
+        let mut cmd = Vec::with_capacity(1 + payload.len());
+        cmd.push(0x80 | camera);
+        cmd.extend_from_slice(payload);
+        cmd
+    }
+
+    #[test]
+    fn test_stop_clear_inq_exact_bytes_camera_1_and_7() {
+        let pan_tilt_stop = [0x01, 0x06, 0x01, 0x00, 0x00, 0x03, 0x03, 0xFF];
+        let zoom_stop = [0x01, 0x04, 0x07, 0x00, 0xFF];
+        // Preset number 7 is only the payload byte; the header is the address.
+        let preset_clear_7 = [0x01, 0x04, 0x3F, 0x03, 0x07, 0xFF];
+        let pan_tilt_inq = [0x09, 0x06, 0x12, 0xFF];
+        let zoom_inq = [0x09, 0x04, 0x47, 0xFF];
+
+        let built = [
+            build_pan_tilt_stop(),
+            build_zoom_stop(),
+            build_preset_clear(7),
+            build_pan_tilt_position_inq(),
+            build_zoom_position_inq(),
+        ];
+        let payloads: [&[u8]; 5] = [
+            &pan_tilt_stop,
+            &zoom_stop,
+            &preset_clear_7,
+            &pan_tilt_inq,
+            &zoom_inq,
+        ];
+
+        for (cmd, payload) in built.iter().zip(payloads) {
+            assert_eq!(cmd, &visca_addressed(1, payload));
+            assert_eq!(visca_addressed(7, payload)[0], 0x87);
+            assert_ne!(cmd, &visca_addressed(7, payload));
+        }
+    }
+
+    #[test]
+    fn test_preset_clear_bounds() {
+        assert_eq!(
+            build_preset_clear(0),
+            vec![0x81, 0x01, 0x04, 0x3F, 0x03, 0x00, 0xFF]
+        );
+        assert_eq!(
+            build_preset_clear(255),
+            vec![0x81, 0x01, 0x04, 0x3F, 0x03, 0xFF, 0xFF]
+        );
+    }
+
+    // ── Nibble decode ──
+
+    #[test]
+    fn test_decode_nibbles_zero_ffff_and_non_nibble() {
+        assert_eq!(
+            decode_visca_u16_nibbles(&[0x00, 0x00, 0x00, 0x00]),
+            Some(0x0000)
+        );
+        assert_eq!(
+            decode_visca_u16_nibbles(&[0x0F, 0x0F, 0x0F, 0x0F]),
+            Some(0xFFFF)
+        );
+        // A non-nibble byte (high nibble set) contributes only its low nibble.
+        // 0xA5 → 5, 0x10 → 0, 0x20 → 0, 0x3F → F.
+        assert_eq!(
+            decode_visca_u16_nibbles(&[0xA5, 0x10, 0x20, 0x3F]),
+            Some(0x500F)
+        );
+        assert_eq!(decode_visca_u16_nibbles(&[0xFF]), None);
+        assert_eq!(decode_visca_u16_nibbles(&[0x00, 0x00, 0x00]), None);
+    }
+
+    // ── Inquiry reply rejection ──
+
+    #[test]
+    fn test_parse_pan_tilt_position_reply_rejects_short_and_garbage() {
+        assert!(parse_pan_tilt_position_reply(&[]).is_none());
+        assert!(parse_pan_tilt_position_reply(&[0x90]).is_none());
+        assert!(
+            parse_pan_tilt_position_reply(&[0x90, 0x50, 0x01, 0x02, 0x03, 0x04, 0xFF]).is_none()
+        );
+        // Bare completion body, one byte short of pan4+tilt4.
+        assert!(parse_pan_tilt_position_reply(&[
+            0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ])
+        .is_none());
+        // Command, not a completion.
+        assert!(parse_pan_tilt_position_reply(&[0x81, 0x09, 0x06, 0x12, 0xFF]).is_none());
+        // ACK (`41`) instead of inquiry completion (`50`).
+        assert!(parse_pan_tilt_position_reply(&[
+            0x90, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF
+        ])
+        .is_none());
+        assert!(parse_pan_tilt_position_reply(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]).is_none());
+    }
+
+    #[test]
+    fn test_parse_zoom_position_reply_rejects_short_and_garbage() {
+        assert!(parse_zoom_position_reply(&[]).is_none());
+        assert!(parse_zoom_position_reply(&[0x90, 0x50]).is_none());
+        // Body is `50` + 3 nibble bytes: one short of 4 nibbles + terminator slot.
+        assert!(parse_zoom_position_reply(&[0x90, 0x50, 0x02, 0x00, 0x00]).is_none());
+        assert!(parse_zoom_position_reply(&[0x50, 0x02, 0x00, 0x00, 0x00]).is_none());
+        assert!(parse_zoom_position_reply(&[0x81, 0x09, 0x04, 0x47, 0xFF]).is_none());
+        assert!(parse_zoom_position_reply(&[0x90, 0x41, 0x02, 0x00, 0x00, 0x00, 0xFF]).is_none());
+        assert!(parse_zoom_position_reply(&[0xFF, 0x50, 0x00, 0x00, 0x00, 0x00, 0xFF]).is_none());
+        assert!(parse_zoom_position_reply(&[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE]).is_none());
+    }
 }

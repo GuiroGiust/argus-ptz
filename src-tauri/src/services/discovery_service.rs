@@ -15,7 +15,65 @@ const VISCA_PORT: u16 = 52381;
 const BROADCAST_ADDR: &str = "255.255.255.255";
 const SCAN_INTERVAL: Duration = Duration::from_secs(10);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(2);
-const VISCA_INQUIRY: [u8; 5] = [0x81, 0x08, 0x00, 0x02, 0xFF];
+
+/// Sony VISCA-over-IP header: payload type (u16), payload length (u16), sequence (u32).
+const VISCA_IP_HEADER_LEN: usize = 8;
+/// Inquiry payload type. Command is `0x0100`; reply is `0x0111`.
+const VISCA_IP_INQUIRY: u16 = 0x0110;
+/// CAM_VersionInq (`81 09 00 02 FF`). Cameras answer `90 50 … FF`, not another `81` packet.
+const VISCA_VERSION_INQ: [u8; 5] = [0x81, 0x09, 0x00, 0x02, 0xFF];
+
+fn visca_over_ip_packet(payload_type: u16, sequence: u32, payload: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(VISCA_IP_HEADER_LEN + payload.len());
+    packet.extend_from_slice(&payload_type.to_be_bytes());
+    packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    packet.extend_from_slice(&sequence.to_be_bytes());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+fn visca_over_ip_inquiry() -> Vec<u8> {
+    visca_over_ip_packet(VISCA_IP_INQUIRY, 1, &VISCA_VERSION_INQ)
+}
+
+fn is_visca_ip_payload_type(first: u8, second: u8) -> bool {
+    matches!(
+        (first, second),
+        (0x01, 0x00 | 0x10 | 0x11) | (0x02, 0x00 | 0x01)
+    )
+}
+
+/// ACK (`z0 4y FF`), completion (`z0 5y FF`), or error (`z0 6y … FF`).
+/// `z` is the camera address + 8 (`9`..=`F`); `80` would be the controller itself.
+fn is_visca_reply_payload(payload: &[u8]) -> bool {
+    let Some((&addr, rest)) = payload.split_first() else {
+        return false;
+    };
+    let Some((&terminator, body)) = rest.split_last() else {
+        return false;
+    };
+    let Some(&kind) = body.first() else {
+        return false;
+    };
+    terminator == 0xFF
+        && (0x90..=0xF0).contains(&addr)
+        && addr & 0x0F == 0
+        && matches!(kind >> 4, 4..=6)
+        && body.iter().all(|byte| *byte < 0x80)
+}
+
+/// Payload of a camera reply, either raw VISCA or behind an 8-byte VISCA-over-IP header.
+fn extract_visca_reply(packet: &[u8]) -> Option<&[u8]> {
+    if packet.len() >= VISCA_IP_HEADER_LEN + 3 && is_visca_ip_payload_type(packet[0], packet[1]) {
+        let rest = &packet[VISCA_IP_HEADER_LEN..];
+        let declared = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+        if (3..=rest.len()).contains(&declared) && is_visca_reply_payload(&rest[..declared]) {
+            return Some(&rest[..declared]);
+        }
+        return is_visca_reply_payload(rest).then_some(rest);
+    }
+    is_visca_reply_payload(packet).then_some(packet)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiscoveredDeviceEvent {
@@ -204,8 +262,9 @@ fn perform_udp_scan(
 ) -> Result<Vec<DiscoveredDevice>, String> {
     let mut devices: Vec<DiscoveredDevice> = Vec::new();
 
+    let inquiry = visca_over_ip_inquiry();
     socket
-        .send_to(&VISCA_INQUIRY, target)
+        .send_to(&inquiry, target)
         .map_err(|e| format!("send failed: {e}"))?;
 
     let mut buf = [0u8; 1024];
@@ -214,6 +273,9 @@ fn perform_udp_scan(
             Ok((size, src)) => {
                 let response = &buf[..size];
                 if let Some(device) = parse_visca_response(response, src) {
+                    if devices.iter().any(|known| known.id == device.id) {
+                        continue;
+                    }
                     devices.push(device);
                 }
             }
@@ -231,13 +293,7 @@ fn perform_udp_scan(
 }
 
 fn parse_visca_response(response: &[u8], src: SocketAddr) -> Option<DiscoveredDevice> {
-    if response.len() < 3 {
-        return None;
-    }
-
-    if response[0] != 0x81 {
-        return None;
-    }
+    extract_visca_reply(response)?;
 
     let ip = src.ip().to_string();
     let name = format!("VISCA Camera ({ip})");
@@ -296,4 +352,134 @@ fn enumerate_webcams() -> Result<Vec<DiscoveredDevice>, String> {
 
     tracing::debug!("discovery thread: found {} webcam(s)", devices.len());
     Ok(devices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_at(packet: &[u8], ip: &str) -> Option<DiscoveredDevice> {
+        let src: SocketAddr = format!("{ip}:52381").parse().expect("addr");
+        parse_visca_response(packet, src)
+    }
+
+    fn assert_camera(packet: &[u8]) {
+        let device = parse_at(packet, "192.0.2.20").expect("camera reply");
+        assert_eq!(device.address, "192.0.2.20");
+        assert_eq!(device.protocol, CameraProtocol::ViscaUdp);
+        assert_eq!(device.port, Some(VISCA_PORT));
+        assert_eq!(device.id, "visca-udp-192.0.2.20:52381");
+        assert_eq!(device.name, "VISCA Camera (192.0.2.20)");
+    }
+
+    #[test]
+    fn discovery_inquiry_is_framed_version_inq() {
+        assert_eq!(
+            visca_over_ip_inquiry(),
+            [0x01, 0x10, 0x00, 0x05, 0x00, 0x00, 0x00, 0x01, 0x81, 0x09, 0x00, 0x02, 0xFF,]
+        );
+    }
+
+    #[test]
+    fn discovery_parse_raw_version_reply() {
+        assert_camera(&[0x90, 0x50, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0xFF]);
+    }
+
+    #[test]
+    fn discovery_parse_raw_ack() {
+        assert_camera(&[0x90, 0x41, 0xFF]);
+    }
+
+    #[test]
+    fn discovery_parse_raw_completion() {
+        assert_camera(&[0x90, 0x51, 0xFF]);
+    }
+
+    #[test]
+    fn discovery_parse_raw_error_and_second_address() {
+        assert_camera(&[0x90, 0x60, 0x02, 0xFF]);
+        assert_camera(&[0xA0, 0x50, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn discovery_parse_ip_header_version_reply() {
+        let payload = [0x90, 0x50, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0xFF];
+        assert_camera(&visca_over_ip_packet(0x0111, 1, &payload));
+    }
+
+    #[test]
+    fn discovery_parse_ip_header_ack_ignores_trailing_bytes() {
+        let mut packet = visca_over_ip_packet(0x0111, 7, &[0x90, 0x41, 0xFF]);
+        packet.extend_from_slice(&[0x00, 0x11]);
+        assert_camera(&packet);
+    }
+
+    #[test]
+    fn discovery_parse_ip_header_accepts_length_mismatch_when_body_is_reply() {
+        // Length field is 0, but the bytes after the header are a real completion.
+        let mut packet = vec![0x01, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+        packet.extend_from_slice(&[0x90, 0x51, 0xFF]);
+        assert_camera(&packet);
+    }
+
+    #[test]
+    fn discovery_parse_rejects_junk_and_commands() {
+        assert!(parse_at(&[], "192.0.2.20").is_none());
+        assert!(parse_at(&[0x00, 0x11, 0x22, 0x33, 0x44], "192.0.2.20").is_none());
+        assert!(parse_at(&[0x81, 0x09, 0x00, 0x02, 0xFF], "192.0.2.20").is_none());
+        assert!(parse_at(&[0x90, 0x41], "192.0.2.20").is_none());
+        assert!(parse_at(&[0x90, 0x00, 0xFF], "192.0.2.20").is_none());
+        assert!(parse_at(&[0x90, 0x41, 0xFF, 0x00], "192.0.2.20").is_none());
+        assert!(parse_at(&visca_over_ip_inquiry(), "192.0.2.20").is_none());
+        let junk = visca_over_ip_packet(0x0111, 1, &[0x00, 0x11, 0x22, 0xFF]);
+        assert!(parse_at(&junk, "192.0.2.20").is_none());
+        let buried = visca_over_ip_packet(0x0111, 1, &[0x00, 0x90, 0x41, 0xFF]);
+        assert!(parse_at(&buried, "192.0.2.20").is_none());
+    }
+
+    #[test]
+    fn discovery_parse_rejects_controller_source_address() {
+        assert!(parse_at(&[0x80, 0x41, 0xFF], "192.0.2.20").is_none());
+        assert!(parse_at(&[0x80, 0x50, 0x00, 0xFF], "192.0.2.20").is_none());
+        let framed = visca_over_ip_packet(0x0111, 1, &[0x80, 0x51, 0xFF]);
+        assert!(parse_at(&framed, "192.0.2.20").is_none());
+        assert_camera(&[0xF0, 0x51, 0xFF]);
+    }
+
+    #[test]
+    fn discovery_loopback_scan_on_127_0_0_1() {
+        let camera = UdpSocket::bind("127.0.0.1:0").expect("bind mock camera");
+        camera
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("camera timeout");
+        let camera_addr = camera.local_addr().expect("camera addr");
+
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind scanner");
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("scanner timeout");
+
+        let server = thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let (n, peer) = camera.recv_from(&mut buf).expect("recv inquiry");
+            let inquiry = buf[..n].to_vec();
+            let ack = visca_over_ip_packet(0x0111, 1, &[0x90, 0x41, 0xFF]);
+            camera.send_to(&ack, peer).expect("send framed ack");
+            camera
+                .send_to(&[0x90, 0x51, 0xFF], peer)
+                .expect("send raw completion");
+            inquiry
+        });
+
+        let devices = perform_udp_scan(&client, camera_addr).expect("scan");
+        let inquiry = server.join().expect("mock camera");
+
+        assert_eq!(inquiry, visca_over_ip_inquiry());
+        assert_eq!(devices.len(), 1, "ack + completion are one camera");
+        let device = &devices[0];
+        assert_eq!(device.address, "127.0.0.1");
+        assert_eq!(device.protocol, CameraProtocol::ViscaUdp);
+        assert_eq!(device.port, Some(VISCA_PORT));
+        assert_eq!(device.id, format!("visca-udp-127.0.0.1:{VISCA_PORT}"));
+    }
 }

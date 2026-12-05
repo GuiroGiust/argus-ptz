@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getErrorMessage } from "../../lib/error-message";
 import { useHotkeyStore } from "../../stores/hotkey-store";
 import {
   applyModifierKeyState,
@@ -27,6 +28,9 @@ export function HotkeysPanel() {
     other: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  // One chord or clear per record. `busy` updates on the next render, so a
+  // second keydown in the same turn would still see the listener armed.
+  const recordShotRef = useRef(false);
 
   const filterLower = filter.trim().toLowerCase();
 
@@ -61,7 +65,7 @@ export function HotkeysPanel() {
             : `${formatChord(chord)} → ${action}`,
         );
       } catch (e) {
-        setStatus(String(e));
+        setStatus(getErrorMessage(e));
       } finally {
         setBusy(false);
         setRecordingAction(null);
@@ -72,7 +76,10 @@ export function HotkeysPanel() {
 
   // Capture keys while recording (physical modifier latch, same as runtime).
   useEffect(() => {
-    if (!recordingAction) return;
+    if (!recordingAction) {
+      recordShotRef.current = false;
+      return;
+    }
 
     const mods = { ctrl: false, alt: false, shift: false };
 
@@ -85,12 +92,20 @@ export function HotkeysPanel() {
         return;
       }
 
+      // Ignore every key after the first chord or clear until it settles.
+      if (recordShotRef.current) return;
+
       if (e.code === "Escape") {
         setRecordingAction(null);
         setStatus("Record cancelled");
         return;
       }
+
+      // Held Backspace/Delete auto-repeats; a repeat is not another clear.
+      if (e.repeat) return;
+
       if (e.code === "Backspace" || e.code === "Delete") {
+        recordShotRef.current = true;
         const action = recordingAction!;
         setBusy(true);
         void clearBinding(action)
@@ -98,15 +113,18 @@ export function HotkeysPanel() {
             setStatus(`Cleared binding for ${action}`);
             setRecordingAction(null);
           })
-          .catch((err) => setStatus(String(err)))
+          .catch((err) => {
+            setStatus(getErrorMessage(err));
+            setRecordingAction(null);
+          })
           .finally(() => setBusy(false));
         return;
       }
 
-      if (e.repeat) return;
       const chord = chordFromEventWithMods(e, mods);
       if (!chord) return; // wait for non-modifier key
 
+      recordShotRef.current = true;
       void applyChord(recordingAction!, chord, false);
     }
 
@@ -132,7 +150,7 @@ export function HotkeysPanel() {
       setStatus("Defaults restored");
       setPendingConflict(null);
     } catch (e) {
-      setStatus(String(e));
+      setStatus(getErrorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -260,7 +278,7 @@ export function HotkeysPanel() {
                       onClick={() => {
                         void clearBinding(action)
                           .then(() => setStatus(`Cleared ${action}`))
-                          .catch((err) => setStatus(String(err)));
+                          .catch((err) => setStatus(getErrorMessage(err)));
                       }}
                       className="shrink-0 rounded px-2 py-1 text-xs border border-border text-content-secondary hover:border-red-500/60 hover:text-red-400 disabled:opacity-30 transition-colors"
                       title="Clear binding"

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 
 import { useTauri } from "../../hooks/use-tauri";
 import { useCameraStore } from "../../stores/camera-store";
@@ -17,13 +17,13 @@ function parseOffset(next: unknown): [number, number, number] {
   return [0, 0, 0];
 }
 
-export function PresetGrid({ compact = false, fillHeight = false }: PresetGridProps) {
+export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight = false }: PresetGridProps) {
   const activeCameraId = useCameraStore((s) => s.activeCameraId);
   const activeCamera = useCameraStore((s) =>
     s.cameras.find((c) => c.id === s.activeCameraId),
   );
   const patchPresetOffset = useCameraStore((s) => s.patchPresetOffset);
-  const fetchCameras = useCameraStore((s) => s.fetchCameras);
+  const upsertCamera = useCameraStore((s) => s.upsertCamera);
   const {
     recallPreset,
     deletePreset,
@@ -81,14 +81,14 @@ export function PresetGrid({ compact = false, fillHeight = false }: PresetGridPr
           zoom: existing?.zoom ?? 0,
           focus: existing?.focus ?? 0,
         });
-        await fetchCameras();
+        // save_preset emits camera-updated; use-camera-events upserts the camera.
       } catch (e) {
         setError(getErrorMessage(e));
       } finally {
         setBusy(false);
       }
     },
-    [activeCameraId, activeCamera, busy, savePreset, fetchCameras, getErrorMessage],
+    [activeCameraId, activeCamera, busy, savePreset, getErrorMessage],
   );
 
   const handleTileActivate = useCallback(
@@ -119,14 +119,23 @@ export function PresetGrid({ compact = false, fillHeight = false }: PresetGridPr
       setError(null);
       try {
         await deletePreset(activeCameraId, number);
-        await fetchCameras();
+        // delete_preset emits only preset-deleted, so drop the slot locally.
+        // Read the camera after the await so a CAMERA_UPDATED that landed
+        // in-flight (name, speed, offset, is_active) is not overwritten.
+        // upsertCamera itself preserves only status.
+        const current = useCameraStore.getState().cameras.find((c) => c.id === activeCameraId);
+        if (!current) return;
+        upsertCamera({
+          ...current,
+          presets: current.presets.filter((p) => p.number !== number),
+        });
       } catch (err) {
         setError(getErrorMessage(err));
       } finally {
         setBusy(false);
       }
     },
-    [activeCameraId, deletePreset, fetchCameras, getErrorMessage],
+    [activeCameraId, deletePreset, upsertCamera, getErrorMessage],
   );
 
   /** Config only — never sends PTZ / transport commands. */
@@ -342,4 +351,4 @@ export function PresetGrid({ compact = false, fillHeight = false }: PresetGridPr
       </div>
     </div>
   );
-}
+});

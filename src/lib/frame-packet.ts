@@ -3,16 +3,6 @@ export enum PixelFormat {
   Jpeg = 1,
 }
 
-/** Legacy wire format (base64 JSON) — kept for reference / dual-path tests. */
-export interface FramePacketDto {
-  camera_id: string;
-  width: number;
-  height: number;
-  format: PixelFormat;
-  timestamp_ms: number;
-  data_b64: string;
-}
-
 /** Internal frame used for rendering. */
 export interface FramePacket {
   camera_id: string;
@@ -61,13 +51,6 @@ export function parseBinaryFrame(raw: unknown): FramePacket | null {
   const width = buf[8] | (buf[9] << 8);
   const height = buf[10] | (buf[11] << 8);
   // stride at 12..16 unused for JPEG
-  const ts =
-    buf[16] |
-    (buf[17] << 8) |
-    (buf[18] << 16) |
-    (buf[19] << 24) |
-    // full u64: use DataView for high bits
-    0;
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const timestamp_ms = Number(view.getBigUint64(16, true));
   const idLen = view.getUint32(24, true);
@@ -86,53 +69,9 @@ export function parseBinaryFrame(raw: unknown): FramePacket | null {
     width,
     height,
     format,
-    timestamp_ms: timestamp_ms || ts,
+    timestamp_ms,
     data,
   };
-}
-
-/** Legacy base64 DTO parse (fallback). */
-export function parseFramePacket(dto: FramePacketDto): FramePacket {
-  if (!dto.data_b64) {
-    return {
-      camera_id: dto.camera_id,
-      width: dto.width,
-      height: dto.height,
-      format: PixelFormat.Jpeg,
-      timestamp_ms: dto.timestamp_ms,
-      data: new Uint8Array(0),
-    };
-  }
-
-  let format: PixelFormat;
-  if (typeof dto.format === "number") {
-    format = dto.format === PixelFormat.Jpeg ? PixelFormat.Jpeg : PixelFormat.Rgba8;
-  } else {
-    format = PixelFormat.Jpeg;
-  }
-
-  try {
-    const binary = atob(dto.data_b64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return {
-      camera_id: dto.camera_id,
-      width: dto.width,
-      height: dto.height,
-      format,
-      timestamp_ms: dto.timestamp_ms,
-      data: bytes,
-    };
-  } catch {
-    return {
-      camera_id: dto.camera_id,
-      width: dto.width,
-      height: dto.height,
-      format,
-      timestamp_ms: dto.timestamp_ms,
-      data: new Uint8Array(0),
-    };
-  }
 }
 
 export interface WebcamDeviceInfo {

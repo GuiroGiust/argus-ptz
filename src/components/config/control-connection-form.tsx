@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../../lib/error-message";
 import type { CameraProtocol, ControlConnectionSettings, UvcSettings } from "../../lib/constants";
 import { DEFAULTS } from "../../lib/constants";
 
@@ -27,6 +28,22 @@ interface ControlConnectionFormProps {
   testResult?: string | null;
 }
 
+const PORT_ERROR = "Port must be 1-65535";
+
+/** Empty commits 0 (protocol default). 1–65535 commits. Anything else stays in the draft. */
+function parsePortDraft(raw: string): { ok: true; port: number } | { ok: false } {
+  const text = raw.trim();
+  if (text === "") return { ok: true, port: 0 };
+  if (!/^[0-9]+$/.test(text)) return { ok: false };
+  const port = Number(text);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false };
+  return { ok: true, port };
+}
+
+function portFieldText(port: number): string {
+  return port > 0 ? String(port) : "";
+}
+
 export function ControlConnectionForm({
   value,
   onChange,
@@ -45,6 +62,9 @@ export function ControlConnectionForm({
   const [serialPorts, setSerialPorts] = useState<SerialPortDto[]>([]);
   const [portsLoading, setPortsLoading] = useState(false);
   const [portsError, setPortsError] = useState<string | null>(null);
+  // String draft so 70000 / -5 never become a non-u16 on the camera.
+  const [portText, setPortText] = useState(() => portFieldText(value.port));
+  const [portError, setPortError] = useState<string | null>(null);
 
   const refreshSerialPorts = useCallback(async () => {
     setPortsLoading(true);
@@ -54,7 +74,7 @@ export function ControlConnectionForm({
       setSerialPorts(list ?? []);
     } catch (e) {
       setSerialPorts([]);
-      setPortsError(String(e));
+      setPortsError(getErrorMessage(e));
     } finally {
       setPortsLoading(false);
     }
@@ -65,8 +85,36 @@ export function ControlConnectionForm({
     void refreshSerialPorts();
   }, [isSerial, refreshSerialPorts]);
 
+  // Camera switches remount this form. Here, follow only an external port
+  // change (discovery). Keep a draft that already parses to that port, and
+  // never touch the draft when another field is edited.
+  const prevPortRef = useRef(value.port);
+
+  useEffect(() => {
+    const prevPort = prevPortRef.current;
+    prevPortRef.current = value.port;
+    if (prevPort === value.port) return;
+    setPortText((current) => {
+      const parsed = parsePortDraft(current);
+      if (parsed.ok && parsed.port === value.port) return current;
+      return portFieldText(value.port);
+    });
+    setPortError(null);
+  }, [value.port]);
+
   function update(changes: Partial<ControlConnectionSettings>) {
     onChange({ ...value, ...changes });
+  }
+
+  function onPortInput(raw: string) {
+    setPortText(raw);
+    const parsed = parsePortDraft(raw);
+    if (!parsed.ok) {
+      setPortError(PORT_ERROR);
+      return;
+    }
+    setPortError(null);
+    update({ port: parsed.port });
   }
 
   const uvcLabel =
@@ -207,16 +255,21 @@ export function ControlConnectionForm({
           <Field label="Port">
             <input
               type="number"
-              value={value.port || ""}
-              onChange={(e) => update({ port: parseInt(e.target.value) || 0 })}
+              aria-label="Port"
+              value={portText}
+              onChange={(e) => onPortInput(e.target.value)}
               disabled={d}
               placeholder={String(
                 value.protocol === "ObsbotOsc" ? DEFAULTS.OBSBOT_OSC_PORT : DEFAULTS.VISCA_UDP_PORT
               )}
               min={1}
               max={65535}
+              aria-invalid={portError ? true : undefined}
               className="w-full bg-surface-secondary border border-border rounded-md px-3 py-1.5 text-sm text-content-primary outline-none focus:border-accent transition-colors disabled:opacity-60 placeholder:text-content-secondary/50 font-mono"
             />
+            {portError && (
+              <p className="text-[11px] text-red-400 mt-1">{portError}</p>
+            )}
           </Field>
         </>
       ) : null)}

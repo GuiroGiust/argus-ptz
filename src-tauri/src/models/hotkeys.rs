@@ -214,13 +214,34 @@ pub fn load_hotkey_bindings(app_data_dir: &Path) -> Result<HotkeyBindingsFile, S
     Ok(file)
 }
 
+/// Temp file, fsync, then rename, so a crash or power loss mid-write cannot
+/// truncate the previous JSON. On Windows, rename replaces an existing file but
+/// fails while another process holds it open (AV scan, OneDrive sync); then fall
+/// back to a direct write. Shared with controller_commands.rs.
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let tmp_path = path.with_extension("json.tmp");
+    let mut tmp = std::fs::File::create(&tmp_path)?;
+    tmp.write_all(contents.as_bytes())?;
+    tmp.sync_all()?;
+    // Close before rename: an open handle blocks the rename on Windows.
+    drop(tmp);
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        tracing::warn!(path = %path.display(), error = %e, "atomic rename failed, writing in place");
+        std::fs::write(path, contents)?;
+        std::fs::remove_file(&tmp_path).ok();
+    }
+    Ok(())
+}
+
 pub fn save_hotkey_bindings(app_data_dir: &Path, file: &HotkeyBindingsFile) -> Result<(), String> {
     std::fs::create_dir_all(app_data_dir)
         .map_err(|e| format!("Failed to create app data dir: {e}"))?;
     let path = hotkey_bindings_path(app_data_dir);
     let json = serde_json::to_string_pretty(file)
         .map_err(|e| format!("Failed to serialize hotkeys: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("Failed to write HotkeyBindings.json: {e}"))?;
+    write_atomic(&path, &json).map_err(|e| format!("Failed to write HotkeyBindings.json: {e}"))?;
     Ok(())
 }
 
@@ -302,5 +323,103 @@ mod tests {
         assert_eq!(code_to_label("KeyQ"), "Q");
         assert_eq!(code_to_label("Digit5"), "5");
         assert_eq!(code_to_label("F12"), "F12");
+    }
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "argus_hotkey_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn bindings_with(key: &str) -> HotkeyBindingsFile {
+        let mut bindings = HashMap::new();
+        bindings.insert("Pan Left".into(), HotkeyChord::new(true, false, false, key));
+        HotkeyBindingsFile {
+            version: 1,
+            bindings,
+        }
+    }
+
+    fn assert_no_tmp(dir: &Path) {
+        let tmp = hotkey_bindings_path(dir).with_extension("json.tmp");
+        assert!(!tmp.exists(), "save left {}", tmp.display());
+    }
+
+    #[test]
+    fn save_round_trips_and_leaves_no_tmp() {
+        let dir = scratch_dir("roundtrip");
+        let file = bindings_with("KeyA");
+        save_hotkey_bindings(&dir, &file).unwrap();
+        assert_no_tmp(&dir);
+        assert_eq!(load_hotkey_bindings(&dir).unwrap(), file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_replaces_existing_target() {
+        let dir = scratch_dir("replace");
+        save_hotkey_bindings(&dir, &bindings_with("KeyA")).unwrap();
+        let next = bindings_with("KeyB");
+        save_hotkey_bindings(&dir, &next).unwrap();
+        assert_no_tmp(&dir);
+        assert_eq!(load_hotkey_bindings(&dir).unwrap(), next);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_with_preplanted_stale_tmp_round_trips() {
+        let dir = scratch_dir("stale");
+        let path = hotkey_bindings_path(&dir);
+        std::fs::write(&path, b"{\"version\":1,\"bindings\":{}}").unwrap();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, b"{truncated stale tmp").unwrap();
+        let file = bindings_with("KeyC");
+        save_hotkey_bindings(&dir, &file).unwrap();
+        assert_no_tmp(&dir);
+        assert_eq!(load_hotkey_bindings(&dir).unwrap(), file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_truncated_json_still_errs() {
+        let dir = scratch_dir("truncated");
+        let path = hotkey_bindings_path(&dir);
+        std::fs::write(&path, b"{\"version\":1,\"bindings\":{\"Pan Left\":").unwrap();
+        let err = load_hotkey_bindings(&dir).unwrap_err();
+        assert!(
+            err.starts_with("Failed to parse HotkeyBindings.json:"),
+            "truncated json must still error, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In-place `std::fs::write` keeps the same inode. Atomic replace (write temp, rename
+    /// over the target) publishes a new inode, so a crash mid-write cannot truncate the
+    /// previous file.
+    #[cfg(unix)]
+    #[test]
+    fn save_replaces_existing_file_without_truncating_in_place() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = scratch_dir("inode");
+        let path = hotkey_bindings_path(&dir);
+        save_hotkey_bindings(&dir, &bindings_with("KeyA")).unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+        save_hotkey_bindings(&dir, &bindings_with("KeyB")).unwrap();
+        let after = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(
+            before, after,
+            "save truncated the existing file in place (inode unchanged)"
+        );
+        assert_no_tmp(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -163,8 +163,18 @@ mod tests {
 
     #[test]
     fn bezier_nonmonotonic_falls_back() {
-        let bezier = BezierParams { x1: 0.5, y1: 0.5, x2: 0.5, y2: 0.5 };
-        assert_approx(apply_curve(0.5, CurveType::Bezier, bezier), 0.5);
+        // Same handles as src/lib/bezier-math.test.ts: x outside [0, 1] is non-monotonic.
+        let non_monotonic = BezierParams { x1: -0.1, y1: 0.0, x2: 1.0, y2: 1.0 };
+        assert!(!is_monotonic(&non_monotonic));
+        assert_approx(evaluate_bezier(0.25, &non_monotonic), 0.25);
+        assert_approx(evaluate_bezier(0.5, &non_monotonic), 0.5);
+        assert_approx(apply_curve(0.5, CurveType::Bezier, non_monotonic.clone()), 0.5);
+        assert_approx(apply_curve(-0.5, CurveType::Bezier, non_monotonic), -0.5);
+
+        let second_non_monotonic = BezierParams { x1: 0.0, y1: 0.0, x2: 1.5, y2: 1.0 };
+        assert!(!is_monotonic(&second_non_monotonic));
+        assert_approx(evaluate_bezier(0.5, &second_non_monotonic), 0.5);
+        assert_approx(apply_curve(0.5, CurveType::Bezier, second_non_monotonic), 0.5);
     }
 
     #[test]

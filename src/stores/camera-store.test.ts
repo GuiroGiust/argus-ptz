@@ -1,0 +1,730 @@
+// @vitest-environment node
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const h = vi.hoisted(() => ({
+  invoke: vi.fn(async (_cmd: string, _args?: Record<string, unknown>): Promise<unknown> => undefined),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke }));
+
+import type { CameraPreset, CameraSource } from "../lib/constants";
+import { useCameraStore } from "./camera-store";
+
+const dto = { code: "Internal", message: "camera unavailable", detail: null };
+
+/** `fetch` / `select` start `connectCamera` without awaiting it. One turn finishes that probe. */
+async function settleSpawnedConnect(): Promise<void> {
+  await Promise.resolve();
+}
+
+function preset(number: number): CameraPreset {
+  return {
+    id: `p${number}`,
+    number,
+    name: `P${number}`,
+    pan: number / 10,
+    tilt: 0,
+    zoom: 0,
+    focus: 0,
+  };
+}
+
+/** Dialog edits from `snapshot`, live connection fields from `live`. */
+function withLiveFields(snapshot: CameraSource, live: CameraSource): CameraSource {
+  return {
+    ...snapshot,
+    status: live.status,
+    is_active: live.is_active,
+    presets: live.presets,
+    preset_offset: live.preset_offset,
+  };
+}
+
+function dialogSaveScene() {
+  const live = camera({
+    id: "cam-1",
+    source_name: "Old",
+    status: "Streaming",
+    is_active: true,
+    presets: [preset(1), preset(2), preset(3)],
+    preset_offset: [0.2, -0.4, 0.6],
+    control: {
+      protocol: "ViscaUdp",
+      ip_address: "10.0.0.8",
+      port: 1259,
+      serial_port: "",
+      default_pan_tilt_speed: 10,
+      default_zoom_speed: 5,
+    },
+    video: { protocol: "None", source_name: "old-src", url: "" },
+  });
+  const snapshot = camera({
+    id: "cam-1",
+    source_name: "Renamed",
+    status: "Disconnected",
+    is_active: false,
+    presets: [preset(1), preset(2)],
+    preset_offset: [0, 0, 0],
+    control: {
+      protocol: "ViscaSerial",
+      ip_address: "10.0.0.9",
+      port: 52381,
+      serial_port: "COM4",
+      default_pan_tilt_speed: 12,
+      default_zoom_speed: 6,
+    },
+    video: { protocol: "Ndi", source_name: "ndi-src", url: "ndi://cam" },
+    uvc: { device_index: 2, device_name: "Cam Link", width: 1920, height: 1080, frame_rate: 60 },
+  });
+  return { live, snapshot, expected: withLiveFields(snapshot, live) };
+}
+
+function camera(partial: Partial<CameraSource> & Pick<CameraSource, "id">): CameraSource {
+  return {
+    id: partial.id,
+    source_name: partial.source_name ?? partial.id,
+    video: partial.video ?? { protocol: "None", source_name: "", url: "" },
+    control: partial.control ?? {
+      protocol: "ViscaUdp",
+      ip_address: "127.0.0.1",
+      port: 52381,
+      serial_port: "",
+      default_pan_tilt_speed: 10,
+      default_zoom_speed: 5,
+    },
+    uvc: partial.uvc ?? { device_index: 0, width: 1280, height: 720, frame_rate: 30 },
+    presets: partial.presets ?? [],
+    preset_offset: partial.preset_offset ?? [0, 0, 0],
+    status: partial.status ?? "Disconnected",
+    is_active: partial.is_active ?? false,
+  };
+}
+
+beforeEach(() => {
+  h.invoke.mockReset();
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  useCameraStore.setState({
+    cameras: [],
+    activeCameraId: null,
+    loading: false,
+    error: null,
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("camera store", () => {
+  it("fetchCameras stores the list and connects the active camera", async () => {
+    const active = camera({ id: "cam-1", is_active: true, status: "Disconnected" });
+    const idle = camera({ id: "cam-2" });
+    h.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_cameras") return [active, idle];
+      if (cmd === "connect_camera") return undefined;
+      throw new Error(`unexpected invoke ${cmd}`);
+    });
+
+    await useCameraStore.getState().fetchCameras();
+    await settleSpawnedConnect();
+
+    expect(h.invoke.mock.calls.map((call) => call[0])).toEqual(["get_cameras", "connect_camera"]);
+    expect(h.invoke).toHaveBeenCalledWith("get_cameras");
+    expect(h.invoke).toHaveBeenCalledWith("connect_camera", { id: "cam-1" });
+    const state = useCameraStore.getState();
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+    expect(state.activeCameraId).toBe("cam-1");
+    expect(state.cameras.map((item) => ({ id: item.id, status: item.status, is_active: item.is_active }))).toEqual([
+      { id: "cam-1", status: "Connected", is_active: true },
+      { id: "cam-2", status: "Disconnected", is_active: false },
+    ]);
+  });
+
+  it("fetchCameras rejection stores the dto message", async () => {
+    h.invoke.mockRejectedValue(dto);
+
+    await useCameraStore.getState().fetchCameras();
+
+    expect(h.invoke).toHaveBeenCalledWith("get_cameras");
+    const state = useCameraStore.getState();
+    expect(state.error).toBe(dto.message);
+    expect(state.error).not.toBe("[object Object]");
+    expect(state.loading).toBe(false);
+    expect(state.cameras).toEqual([]);
+  });
+
+  it("addCamera invokes add_camera and appends the created camera", async () => {
+    const draft = camera({ id: "draft", source_name: "Draft" });
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    h.invoke.mockResolvedValue(created);
+
+    const result = await useCameraStore.getState().addCamera(draft);
+
+    expect(h.invoke).toHaveBeenCalledWith("add_camera", { source: draft });
+    expect(result).toEqual(created);
+    const state = useCameraStore.getState();
+    expect(state.cameras).toEqual([created]);
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
+  it("addCamera rejection stores the dto message and returns null", async () => {
+    const draft = camera({ id: "draft" });
+    h.invoke.mockRejectedValue(dto);
+
+    const result = await useCameraStore.getState().addCamera(draft);
+
+    expect(h.invoke).toHaveBeenCalledWith("add_camera", { source: draft });
+    expect(result).toBeNull();
+    const state = useCameraStore.getState();
+    expect(state.error).toBe(dto.message);
+    expect(state.error).not.toBe("[object Object]");
+    expect(state.loading).toBe(false);
+    expect(state.cameras).toEqual([]);
+  });
+
+  it("camera-added event before the add_camera reply leaves one camera", async () => {
+    const draft = camera({ id: "draft", source_name: "Draft" });
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    let resolveAdd!: (value: CameraSource) => void;
+    const gate = new Promise<CameraSource>((resolve) => {
+      resolveAdd = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "add_camera") return gate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pending = useCameraStore.getState().addCamera(draft);
+    await Promise.resolve();
+    useCameraStore.getState().upsertCamera(created);
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-9"]);
+
+    resolveAdd(created);
+    const result = await pending;
+
+    expect(h.invoke).toHaveBeenCalledWith("add_camera", { source: draft });
+    expect(result).toEqual(created);
+    const state = useCameraStore.getState();
+    expect(state.cameras).toHaveLength(1);
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-9"]);
+    expect(new Set(state.cameras.map((item) => item.id)).size).toBe(1);
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
+  it("reply before the camera-added event leaves one camera", async () => {
+    const draft = camera({ id: "draft", source_name: "Draft" });
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    h.invoke.mockResolvedValue(created);
+
+    const result = await useCameraStore.getState().addCamera(draft);
+    useCameraStore.getState().upsertCamera(created);
+
+    expect(h.invoke).toHaveBeenCalledWith("add_camera", { source: draft });
+    expect(result).toEqual(created);
+    const state = useCameraStore.getState();
+    expect(state.cameras).toHaveLength(1);
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-9"]);
+    expect(state.cameras[0]).toEqual(created);
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
+  it("addCamera keeps the store status on the existing entry", async () => {
+    const draft = camera({ id: "draft", source_name: "Draft" });
+    const fromEvent = camera({ id: "cam-9", source_name: "Studio", status: "Connected" });
+    const fromReply = camera({ id: "cam-9", source_name: "Studio", status: "Disconnected" });
+    let resolveAdd!: (value: CameraSource) => void;
+    const gate = new Promise<CameraSource>((resolve) => {
+      resolveAdd = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "add_camera") return gate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pending = useCameraStore.getState().addCamera(draft);
+    await Promise.resolve();
+    useCameraStore.getState().upsertCamera(fromEvent);
+    resolveAdd(fromReply);
+    const result = await pending;
+
+    expect(h.invoke).toHaveBeenCalledWith("add_camera", { source: draft });
+    expect(result).toEqual(fromReply);
+    const state = useCameraStore.getState();
+    expect(state.cameras).toHaveLength(1);
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-9"]);
+    expect(state.cameras[0]?.status).toBe("Connected");
+    expect(state.cameras[0]?.source_name).toBe("Studio");
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
+  it("addCamera does not resurrect a camera removed while the add is pending", async () => {
+    const draft = camera({ id: "draft", source_name: "Draft" });
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    let resolveAdd!: (value: CameraSource) => void;
+    const addGate = new Promise<CameraSource>((resolve) => {
+      resolveAdd = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "add_camera") return addGate;
+      if (cmd === "remove_camera") return Promise.resolve();
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pending = useCameraStore.getState().addCamera(draft);
+    await Promise.resolve();
+    useCameraStore.getState().upsertCamera(created);
+    await useCameraStore.getState().removeCamera("cam-9");
+    expect(useCameraStore.getState().cameras).toEqual([]);
+
+    resolveAdd(created);
+    const result = await pending;
+
+    expect(result).toEqual(created);
+    const state = useCameraStore.getState();
+    expect(state.cameras).toEqual([]);
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
+  it("fetchCameras resolving during addCamera leaves one copy and keeps the added camera", async () => {
+    const existing = camera({ id: "cam-1", source_name: "Lobby" });
+    const draft = camera({ id: "draft", source_name: "Draft" });
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    let resolveAdd!: (value: CameraSource) => void;
+    let resolveFetch!: (value: CameraSource[]) => void;
+    const addGate = new Promise<CameraSource>((resolve) => {
+      resolveAdd = resolve;
+    });
+    const fetchGate = new Promise<CameraSource[]>((resolve) => {
+      resolveFetch = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "add_camera") return addGate;
+      if (cmd === "get_cameras") return fetchGate;
+      if (cmd === "connect_camera") return Promise.resolve();
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pendingAdd = useCameraStore.getState().addCamera(draft);
+    const pendingFetch = useCameraStore.getState().fetchCameras();
+    await Promise.resolve();
+    resolveFetch([existing]);
+    await pendingFetch;
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-1"]);
+
+    resolveAdd(created);
+    const result = await pendingAdd;
+
+    expect(result).toEqual(created);
+    const state = useCameraStore.getState();
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-1", "cam-9"]);
+    expect(new Set(state.cameras.map((item) => item.id)).size).toBe(2);
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
+  it("fetchCameras resolving after addCamera leaves one copy and keeps the added camera", async () => {
+    const existing = camera({ id: "cam-1", source_name: "Lobby" });
+    const draft = camera({ id: "draft", source_name: "Draft" });
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    let resolveAdd!: (value: CameraSource) => void;
+    let resolveFetch!: (value: CameraSource[]) => void;
+    const addGate = new Promise<CameraSource>((resolve) => {
+      resolveAdd = resolve;
+    });
+    const fetchGate = new Promise<CameraSource[]>((resolve) => {
+      resolveFetch = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "add_camera") return addGate;
+      if (cmd === "get_cameras") return fetchGate;
+      if (cmd === "connect_camera") return Promise.resolve();
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pendingAdd = useCameraStore.getState().addCamera(draft);
+    const pendingFetch = useCameraStore.getState().fetchCameras();
+    await Promise.resolve();
+    resolveAdd(created);
+    await pendingAdd;
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-9"]);
+
+    resolveFetch([existing, created]);
+    await pendingFetch;
+
+    const state = useCameraStore.getState();
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-1", "cam-9"]);
+    expect(new Set(state.cameras.map((item) => item.id)).size).toBe(2);
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
+  it("updateCamera applies name and control edits and keeps live status, presets, and offset", async () => {
+    const { live, snapshot, expected } = dialogSaveScene();
+    const other = camera({ id: "cam-2", source_name: "Other", status: "Connected" });
+    useCameraStore.setState({ cameras: [live, other], activeCameraId: "cam-1" });
+    h.invoke.mockResolvedValue(undefined);
+
+    await useCameraStore.getState().updateCamera(snapshot);
+
+    expect(h.invoke).toHaveBeenCalledWith("update_camera", { source: expected });
+    const saved = useCameraStore.getState().cameras[0];
+    expect(saved).toEqual(expected);
+    expect(saved?.presets.map((item) => item.number)).toEqual([1, 2, 3]);
+    expect(saved?.status).toBe("Streaming");
+    expect(saved?.is_active).toBe(true);
+    expect(saved?.preset_offset).toEqual([0.2, -0.4, 0.6]);
+    expect(saved?.source_name).toBe("Renamed");
+    expect(saved?.control).toEqual(snapshot.control);
+    snapshot.source_name = "Changed after save";
+    snapshot.control.ip_address = "9.9.9.9";
+    expect(useCameraStore.getState().cameras[0]?.source_name).toBe("Renamed");
+    expect(useCameraStore.getState().cameras[0]?.control.ip_address).toBe("10.0.0.9");
+    expect(useCameraStore.getState().cameras[1]).toEqual(other);
+    expect(useCameraStore.getState().error).toBeNull();
+    expect(useCameraStore.getState().activeCameraId).toBe("cam-1");
+  });
+
+  it("CAMERA_UPDATED upsert before or after the response leaves the same camera", async () => {
+    const finish = async (when: "before" | "after") => {
+      const { live, snapshot, expected } = dialogSaveScene();
+      useCameraStore.setState({ cameras: [live], activeCameraId: live.id, error: "stale" });
+      // apply_dialog_update keeps stored presets and offset; the rest is the payload.
+      const emitted: CameraSource = {
+        ...expected,
+        presets: live.presets.map((item) => ({ ...item })),
+        preset_offset: [...live.preset_offset],
+      };
+      if (when === "before") {
+        h.invoke.mockImplementation(async (cmd: string) => {
+          if (cmd !== "update_camera") throw new Error(`unexpected invoke ${cmd}`);
+          useCameraStore.getState().upsertCamera(emitted);
+          return undefined;
+        });
+        await useCameraStore.getState().updateCamera(snapshot);
+      } else {
+        h.invoke.mockResolvedValue(undefined);
+        await useCameraStore.getState().updateCamera(snapshot);
+        useCameraStore.getState().upsertCamera(emitted);
+      }
+      expect(h.invoke).toHaveBeenCalledWith("update_camera", { source: expected });
+      return JSON.parse(JSON.stringify(useCameraStore.getState().cameras[0])) as CameraSource;
+    };
+
+    const before = await finish("before");
+    const after = await finish("after");
+    const { snapshot, expected } = dialogSaveScene();
+
+    expect(before).toEqual(after);
+    expect(before).toEqual(expected);
+    expect(before.presets.map((item) => item.number)).toEqual([1, 2, 3]);
+    expect(before.status).toBe("Streaming");
+    expect(before.is_active).toBe(true);
+    expect(before.preset_offset).toEqual(expected.preset_offset);
+    expect(before.source_name).toBe("Renamed");
+    expect(before.control).toEqual(snapshot.control);
+    expect(useCameraStore.getState().error).toBeNull();
+  });
+
+  it("keeps Streaming when a late CAMERA_UPDATED still carries Disconnected", () => {
+    const control = {
+      protocol: "ViscaSerial" as const,
+      ip_address: "10.0.0.9",
+      port: 52381,
+      serial_port: "COM4",
+      default_pan_tilt_speed: 12,
+      default_zoom_speed: 6,
+    };
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", source_name: "Old", status: "Connected" })],
+    });
+
+    useCameraStore.getState().updateCameraStatus("cam-1", "Streaming");
+    useCameraStore.getState().upsertCamera(
+      camera({ id: "cam-1", source_name: "Renamed", status: "Disconnected", control }),
+    );
+
+    const saved = useCameraStore.getState().cameras[0];
+    expect(saved?.status).toBe("Streaming");
+    expect(saved?.source_name).toBe("Renamed");
+    expect(saved?.control).toEqual(control);
+  });
+
+  it("a disconnect status event still sets Disconnected", () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", source_name: "Studio", status: "Streaming" })],
+    });
+
+    useCameraStore.getState().updateCameraStatus("cam-1", "Disconnected");
+
+    expect(useCameraStore.getState().cameras[0]?.status).toBe("Disconnected");
+    expect(useCameraStore.getState().cameras[0]?.source_name).toBe("Studio");
+  });
+
+  it("updateCamera rejection stores the dto message and keeps the previous camera", async () => {
+    useCameraStore.setState({ cameras: [camera({ id: "cam-1", source_name: "Old" })] });
+    h.invoke.mockRejectedValue(dto);
+    const next = camera({ id: "cam-1", source_name: "Renamed" });
+
+    await useCameraStore.getState().updateCamera(next);
+
+    expect(h.invoke).toHaveBeenCalledWith("update_camera", { source: next });
+    expect(useCameraStore.getState().cameras[0]?.source_name).toBe("Old");
+    expect(useCameraStore.getState().error).toBe(dto.message);
+    expect(useCameraStore.getState().error).not.toBe("[object Object]");
+  });
+
+  it("removeCamera drops the camera and clears it as active", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", is_active: true }), camera({ id: "cam-2" })],
+      activeCameraId: "cam-1",
+    });
+    h.invoke.mockResolvedValue(undefined);
+
+    await useCameraStore.getState().removeCamera("cam-1");
+
+    expect(h.invoke).toHaveBeenCalledWith("remove_camera", { id: "cam-1" });
+    const state = useCameraStore.getState();
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-2"]);
+    expect(state.activeCameraId).toBeNull();
+    expect(state.error).toBeNull();
+  });
+
+  it("removeCamera rejection stores the dto message and keeps the camera", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1" })],
+      activeCameraId: "cam-1",
+    });
+    h.invoke.mockRejectedValue(dto);
+
+    await useCameraStore.getState().removeCamera("cam-1");
+
+    expect(h.invoke).toHaveBeenCalledWith("remove_camera", { id: "cam-1" });
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-1"]);
+    expect(useCameraStore.getState().activeCameraId).toBe("cam-1");
+    expect(useCameraStore.getState().error).toBe(dto.message);
+    expect(useCameraStore.getState().error).not.toBe("[object Object]");
+  });
+
+  it("selectActiveCamera marks the camera active and connects it", async () => {
+    useCameraStore.setState({
+      cameras: [
+        camera({ id: "cam-1", is_active: true, status: "Connected" }),
+        camera({ id: "cam-2", status: "Disconnected" }),
+      ],
+      activeCameraId: "cam-1",
+    });
+    h.invoke.mockResolvedValue(undefined);
+
+    await useCameraStore.getState().selectActiveCamera("cam-2");
+    await settleSpawnedConnect();
+
+    expect(h.invoke.mock.calls).toEqual([
+      ["select_active_camera", { id: "cam-2" }],
+      ["connect_camera", { id: "cam-2" }],
+    ]);
+    const state = useCameraStore.getState();
+    expect(state.activeCameraId).toBe("cam-2");
+    expect(state.error).toBeNull();
+    expect(state.cameras.map((item) => ({ id: item.id, is_active: item.is_active, status: item.status }))).toEqual([
+      { id: "cam-1", is_active: false, status: "Connected" },
+      { id: "cam-2", is_active: true, status: "Connected" },
+    ]);
+  });
+
+  it("selectActiveCamera rejection stores the dto message and leaves the active camera", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", is_active: true })],
+      activeCameraId: "cam-1",
+    });
+    h.invoke.mockRejectedValue(dto);
+
+    await useCameraStore.getState().selectActiveCamera("cam-2");
+
+    expect(h.invoke).toHaveBeenCalledWith("select_active_camera", { id: "cam-2" });
+    expect(h.invoke).not.toHaveBeenCalledWith("connect_camera", { id: "cam-2" });
+    const state = useCameraStore.getState();
+    expect(state.activeCameraId).toBe("cam-1");
+    expect(state.cameras[0]?.is_active).toBe(true);
+    expect(state.error).toBe(dto.message);
+    expect(state.error).not.toBe("[object Object]");
+  });
+
+  it("connectCamera rejection stores the dto message and sets Error", async () => {
+    useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Disconnected" })] });
+    h.invoke.mockRejectedValue(dto);
+
+    await useCameraStore.getState().connectCamera("cam-1");
+
+    expect(h.invoke).toHaveBeenCalledWith("connect_camera", { id: "cam-1" });
+    const state = useCameraStore.getState();
+    expect(state.cameras[0]?.status).toBe("Error");
+    expect(state.error).toBe(dto.message);
+    expect(state.error).not.toBe("[object Object]");
+  });
+
+  it("disconnectCamera sets Disconnected", async () => {
+    useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Streaming" })] });
+    h.invoke.mockResolvedValue(undefined);
+
+    await useCameraStore.getState().disconnectCamera("cam-1");
+
+    expect(h.invoke).toHaveBeenCalledWith("disconnect_camera", { id: "cam-1" });
+    expect(useCameraStore.getState().cameras[0]?.status).toBe("Disconnected");
+    expect(useCameraStore.getState().error).toBeNull();
+  });
+
+  it("disconnectCamera rejection stores the dto message and keeps the status", async () => {
+    useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Connected" })] });
+    h.invoke.mockRejectedValue(dto);
+
+    await useCameraStore.getState().disconnectCamera("cam-1");
+
+    expect(h.invoke).toHaveBeenCalledWith("disconnect_camera", { id: "cam-1" });
+    expect(useCameraStore.getState().cameras[0]?.status).toBe("Connected");
+    expect(useCameraStore.getState().error).toBe(dto.message);
+    expect(useCameraStore.getState().error).not.toBe("[object Object]");
+  });
+
+  it("dedupes concurrent connectCamera calls to one invoke", async () => {
+    useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Disconnected" })] });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "connect_camera") return gate.then(() => undefined);
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const first = useCameraStore.getState().connectCamera("cam-1");
+    const second = useCameraStore.getState().connectCamera("cam-1");
+    expect(h.invoke.mock.calls.filter((call) => call[0] === "connect_camera")).toHaveLength(1);
+
+    release();
+    await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined]);
+
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+    expect(h.invoke).toHaveBeenCalledWith("connect_camera", { id: "cam-1" });
+    const state = useCameraStore.getState();
+    expect(state.cameras[0]?.status).toBe("Connected");
+    expect(state.error).toBeNull();
+  });
+
+  it("selectActiveCamera plus the camera-selected handler invokes connect once", async () => {
+    useCameraStore.setState({
+      cameras: [
+        camera({ id: "cam-1", is_active: true, status: "Connected" }),
+        camera({ id: "cam-2", status: "Disconnected" }),
+      ],
+      activeCameraId: "cam-1",
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let handlerConnect: Promise<void> | undefined;
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "select_active_camera") {
+        // Rust emits camera-selected while select_active_camera is still in flight.
+        const store = useCameraStore.getState();
+        store.applyActiveCameraId("cam-2");
+        handlerConnect = store.connectCamera("cam-2");
+        return Promise.resolve();
+      }
+      if (cmd === "connect_camera") return gate.then(() => undefined);
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const selected = useCameraStore.getState().selectActiveCamera("cam-2");
+    await Promise.resolve();
+    expect(handlerConnect).toBeDefined();
+    expect(h.invoke.mock.calls.filter((call) => call[0] === "connect_camera")).toEqual([
+      ["connect_camera", { id: "cam-2" }],
+    ]);
+
+    release();
+    await selected;
+    await handlerConnect;
+
+    expect(h.invoke.mock.calls.filter((call) => call[0] === "connect_camera")).toHaveLength(1);
+    const state = useCameraStore.getState();
+    expect(state.activeCameraId).toBe("cam-2");
+    expect(state.cameras.find((item) => item.id === "cam-2")?.status).toBe("Connected");
+    expect(state.error).toBeNull();
+  });
+
+  it("invokes connect_camera again after the in-flight connect settles", async () => {
+    useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Disconnected" })] });
+    h.invoke.mockResolvedValue(undefined);
+
+    await useCameraStore.getState().connectCamera("cam-1");
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+
+    useCameraStore.getState().updateCameraStatus("cam-1", "Disconnected");
+    await useCameraStore.getState().connectCamera("cam-1");
+
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+    expect(h.invoke.mock.calls).toEqual([
+      ["connect_camera", { id: "cam-1" }],
+      ["connect_camera", { id: "cam-1" }],
+    ]);
+    expect(useCameraStore.getState().cameras[0]?.status).toBe("Connected");
+    expect(useCameraStore.getState().error).toBeNull();
+  });
+
+  it("shares a rejected connect so both callers see Error once and the entry clears", async () => {
+    useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Disconnected" })] });
+    let rejectConnect!: (reason: unknown) => void;
+    const gate = new Promise<void>((_resolve, reject) => {
+      rejectConnect = reject;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "connect_camera") return gate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const statuses: string[] = [];
+    const unsubscribe = useCameraStore.subscribe((state) => {
+      const status = state.cameras[0]?.status;
+      if (status && statuses[statuses.length - 1] !== status) statuses.push(status);
+    });
+
+    const first = useCameraStore.getState().connectCamera("cam-1");
+    const second = useCameraStore.getState().connectCamera("cam-1");
+    expect(h.invoke.mock.calls.filter((call) => call[0] === "connect_camera")).toHaveLength(1);
+
+    rejectConnect(dto);
+    const seen: string[] = [];
+    await expect(
+      Promise.all([
+        first.then(() => {
+          seen.push(useCameraStore.getState().cameras[0]?.status ?? "");
+        }),
+        second.then(() => {
+          seen.push(useCameraStore.getState().cameras[0]?.status ?? "");
+        }),
+      ]),
+    ).resolves.toEqual([undefined, undefined]);
+    unsubscribe();
+
+    expect(seen).toEqual(["Error", "Error"]);
+    expect(statuses.filter((status) => status === "Error")).toEqual(["Error"]);
+    expect(useCameraStore.getState().error).toBe(dto.message);
+    expect(useCameraStore.getState().error).not.toBe("[object Object]");
+
+    h.invoke.mockClear();
+    h.invoke.mockRejectedValue(dto);
+    await useCameraStore.getState().connectCamera("cam-1");
+
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+    expect(h.invoke).toHaveBeenCalledWith("connect_camera", { id: "cam-1" });
+    expect(useCameraStore.getState().cameras[0]?.status).toBe("Error");
+    expect(useCameraStore.getState().error).toBe(dto.message);
+  });
+});

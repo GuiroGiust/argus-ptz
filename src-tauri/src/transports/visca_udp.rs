@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -31,24 +31,77 @@ struct AckProbe {
 }
 
 /// True if `payload` holds a VISCA ACK (`z0 4y FF`), completion (`z0 5y FF`) or error (`z0 6y ..`).
+/// `z` is the camera address + 8 (`9`..=`F`); `80` would be the controller itself.
 fn is_visca_reply(payload: &[u8]) -> bool {
     payload
         .windows(2)
-        .any(|w| w[0] & 0x8F == 0x80 && matches!(w[1] >> 4, 4..=6))
+        .any(|w| (0x90..=0xF0).contains(&w[0]) && w[0] & 0x0F == 0 && matches!(w[1] >> 4, 4..=6))
+}
+
+/// Sony VISCA-over-IP command payload type.
+pub(crate) const VISCA_IP_COMMAND: u16 = 0x0100;
+/// Sony VISCA-over-IP inquiry payload type.
+pub(crate) const VISCA_IP_INQUIRY: u16 = 0x0110;
+/// Sony VISCA-over-IP reply payload type.
+const VISCA_IP_REPLY: u16 = 0x0111;
+
+/// Frame `payload` with the 8-byte VISCA-over-IP header.
+///
+/// Layout: payload type `u16` BE (`0x0100` command, `0x0110` inquiry), payload
+/// length `u16` BE (payload bytes only), sequence `u32` BE, then `payload`.
+pub(crate) fn frame_visca_ip(payload_type: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(8 + payload.len());
+    packet.extend_from_slice(&payload_type.to_be_bytes());
+    packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    packet.extend_from_slice(&seq.to_be_bytes());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+/// A raw VISCA reply: `9x .. FF`.
+fn is_raw_visca_reply(payload: &[u8]) -> bool {
+    payload.len() >= 3 && payload[0] & 0xF0 == 0x90 && payload[payload.len() - 1] == 0xFF
+}
+
+/// Strip an 8-byte VISCA-over-IP header, or accept a raw `9x .. FF` reply.
+///
+/// Command (`0x0100`), inquiry (`0x0110`), and reply (`0x0111`) headers are
+/// recognized. Truncated frames and non-reply junk return `None`.
+pub(crate) fn unframe_visca_ip(packet: &[u8]) -> Option<&[u8]> {
+    let framed = packet.len() >= 2
+        && packet[0] == 0x01
+        && matches!(
+            u16::from_be_bytes([packet[0], packet[1]]),
+            VISCA_IP_COMMAND | VISCA_IP_INQUIRY | VISCA_IP_REPLY
+        );
+    if framed {
+        if packet.len() < 8 {
+            return None;
+        }
+        let payload_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+        if payload_len == 0 || packet.len() < 8 + payload_len {
+            return None;
+        }
+        let payload = &packet[8..8 + payload_len];
+        return is_raw_visca_reply(payload).then_some(payload);
+    }
+    is_raw_visca_reply(packet).then_some(packet)
 }
 
 /// VISCA-over-UDP transport.
 ///
-/// Frames raw VISCA command bytes with a 4-byte UDP header:
+/// Frames raw VISCA bytes with an 8-byte VISCA-over-IP header:
 /// ```text
-/// 01 00  [payload_length]  [sequence_number]  [81 ... FF]
+/// 01 00  00 LL  00 00 00 SS  [81 ... FF]   command
+/// 01 10  00 LL  00 00 00 SS  [81 09 ... FF] inquiry
 /// ```
 ///
-/// Port default: `52381`. Sequence number increments per-send (wraps at 255).
+/// `LL` is the payload length (payload bytes only). Sequence is a `u32` and
+/// increments per send. Port default: `52381`.
 #[derive(Debug)]
 pub struct ViscaUdpTransport {
     socket: UdpSocket,
-    sequence_number: AtomicU8,
+    sequence_number: AtomicU32,
     target_addr: SocketAddr,
     /// Present only when `ARGUS_PTZ_LAT_ACK=1`; lock held only for counter/sample updates.
     ack_probe: Option<Mutex<AckProbe>>,
@@ -74,7 +127,7 @@ impl ViscaUdpTransport {
 
         Ok(Self {
             socket,
-            sequence_number: AtomicU8::new(1),
+            sequence_number: AtomicU32::new(1),
             target_addr,
             ack_probe: std::env::var_os(ACK_PROBE_ENV)
                 .filter(|v| v == "1")
@@ -106,17 +159,17 @@ impl ViscaUdpTransport {
         Self::new(bind_addr, target_addr).await
     }
 
-    /// Wrap raw VISCA bytes in the UDP framing and send.
+    /// Wrap raw VISCA bytes in an 8-byte VISCA-over-IP frame and send.
+    ///
+    /// Inquiry payloads (`8x 09 ..`) use type `0x0110`; everything else is a command.
     async fn send_packet(&self, raw: &[u8]) -> TransportResult<()> {
         let seq = self.sequence_number.fetch_add(1, Ordering::AcqRel);
-        let payload_len: u8 = 1 + raw.len() as u8; // seq byte + raw bytes
-
-        let mut packet = Vec::with_capacity(4 + raw.len());
-        packet.push(0x01);
-        packet.push(0x00);
-        packet.push(payload_len);
-        packet.push(seq);
-        packet.extend_from_slice(raw);
+        let payload_type = if raw.get(1) == Some(&0x09) {
+            VISCA_IP_INQUIRY
+        } else {
+            VISCA_IP_COMMAND
+        };
+        let packet = frame_visca_ip(payload_type, seq, raw);
 
         let sent = self
             .socket
@@ -135,27 +188,24 @@ impl ViscaUdpTransport {
         Ok(())
     }
 
-    /// Receive one VISCA payload (strips optional 4-byte UDP header). Timeout soft-fails.
+    /// Receive one VISCA reply (8-byte frame or raw `9x .. FF`) within `timeout_ms`.
+    /// Rejected datagrams (junk, truncated, control) are skipped; timeout soft-fails.
     async fn recv_visca_payload(&self, timeout_ms: u64) -> TransportResult<Option<Vec<u8>>> {
         let mut buf = vec![0u8; 256];
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(timeout_ms),
-            self.socket.recv(&mut buf),
-        )
-        .await;
-
-        match result {
-            Ok(Ok(n)) if n > 0 => {
-                let slice = &buf[..n];
-                // Framed: 01 00 len seq | payload
-                if n >= 5 && slice[0] == 0x01 && slice[1] == 0x00 {
-                    return Ok(Some(slice[4..n].to_vec()));
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, self.socket.recv(&mut buf)).await {
+                Ok(Ok(n)) => {
+                    if let Some(payload) = unframe_visca_ip(&buf[..n]) {
+                        return Ok(Some(payload.to_vec()));
+                    }
                 }
-                Ok(Some(slice.to_vec()))
+                Ok(Err(e)) => {
+                    return Err(AppError::UdpError(format!("VISCA UDP recv failed: {e}")))
+                }
+                Err(_) => return Ok(None), // timeout
             }
-            Ok(Ok(_)) => Ok(None),
-            Ok(Err(e)) => Err(AppError::UdpError(format!("VISCA UDP recv failed: {e}"))),
-            Err(_) => Ok(None), // timeout
         }
     }
 
@@ -398,18 +448,78 @@ mod tests {
         (transport, listener)
     }
 
-    /// Receive one packet from the listener, return (seq, raw_visca).
-    async fn recv_packet(listener: &TokioUdpSocket) -> (u8, Vec<u8>) {
+    /// Receive one command packet from the listener, return (seq, raw_visca).
+    async fn recv_packet(listener: &TokioUdpSocket) -> (u32, Vec<u8>) {
         let mut buf = vec![0u8; 1024];
         let n = listener.recv(&mut buf).await.expect("recv");
-        assert!(n >= 4, "packet too short: {n}");
-        // header: 01 00
-        assert_eq!(buf[0], 0x01);
-        assert_eq!(buf[1], 0x00);
-        let _payload_len = buf[2];
-        let seq = buf[3];
-        let raw = buf[4..n].to_vec();
+        assert!(n >= 8, "packet too short: {n}");
+        assert_eq!(&buf[..2], &[0x01, 0x00], "command payload type");
+        let payload_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        assert_eq!(payload_len, n - 8, "length is payload bytes only");
+        let seq = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let raw = buf[8..n].to_vec();
         (seq, raw)
+    }
+
+    #[test]
+    fn test_frame_command_and_inquiry_headers() {
+        let payload = [0x81, 0x01, 0x04, 0x07, 0x00, 0xFF];
+        let cmd = frame_visca_ip(VISCA_IP_COMMAND, 1, &payload);
+        assert_eq!(
+            &cmd[..8],
+            &[
+                0x01,
+                0x00,
+                0x00,
+                payload.len() as u8,
+                0x00,
+                0x00,
+                0x00,
+                0x01
+            ]
+        );
+        assert_eq!(&cmd[8..], &payload);
+
+        let inq = [0x81, 0x09, 0x00, 0x02, 0xFF];
+        let framed = frame_visca_ip(VISCA_IP_INQUIRY, 2, &inq);
+        assert_eq!(
+            &framed[..8],
+            &[0x01, 0x10, 0x00, inq.len() as u8, 0x00, 0x00, 0x00, 0x02]
+        );
+        assert_eq!(&framed[8..], &inq);
+    }
+
+    #[test]
+    fn unframe_accepts_8_byte_framed_reply() {
+        let payload = [0x90, 0x41, 0xFF];
+        let packet = frame_visca_ip(VISCA_IP_REPLY, 7, &payload);
+        assert_eq!(unframe_visca_ip(&packet), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn unframe_accepts_raw_reply() {
+        let payload = [0x90, 0x51, 0xFF];
+        assert_eq!(unframe_visca_ip(&payload), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn unframe_rejects_truncated() {
+        let payload = [0x90, 0x50, 0x00, 0xFF];
+        let mut packet = frame_visca_ip(VISCA_IP_REPLY, 1, &payload);
+        packet.pop();
+        assert_eq!(unframe_visca_ip(&packet), None);
+        assert_eq!(unframe_visca_ip(&[0x01, 0x11, 0x00, 0x04]), None);
+    }
+
+    #[test]
+    fn unframe_rejects_junk() {
+        assert_eq!(unframe_visca_ip(&[0x00, 0x11, 0x22, 0x33]), None);
+        assert_eq!(
+            unframe_visca_ip(&[0x81, 0x01, 0x04, 0x07, 0x00, 0xFF]),
+            None
+        );
+        let framed_command = frame_visca_ip(VISCA_IP_REPLY, 1, &[0x81, 0x01, 0xFF]);
+        assert_eq!(unframe_visca_ip(&framed_command), None);
     }
 
     #[test]
@@ -419,6 +529,46 @@ mod tests {
         assert!(is_visca_reply(&[0x90, 0x60, 0x02, 0xFF]));
         assert!(!is_visca_reply(&[0x81, 0x01, 0x06, 0x01, 0xFF]));
         assert!(!is_visca_reply(&[]));
+        assert!(
+            !is_visca_reply(&[0x80, 0x41, 0xFF]),
+            "0x80 is the controller"
+        );
+        assert!(!is_visca_reply(&[0x80, 0x51, 0xFF]));
+        assert!(is_visca_reply(&[0xF0, 0x41, 0xFF]));
+    }
+
+    #[tokio::test]
+    async fn recv_skips_rejected_datagrams_until_reply() {
+        let (transport, listener) = setup().await;
+        let me = transport.socket.local_addr().expect("transport addr");
+        listener
+            .send_to(&[0x00, 0x11, 0x22], me)
+            .await
+            .expect("junk");
+        let mut truncated = frame_visca_ip(VISCA_IP_REPLY, 1, &[0x90, 0x41, 0xFF]);
+        truncated.pop();
+        listener.send_to(&truncated, me).await.expect("truncated");
+        let reply = frame_visca_ip(VISCA_IP_REPLY, 2, &[0x90, 0x51, 0xFF]);
+        listener.send_to(&reply, me).await.expect("reply");
+        let got = transport.recv_visca_payload(500).await.expect("recv");
+        assert_eq!(got.as_deref(), Some([0x90, 0x51, 0xFF].as_slice()));
+        assert_eq!(transport.recv_visca_payload(20).await.expect("recv"), None);
+    }
+
+    #[tokio::test]
+    async fn test_inquiry_frame_type() {
+        let (transport, listener) = setup().await;
+        let inq = build_pan_tilt_position_inq();
+        transport.send_command(inq.clone()).await.expect("inquiry");
+        let mut buf = vec![0u8; 1024];
+        let n = listener.recv(&mut buf).await.expect("recv");
+        assert!(n >= 8, "packet too short: {n}");
+        assert_eq!(&buf[..2], &[0x01, 0x10], "inquiry payload type");
+        let payload_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        assert_eq!(payload_len, n - 8);
+        let seq = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        assert_eq!(seq, 1);
+        assert_eq!(&buf[8..n], &inq);
     }
 
     #[tokio::test]

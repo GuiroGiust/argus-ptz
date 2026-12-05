@@ -33,7 +33,7 @@ function even(n: number): number {
 /**
  * Map CSS cell size to a stepped display resolution (US-004-4.2 + multi-cam cap).
  */
-function clampDims(
+export function clampDims(
   cssW: number,
   cssH: number,
   isActive: boolean,

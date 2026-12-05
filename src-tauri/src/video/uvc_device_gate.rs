@@ -134,3 +134,195 @@ fn is_busy_error(e: &AppError) -> bool {
         || s.contains("failed to bind")
         || s.contains("already")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{gate_for, is_busy_error, normalize_device_key, with_control_access};
+    use crate::models::AppError;
+
+    fn video_err(msg: &str) -> AppError {
+        AppError::VideoError(msg.to_string())
+    }
+
+    fn expect_video_error<T: std::fmt::Debug>(result: Result<T, AppError>) -> String {
+        match result {
+            Err(AppError::VideoError(msg)) => msg,
+            other => panic!("expected VideoError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normalize_device_key_case_whitespace_and_empty() {
+        assert_eq!(normalize_device_key("Logitech C920", 3), "logitech c920");
+        assert_eq!(normalize_device_key("LOGITECH C920", 9), "logitech c920");
+        assert_eq!(
+            normalize_device_key("  logitech   c920  ", 1),
+            "logitech c920"
+        );
+        assert_eq!(normalize_device_key("logitech\tc920\n", 1), "logitech c920");
+        assert_eq!(
+            normalize_device_key("  OBSBOT   Tiny 2 ", 2),
+            "obsbot tiny 2"
+        );
+        assert_eq!(normalize_device_key("", 4), "index:4");
+        assert_eq!(normalize_device_key("   \t", 8), "index:8");
+        assert_eq!(normalize_device_key("   ", 0), "index:0");
+    }
+
+    #[test]
+    fn fast_path_ok_skips_retry_and_does_not_yield() {
+        let name = "uvc-gate-test-fast-ok";
+        let index = 41;
+        let gate = gate_for(name, index);
+        assert!(!gate.should_yield());
+
+        let retries = AtomicUsize::new(0);
+        let result = with_control_access(
+            name,
+            index,
+            || Ok(11u8),
+            || {
+                let _ = retries.fetch_add(1, Ordering::SeqCst);
+                Ok(0)
+            },
+        );
+
+        assert_eq!(result.expect("fast path"), 11);
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+        assert!(!gate.should_yield());
+    }
+
+    #[test]
+    fn non_busy_error_is_returned_without_retry() {
+        let name = "uvc-gate-test-non-busy";
+        let index = 42;
+        let gate = gate_for(name, index);
+        // Holding must not matter: a non-busy error never yields.
+        gate.set_video_holding(true);
+
+        let retries = AtomicUsize::new(0);
+        let result = with_control_access(
+            name,
+            index,
+            || Err(video_err("timed out")),
+            || {
+                let _ = retries.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+
+        assert_eq!(expect_video_error(result), "timed out");
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+        assert!(!gate.should_yield());
+    }
+
+    #[test]
+    fn busy_without_video_holding_returns_first_error_without_retry() {
+        let name = "uvc-gate-test-busy-idle";
+        let index = 43;
+        let gate = gate_for(name, index);
+        assert!(!gate.video_holding());
+
+        let retries = AtomicUsize::new(0);
+        let result = with_control_access(
+            name,
+            index,
+            || -> Result<(), AppError> { Err(video_err("device busy")) },
+            || {
+                let _ = retries.fetch_add(1, Ordering::SeqCst);
+                Err(video_err("retry should not run"))
+            },
+        );
+
+        assert_eq!(expect_video_error(result), "device busy");
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+        assert!(!gate.should_yield());
+    }
+
+    #[test]
+    fn busy_while_holding_yields_then_retries_and_clears() {
+        let name = "uvc-gate-test-busy-hold";
+        let index = 44;
+        let gate = gate_for(name, index);
+        gate.clear_yield();
+        gate.set_video_holding(true);
+
+        let saw_yield = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let gate_bg = Arc::clone(&gate);
+        let saw_bg = Arc::clone(&saw_yield);
+        let started_bg = Arc::clone(&started);
+        let helper = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(2_000);
+            started_bg.store(true, Ordering::SeqCst);
+            while Instant::now() < deadline {
+                if gate_bg.should_yield() {
+                    saw_bg.store(true, Ordering::SeqCst);
+                    gate_bg.set_video_holding(false);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let start = Instant::now();
+        while !started.load(Ordering::SeqCst) && start.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(started.load(Ordering::SeqCst), "yield helper did not start");
+
+        let retries = AtomicUsize::new(0);
+        let result = with_control_access(
+            name,
+            index,
+            || Err(video_err("device busy")),
+            || {
+                let _ = retries.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    !gate.video_holding(),
+                    "retry ran before capture released the device"
+                );
+                Ok("ok-after-yield")
+            },
+        );
+        helper.join().expect("yield helper");
+
+        assert!(
+            saw_yield.load(Ordering::SeqCst),
+            "request_yield was not observed"
+        );
+        assert_eq!(retries.load(Ordering::SeqCst), 1);
+        assert_eq!(result.expect("retry after yield"), "ok-after-yield");
+        assert!(!gate.should_yield());
+    }
+
+    #[test]
+    fn is_busy_error_matches_each_busy_pattern() {
+        let patterns = [
+            "busy",
+            "in use",
+            "cannot open",
+            "access is denied",
+            "0x80070005",
+            "0x80070020",
+            "failed to bind",
+            "already",
+        ];
+        for pattern in patterns {
+            assert!(
+                is_busy_error(&video_err(pattern)),
+                "expected busy for {pattern}"
+            );
+            let upper = pattern.to_uppercase();
+            assert!(
+                is_busy_error(&video_err(&upper)),
+                "expected case-insensitive busy for {pattern}"
+            );
+        }
+        assert!(!is_busy_error(&video_err("timed out")));
+    }
+}
