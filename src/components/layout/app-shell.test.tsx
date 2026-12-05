@@ -92,43 +92,16 @@ describe("AppShell grid PTZ dock", () => {
     render(<AppShell />);
 
     const dock = screen.getByTestId("grid-ptz-dock");
+    // jsdom does not compute CSS; class assertions would fail if the dock were still 420px / overflow-hidden.
     expect(dock.className).toContain("w-[min(56rem,calc(100vw-2rem))]");
     expect(dock.className).not.toContain("w-[min(420px");
     expect(dock.className).toContain("overflow-y-auto");
     expect(dock.className).not.toContain("overflow-hidden");
+    expect(dock.className).toContain("max-h-[min(70vh,520px)]");
 
     for (const name of ["New Center", "Reset", "Go", "Save", "Spd+"]) {
-      const btn = screen.getByRole("button", { name });
-      expect(btn).toBeTruthy();
-      // jsdom has no layout; stub non-zero width to assert controls are not collapsed/clipped by size.
-      Object.defineProperty(btn, "clientWidth", { value: 48, configurable: true });
-      expect(btn.clientWidth).toBeGreaterThan(0);
+      expect(dock.contains(screen.getByRole("button", { name }))).toBe(true);
     }
-  });
-
-  it("grid dock stays within viewport at 1280x720", () => {
-    const originalInnerWidth = window.innerWidth;
-    const originalInnerHeight = window.innerHeight;
-    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
-    Object.defineProperty(window, "innerHeight", { value: 720, configurable: true });
-
-    act(() => {
-      useUiStore.getState().setLayoutMode("grid");
-      useUiStore.getState().setActiveNav("cameras");
-    });
-    render(<AppShell />);
-
-    const dock = screen.getByTestId("grid-ptz-dock");
-    // Expected max width: min(56rem=896px, 1280-32=1248px) = 896px, leaving room for grid.
-    expect(dock.className).toContain("max-h-[min(70vh,520px)]");
-    expect(dock.className).toContain("w-[min(56rem,calc(100vw-2rem))]");
-    // sanity: formula gives <= viewport width - margin
-    const maxByViewport = 1280 - 32;
-    const maxByRem = 56 * 16;
-    expect(Math.min(maxByRem, maxByViewport)).toBe(896);
-
-    Object.defineProperty(window, "innerWidth", { value: originalInnerWidth, configurable: true });
-    Object.defineProperty(window, "innerHeight", { value: originalInnerHeight, configurable: true });
   });
 
   it("pip keeps compact under-hero dock with height cap and no fixed grid overlay", () => {
