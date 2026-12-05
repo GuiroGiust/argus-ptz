@@ -25,3 +25,11 @@
 - `usb` / `webcam` are not treated as UVC until save normalizes them to `Uvc` (same gate as `start_video`).
 - Presence is the same sync nokhwa enumerate `start_video` already does, once per eligible UVC camera per pass, and only after control would flip to `Connected`.
 - Stale PTZ coords after replug are a separate brief. §8.4 text does not mention the video gate.
+
+## argus-rust review (12-05 01:44 ET)
+
+- verdict: fixed, sha `56e6ff6` (impl review of 88a74e0)
+- ok vs brief: Error written before emit on resolve fail (no lock held across emit); presence gate (enumerate-only) before Connected, skipped when control down; no device open in loop; 5s interval kept; scope = video_commands/camera_manager/uvc_resolve.
+- fix: presence check ran sync nokhwa enumerate on the tokio worker inside reconnect_pass. now injected as async `Fn(String,u32)->Future<bool>`; prod wraps `spawn_blocking` (join err = absent). tests updated to match.
+- box gates: `cargo test --lib` 421 passed exit 0; `clippy --all-targets -D warnings` exit 0; `--features e2e-mock-video` clippy exit 0. rustfmt clean on touched lines. merge-tree vs origin/main (fd3cbca): clean.
+- qa: laptop gate (GD-NITRO5 test+clippy, build exe, unplug/replug active + non-active, pip + grid, no selection change).
