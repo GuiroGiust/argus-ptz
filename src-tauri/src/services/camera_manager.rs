@@ -271,7 +271,7 @@ impl CameraManager {
 
     /// Same loop with an injected UVC presence check (tests; no device enumerate).
     #[cfg(test)]
-    pub(crate) fn reconnect_loop_with_video<P, Fut, V, C>(
+    pub(crate) fn reconnect_loop_with_video<P, Fut, V, VFut, C>(
         manager: Arc<RwLock<Self>>,
         gate: Arc<ReconnectGate>,
         probe: P,
@@ -281,7 +281,8 @@ impl CameraManager {
     where
         P: Fn(ControlConnectionSettings) -> Fut,
         Fut: Future<Output = Result<String, AppError>>,
-        V: Fn(&str, u32) -> bool,
+        V: Fn(String, u32) -> VFut,
+        VFut: Future<Output = bool>,
         C: Fn(Uuid, CameraConnectionStatus),
     {
         run_reconnect_loop_with(manager, gate, probe, video_present, on_change)
@@ -399,13 +400,20 @@ pub async fn run_reconnect_loop<P, Fut, C>(
         manager,
         gate,
         probe,
-        crate::video::uvc_resolve::uvc_device_present,
+        |name, index| async move {
+            // Enumerate can block (Media Foundation); keep it off the async worker.
+            tokio::task::spawn_blocking(move || {
+                crate::video::uvc_resolve::uvc_device_present(&name, index)
+            })
+            .await
+            .unwrap_or(false)
+        },
         on_change,
     )
     .await
 }
 
-async fn run_reconnect_loop_with<P, Fut, V, C>(
+async fn run_reconnect_loop_with<P, Fut, V, VFut, C>(
     manager: Arc<RwLock<CameraManager>>,
     gate: Arc<ReconnectGate>,
     probe: P,
@@ -414,7 +422,8 @@ async fn run_reconnect_loop_with<P, Fut, V, C>(
 ) where
     P: Fn(ControlConnectionSettings) -> Fut,
     Fut: Future<Output = Result<String, AppError>>,
-    V: Fn(&str, u32) -> bool,
+    V: Fn(String, u32) -> VFut,
+    VFut: Future<Output = bool>,
     C: Fn(Uuid, CameraConnectionStatus),
 {
     let mut timer = interval_at(Instant::now() + RECONNECT_INTERVAL, RECONNECT_INTERVAL);
@@ -434,7 +443,7 @@ async fn run_reconnect_loop_with<P, Fut, V, C>(
 /// UVC video (including control protocol None, and network control that stays reachable
 /// while USB is gone) is not marked Connected until `video_present` says the device is
 /// enumerated. The pass does not open the device and does not call `start_video`.
-async fn reconnect_pass<P, Fut, V, C>(
+async fn reconnect_pass<P, Fut, V, VFut, C>(
     manager: &Arc<RwLock<CameraManager>>,
     gate: &ReconnectGate,
     probe: &P,
@@ -443,7 +452,8 @@ async fn reconnect_pass<P, Fut, V, C>(
 ) where
     P: Fn(ControlConnectionSettings) -> Fut,
     Fut: Future<Output = Result<String, AppError>>,
-    V: Fn(&str, u32) -> bool,
+    V: Fn(String, u32) -> VFut,
+    VFut: Future<Output = bool>,
     C: Fn(Uuid, CameraConnectionStatus),
 {
     let targets: Vec<ReconnectTarget> = match manager.read() {
@@ -484,12 +494,11 @@ async fn reconnect_pass<P, Fut, V, C>(
                 }
             }
         };
-        // Presence is the same sync enumerate `start_video` already does, outside the
-        // manager lock. Skip it when control is down so a dead network does not also
-        // walk USB. Absent → Error; the frontend restarts video only on Error→Connected.
+        // Enumerate-only presence, no manager lock held. Skip it when control is down so a
+        // dead network does not also walk USB. Absent → Error; the frontend restarts video only on Error→Connected.
         if matches!(result, CameraConnectionStatus::Connected)
             && video_is_uvc(&target.video_protocol)
-            && !video_present(&target.device_name, target.device_index)
+            && !video_present(target.device_name, target.device_index).await
         {
             debug!(id = %id, "reconnect: uvc video device absent");
             result = CameraConnectionStatus::Error;
@@ -1186,8 +1195,9 @@ mod tests {
             },
             move |name, index| {
                 c.fetch_add(1, Ordering::SeqCst);
-                s.lock().unwrap().push((name.to_string(), index));
-                present.load(Ordering::SeqCst)
+                s.lock().unwrap().push((name, index));
+                let found = present.load(Ordering::SeqCst);
+                async move { found }
             },
             move |id, status| ch.lock().unwrap().push((id, format!("{status:?}"))),
         ));

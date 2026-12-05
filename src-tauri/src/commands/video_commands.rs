@@ -1315,8 +1315,9 @@ mod reconnect_lifecycle_tests {
             },
             move |name, index| {
                 c.fetch_add(1, Ordering::SeqCst);
-                sn.lock().unwrap().push((name.to_string(), index));
-                flag.load(Ordering::SeqCst)
+                sn.lock().unwrap().push((name, index));
+                let found = flag.load(Ordering::SeqCst);
+                async move { found }
             },
             move |cam_id, st| ch.lock().unwrap().push((cam_id, format!("{st:?}"))),
         ));
