@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../../lib/error-message";
 import type { UvcSettings, VideoConnectionSettings } from "../../lib/constants";
@@ -17,6 +17,9 @@ const PROTOCOL_OPTIONS: ProtocolOption[] = [
   { value: "Rtmp", label: "RTMP (Coming Soon)", disabled: true },
 ];
 
+const SECONDARY_BUTTON_CLASS =
+  "rounded-md px-4 py-1.5 text-sm font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors disabled:opacity-60";
+
 interface VideoConnectionFormProps {
   value: VideoConnectionSettings;
   onChange: (value: VideoConnectionSettings) => void;
@@ -28,22 +31,24 @@ interface VideoConnectionFormProps {
 }
 
 /**
- * Load `command` now and again on window focus (alt-tab back after plugging
- * a camera or starting an NDI source). Initial load and focus share `refresh`.
- * One flight at a time. Cleanup sets `cancelled` so a late response is ignored.
+ * Load `command` now (mount, and again when the protocol effect re-subscribes).
+ * The returned `refresh` is the Refresh button. One flight at a time.
+ * `cancel` sets `cancelled` so a late response is ignored.
  * A list error sets `setError` and leaves the previous list alone.
  */
 function subscribeDeviceList<T>(
   command: string,
   apply: (list: T) => void,
   setError: (message: string | null) => void,
-): () => void {
+  setInFlight: (inFlight: boolean) => void,
+): { refresh: () => void; cancel: () => void } {
   let cancelled = false;
   let inFlight = false;
 
   const refresh = () => {
     if (cancelled || inFlight) return;
     inFlight = true;
+    setInFlight(true);
     invoke<T>(command)
       .then((list) => {
         if (cancelled) return;
@@ -56,14 +61,16 @@ function subscribeDeviceList<T>(
       })
       .finally(() => {
         inFlight = false;
+        if (!cancelled) setInFlight(false);
       });
   };
 
   refresh();
-  window.addEventListener("focus", refresh);
-  return () => {
-    cancelled = true;
-    window.removeEventListener("focus", refresh);
+  return {
+    refresh,
+    cancel: () => {
+      cancelled = true;
+    },
   };
 }
 
@@ -82,15 +89,29 @@ export function VideoConnectionForm({
   const [webcams, setWebcams] = useState<WebcamDeviceInfo[]>([]);
   const [ndiSources, setNdiSources] = useState<string[]>([]);
   const [listError, setListError] = useState<string | null>(null);
+  const [listInFlight, setListInFlight] = useState(false);
+  const refreshList = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!isUvc) return;
-    return subscribeDeviceList("list_webcam_devices", setWebcams, setListError);
+    return attachDeviceList(
+      "list_webcam_devices",
+      setWebcams,
+      setListError,
+      setListInFlight,
+      refreshList,
+    );
   }, [isUvc]);
 
   useEffect(() => {
     if (!isNdi) return;
-    return subscribeDeviceList("list_ndi_sources_cmd", setNdiSources, setListError);
+    return attachDeviceList(
+      "list_ndi_sources_cmd",
+      setNdiSources,
+      setListError,
+      setListInFlight,
+      refreshList,
+    );
   }, [isNdi]);
 
   function selectWebcam(indexStr: string) {
@@ -141,21 +162,26 @@ export function VideoConnectionForm({
       {isUvc && uvc && onUvcChange ? (
         <>
           <Field label="Webcam device">
-            <select
-              value={selectedIndex}
-              onChange={(e) => selectWebcam(e.target.value)}
-              disabled={d || webcams.length === 0}
-              className="w-full bg-surface-secondary border border-border rounded-md px-3 py-1.5 text-sm text-content-primary outline-none focus:border-accent transition-colors disabled:opacity-60"
+            <DevicePickerRow
+              disabled={d || listInFlight}
+              onRefresh={() => refreshList.current?.()}
             >
-              <option value="">
-                {webcams.length === 0 ? "No webcams found" : "— Select webcam —"}
-              </option>
-              {webcams.map((w) => (
-                <option key={`${w.index}-${w.name}`} value={String(w.index)}>
-                  {w.name} (index {w.index})
+              <select
+                value={selectedIndex}
+                onChange={(e) => selectWebcam(e.target.value)}
+                disabled={d || webcams.length === 0}
+                className="w-full bg-surface-secondary border border-border rounded-md px-3 py-1.5 text-sm text-content-primary outline-none focus:border-accent transition-colors disabled:opacity-60"
+              >
+                <option value="">
+                  {webcams.length === 0 ? "No webcams found" : "— Select webcam —"}
                 </option>
-              ))}
-            </select>
+                {webcams.map((w) => (
+                  <option key={`${w.index}-${w.name}`} value={String(w.index)}>
+                    {w.name} (index {w.index})
+                  </option>
+                ))}
+              </select>
+            </DevicePickerRow>
           </Field>
           {uvc.device_name ? (
             <p className="text-[11px] text-content-secondary/70 -mt-2">
@@ -184,31 +210,36 @@ export function VideoConnectionForm({
       ) : isNdi ? (
         <>
           <Field label="NDI source">
-            <select
-              value={
-                ndiSources.includes(value.source_name) ? value.source_name : ""
-              }
-              onChange={(e) =>
-                onChange({
-                  ...value,
-                  source_name: e.target.value,
-                  url: e.target.value,
-                })
-              }
-              disabled={d}
-              className="w-full bg-surface-secondary border border-border rounded-md px-3 py-1.5 text-sm text-content-primary outline-none focus:border-accent transition-colors disabled:opacity-60"
+            <DevicePickerRow
+              disabled={d || listInFlight}
+              onRefresh={() => refreshList.current?.()}
             >
-              <option value="">
-                {ndiSources.length === 0
-                  ? "No sources (enter name below)"
-                  : "— Select NDI source —"}
-              </option>
-              {ndiSources.map((s) => (
-                <option key={s} value={s}>
-                  {s}
+              <select
+                value={
+                  ndiSources.includes(value.source_name) ? value.source_name : ""
+                }
+                onChange={(e) =>
+                  onChange({
+                    ...value,
+                    source_name: e.target.value,
+                    url: e.target.value,
+                  })
+                }
+                disabled={d}
+                className="w-full bg-surface-secondary border border-border rounded-md px-3 py-1.5 text-sm text-content-primary outline-none focus:border-accent transition-colors disabled:opacity-60"
+              >
+                <option value="">
+                  {ndiSources.length === 0
+                    ? "No sources (enter name below)"
+                    : "— Select NDI source —"}
                 </option>
-              ))}
-            </select>
+                {ndiSources.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </DevicePickerRow>
           </Field>
           <Field label="Source name (exact NDI name)">
             <input
@@ -264,7 +295,7 @@ export function VideoConnectionForm({
             onClick={onTestConnection}
             disabled={d || !isUvc}
             title={!isUvc ? "Test Video only supports UVC" : undefined}
-            className="rounded-md px-4 py-1.5 text-sm font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors disabled:opacity-60"
+            className={SECONDARY_BUTTON_CLASS}
           >
             Test Video
           </button>
@@ -288,6 +319,45 @@ export function VideoConnectionForm({
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function attachDeviceList<T>(
+  command: string,
+  apply: (list: T) => void,
+  setError: (message: string | null) => void,
+  setInFlight: (inFlight: boolean) => void,
+  refreshList: { current: (() => void) | null },
+): () => void {
+  const sub = subscribeDeviceList(command, apply, setError, setInFlight);
+  refreshList.current = sub.refresh;
+  return () => {
+    sub.cancel();
+    if (refreshList.current === sub.refresh) refreshList.current = null;
+  };
+}
+
+function DevicePickerRow({
+  disabled,
+  onRefresh,
+  children,
+}: {
+  disabled: boolean;
+  onRefresh: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex gap-2">
+      <div className="min-w-0 flex-1">{children}</div>
+      <button
+        type="button"
+        onClick={onRefresh}
+        disabled={disabled}
+        className={`${SECONDARY_BUTTON_CLASS} shrink-0`}
+      >
+        Refresh
+      </button>
     </div>
   );
 }
