@@ -287,6 +287,7 @@ describe("VideoConnectionForm device lists", () => {
     expect(await screen.findByText("refresh failed")).toBeTruthy();
     expect(screen.getByRole("option", { name: "Cam A (index 2)" })).toBeTruthy();
     expect(deviceSelect().value).toBe("2");
+    expect(refreshButton().disabled).toBe(false);
     expect(uvc.onChange).not.toHaveBeenCalled();
     expect(uvc.onUvcChange).not.toHaveBeenCalled();
 
@@ -306,6 +307,22 @@ describe("VideoConnectionForm device lists", () => {
     expect(screen.getByRole("option", { name: "Studio (desk)" })).toBeTruthy();
     expect(deviceSelect().value).toBe("Studio (desk)");
     expect(screen.queryByText("No sources (enter name below)")).toBeNull();
+    expect(refreshButton().disabled).toBe(false);
     expect(ndi.onChange).not.toHaveBeenCalled();
+  });
+
+  it("Refresh is disabled when the form is disabled", async () => {
+    invoke.mockResolvedValueOnce([{ index: 2, name: "Cam A" }]);
+    render(
+      <VideoConnectionForm
+        value={video("Uvc", "Cam A")}
+        onChange={vi.fn()}
+        uvc={UVC}
+        onUvcChange={vi.fn()}
+        disabled
+      />,
+    );
+    expect(await screen.findByRole("option", { name: "Cam A (index 2)" })).toBeTruthy();
+    expect(refreshButton().disabled).toBe(true);
   });
 });
