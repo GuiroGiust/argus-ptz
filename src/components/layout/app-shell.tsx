@@ -136,7 +136,10 @@ export function AppShell() {
           )}
 
           {activeNav === "cameras" && (
-            <div className="fixed bottom-4 right-4 z-50 w-[min(420px,calc(100vw-2rem))] max-h-[min(70vh,520px)] overflow-hidden rounded-xl border border-border bg-surface-secondary/95 shadow-2xl backdrop-blur-sm">
+            <div
+              data-testid="grid-ptz-dock"
+              className="fixed bottom-4 right-4 z-50 w-[min(56rem,calc(100vw-2rem))] max-h-[min(70vh,520px)] overflow-y-auto overflow-x-hidden rounded-xl border border-border bg-surface-secondary/95 shadow-2xl backdrop-blur-sm"
+            >
               <Suspense fallback={null}>
                 <PtzControlPanel />
               </Suspense>
