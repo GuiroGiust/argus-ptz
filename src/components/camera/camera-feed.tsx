@@ -113,7 +113,7 @@ export function CameraFeed({
   const clearCanvas = useCallback(() => {
     const c = canvasRef.current;
     if (!c) return;
-    const ctx = c.getContext("2d");
+    const ctx = c.getContext("2d", { willReadFrequently: true });
     if (!ctx) return;
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, c.width || 16, c.height || 9);
@@ -123,7 +123,7 @@ export function CameraFeed({
     const c = canvasRef.current;
     const frame = latestFrameRef.current;
     if (!c || !frame) return;
-    const ctx = c.getContext("2d");
+    const ctx = c.getContext("2d", { willReadFrequently: true });
     if (!ctx) return;
 
     if (frame.format === PixelFormat.Jpeg) {
