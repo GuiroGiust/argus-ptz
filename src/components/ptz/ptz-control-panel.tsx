@@ -574,7 +574,7 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
     <div
       className={`flex flex-col w-full min-w-0 ${
         canPtz ? "min-h-0" : ""
-      } ${compact ? "h-full gap-1 p-1.5 sm:p-2" : "gap-2 p-3"}`}
+      } ${compact ? "h-full gap-1 p-1.5 sm:p-2" : "h-full min-h-0 gap-2 p-3"}`}
     >
       {header}
       {errorLine}
