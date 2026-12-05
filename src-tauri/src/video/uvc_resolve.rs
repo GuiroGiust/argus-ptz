@@ -105,6 +105,14 @@ pub fn resolve_uvc_device(
     )))
 }
 
+/// Cheap enumerate-only presence check for the §8.4 reconnect loop.
+///
+/// True when [`resolve_uvc_device`] would open this name/index. Does not open
+/// the device, and does not change name matching.
+pub fn uvc_device_present(device_name: &str, device_index: u32) -> bool {
+    resolve_uvc_device(device_name, device_index).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

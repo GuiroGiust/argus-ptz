@@ -268,6 +268,24 @@ impl CameraManager {
     {
         run_reconnect_loop(manager, gate, probe, on_change)
     }
+
+    /// Same loop with an injected UVC presence check (tests; no device enumerate).
+    #[cfg(test)]
+    pub(crate) fn reconnect_loop_with_video<P, Fut, V, C>(
+        manager: Arc<RwLock<Self>>,
+        gate: Arc<ReconnectGate>,
+        probe: P,
+        video_present: V,
+        on_change: C,
+    ) -> impl Future<Output = ()>
+    where
+        P: Fn(ControlConnectionSettings) -> Fut,
+        Fut: Future<Output = Result<String, AppError>>,
+        V: Fn(&str, u32) -> bool,
+        C: Fn(Uuid, CameraConnectionStatus),
+    {
+        run_reconnect_loop_with(manager, gate, probe, video_present, on_change)
+    }
 }
 
 struct ParsedCameraSources {
@@ -350,6 +368,21 @@ fn needs_reconnect(status: &CameraConnectionStatus) -> bool {
     )
 }
 
+/// UVC video, matching `start_video`: canonical `Uvc` (any case) or a blank protocol.
+/// Persisted cameras are stored as `Uvc` by `normalize_video_protocol`.
+fn video_is_uvc(protocol: &str) -> bool {
+    let proto = protocol.to_ascii_lowercase();
+    proto == "uvc" || proto.is_empty()
+}
+
+struct ReconnectTarget {
+    id: Uuid,
+    control: ControlConnectionSettings,
+    video_protocol: String,
+    device_name: String,
+    device_index: u32,
+}
+
 /// Every `RECONNECT_INTERVAL` (first pass one interval after start, so it does not race
 /// the frontend's own connect on launch), run one `reconnect_pass`.
 pub async fn run_reconnect_loop<P, Fut, C>(
@@ -357,17 +390,38 @@ pub async fn run_reconnect_loop<P, Fut, C>(
     gate: Arc<ReconnectGate>,
     probe: P,
     on_change: C,
-)
-where
+) where
     P: Fn(ControlConnectionSettings) -> Fut,
     Fut: Future<Output = Result<String, AppError>>,
+    C: Fn(Uuid, CameraConnectionStatus),
+{
+    run_reconnect_loop_with(
+        manager,
+        gate,
+        probe,
+        crate::video::uvc_resolve::uvc_device_present,
+        on_change,
+    )
+    .await
+}
+
+async fn run_reconnect_loop_with<P, Fut, V, C>(
+    manager: Arc<RwLock<CameraManager>>,
+    gate: Arc<ReconnectGate>,
+    probe: P,
+    video_present: V,
+    on_change: C,
+) where
+    P: Fn(ControlConnectionSettings) -> Fut,
+    Fut: Future<Output = Result<String, AppError>>,
+    V: Fn(&str, u32) -> bool,
     C: Fn(Uuid, CameraConnectionStatus),
 {
     let mut timer = interval_at(Instant::now() + RECONNECT_INTERVAL, RECONNECT_INTERVAL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         timer.tick().await;
-        reconnect_pass(&manager, &gate, &probe, &on_change).await;
+        reconnect_pass(&manager, &gate, &probe, &video_present, &on_change).await;
     }
 }
 
@@ -376,18 +430,23 @@ where
 /// with no lock held and the camera's single-flight slot taken, then write results only
 /// if the camera is still Error/Disconnected and still flagged (so a concurrent
 /// connect/stream or user Disconnect is never overwritten).
-async fn reconnect_pass<P, Fut, C>(
+///
+/// UVC video (including control protocol None, and network control that stays reachable
+/// while USB is gone) is not marked Connected until `video_present` says the device is
+/// enumerated. The pass does not open the device and does not call `start_video`.
+async fn reconnect_pass<P, Fut, V, C>(
     manager: &Arc<RwLock<CameraManager>>,
     gate: &ReconnectGate,
     probe: &P,
+    video_present: &V,
     on_change: &C,
-)
-where
+) where
     P: Fn(ControlConnectionSettings) -> Fut,
     Fut: Future<Output = Result<String, AppError>>,
+    V: Fn(&str, u32) -> bool,
     C: Fn(Uuid, CameraConnectionStatus),
 {
-    let targets: Vec<(Uuid, ControlConnectionSettings)> = match manager.read() {
+    let targets: Vec<ReconnectTarget> = match manager.read() {
         Ok(mgr) => mgr
             .cameras
             .values()
@@ -396,21 +455,28 @@ where
                     && !matches!(cam.control.protocol, CameraProtocol::Unknown)
                     && gate.auto_reconnect(&cam.id)
             })
-            .map(|cam| (cam.id, cam.control.clone().with_uvc_identity(&cam.uvc)))
+            .map(|cam| ReconnectTarget {
+                id: cam.id,
+                control: cam.control.clone().with_uvc_identity(&cam.uvc),
+                video_protocol: cam.video.protocol.clone(),
+                device_name: cam.uvc.device_name.clone(),
+                device_index: cam.uvc.device_index,
+            })
             .collect(),
         Err(_) => return,
     };
 
-    for (id, control) in targets {
+    for target in targets {
+        let id = target.id;
         // Single-flight: a connect_camera (or earlier probe) owns this camera right now.
         let Some(_flight) = gate.try_begin(id) else {
             debug!(id = %id, "reconnect: connect in flight, skip");
             continue;
         };
-        let result = if matches!(control.protocol, CameraProtocol::None) {
+        let mut result = if matches!(target.control.protocol, CameraProtocol::None) {
             CameraConnectionStatus::Connected
         } else {
-            match probe(control).await {
+            match probe(target.control).await {
                 Ok(_) => CameraConnectionStatus::Connected,
                 Err(e) => {
                     debug!(id = %id, error = %e, "reconnect: probe failed");
@@ -418,12 +484,22 @@ where
                 }
             }
         };
+        // Presence is the same sync enumerate `start_video` already does, outside the
+        // manager lock. Skip it when control is down so a dead network does not also
+        // walk USB. Absent → Error; the frontend restarts video only on Error→Connected.
+        if matches!(result, CameraConnectionStatus::Connected)
+            && video_is_uvc(&target.video_protocol)
+            && !video_present(&target.device_name, target.device_index)
+        {
+            debug!(id = %id, "reconnect: uvc video device absent");
+            result = CameraConnectionStatus::Error;
+        }
 
         let changed = match manager.write() {
             Ok(mut mgr) => match mgr.cameras.get_mut(&id) {
                 Some(cam) if needs_reconnect(&cam.status) && gate.auto_reconnect(&id) => {
-                    let changed = std::mem::discriminant(&cam.status)
-                        != std::mem::discriminant(&result);
+                    let changed =
+                        std::mem::discriminant(&cam.status) != std::mem::discriminant(&result);
                     cam.status = result.clone();
                     changed
                 }
@@ -449,7 +525,11 @@ mod tests {
         CameraSource {
             id: Uuid::new_v4(),
             source_name: name.to_string(),
-            video: VideoConnectionSettings::default(),
+            // Control-only fixtures. Blank / `Uvc` video is presence-checked.
+            video: VideoConnectionSettings {
+                protocol: "None".into(),
+                ..VideoConnectionSettings::default()
+            },
             control: ControlConnectionSettings::default(),
             uvc: UvcSettings::default(),
             presets: Vec::new(),
@@ -837,7 +917,7 @@ mod tests {
 
     // --- §8.4 reconnect loop (paused tokio time, mock probe) ---
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     type Changes = Arc<Mutex<Vec<(Uuid, String)>>>;
@@ -1040,6 +1120,272 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0, "Unknown is not probed");
         assert_eq!(status_of(&mgr, &ids[0]), "Disconnected", "not flipped to Error");
         assert!(changes.lock().unwrap().is_empty());
+        handle.abort();
+    }
+
+    fn shared_uvc(
+        protocol: CameraProtocol,
+        status: CameraConnectionStatus,
+    ) -> (
+        Arc<RwLock<CameraManager>>,
+        Uuid,
+        Arc<ReconnectGate>,
+        tempfile::TempDir,
+    ) {
+        let (mut manager, dir) = create_manager();
+        let gate = Arc::new(ReconnectGate::default());
+        let mut src = create_test_source("Uvc Cam");
+        src.control.protocol = protocol;
+        // Must not be what the presence check sees (with_uvc_identity only copies for Uvc control).
+        src.control.uvc_device_name = "control-identity".into();
+        src.control.uvc_device_index = 9;
+        src.video.protocol = "Uvc".into();
+        src.uvc.device_name = "OBSBOT Tiny 2".into();
+        src.uvc.device_index = 2;
+        let id = src.id;
+        manager.add_camera(src).unwrap();
+        manager.update_camera_status(&id, status);
+        gate.set_auto_reconnect(id, true);
+        (Arc::new(RwLock::new(manager)), id, gate, dir)
+    }
+
+    struct UvcLoopObs {
+        handle: tokio::task::JoinHandle<()>,
+        probes: Arc<AtomicUsize>,
+        checks: Arc<AtomicUsize>,
+        changes: Changes,
+        seen: Arc<Mutex<Vec<(String, u32)>>>,
+    }
+
+    fn spawn_uvc_loop(
+        mgr: &Arc<RwLock<CameraManager>>,
+        gate: &Arc<ReconnectGate>,
+        probe_ok: bool,
+        present: Arc<AtomicBool>,
+    ) -> UvcLoopObs {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let seen: Arc<Mutex<Vec<(String, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let changes: Changes = Arc::new(Mutex::new(Vec::new()));
+        let p = probes.clone();
+        let c = checks.clone();
+        let s = seen.clone();
+        let ch = changes.clone();
+        let handle = tokio::spawn(run_reconnect_loop_with(
+            mgr.clone(),
+            gate.clone(),
+            move |_settings| {
+                p.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if probe_ok {
+                        Ok("mock ok".to_string())
+                    } else {
+                        Err(AppError::Internal("mock unreachable".to_string()))
+                    }
+                }
+            },
+            move |name, index| {
+                c.fetch_add(1, Ordering::SeqCst);
+                s.lock().unwrap().push((name.to_string(), index));
+                present.load(Ordering::SeqCst)
+            },
+            move |id, status| ch.lock().unwrap().push((id, format!("{status:?}"))),
+        ));
+        UvcLoopObs {
+            handle,
+            probes,
+            checks,
+            changes,
+            seen,
+        }
+    }
+
+    #[test]
+    fn video_is_uvc_matches_start_video_gate() {
+        assert!(video_is_uvc("Uvc"));
+        assert!(video_is_uvc("uvc"));
+        assert!(video_is_uvc("UVC"));
+        assert!(video_is_uvc(""));
+        assert!(!video_is_uvc("None"));
+        assert!(!video_is_uvc("Ndi"));
+        assert!(!video_is_uvc(" Uvc "));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_uvc_absent_then_present_connects_once() {
+        let (mgr, id, gate, _dir) =
+            shared_uvc(CameraProtocol::ObsbotOsc, CameraConnectionStatus::Error);
+        let present = Arc::new(AtomicBool::new(false));
+        let UvcLoopObs {
+            handle,
+            probes,
+            checks,
+            changes,
+            seen,
+        } = spawn_uvc_loop(&mgr, &gate, true, present.clone());
+
+        tokio::time::sleep(Duration::from_millis(4_900)).await;
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            0,
+            "no probe before the 5s tick"
+        );
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1, "control probe ran");
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [("OBSBOT Tiny 2".to_string(), 2)]
+        );
+        assert_eq!(status_of(&mgr, &id), "Error");
+        assert!(
+            changes.lock().unwrap().is_empty(),
+            "video-absent pass does not emit Connected"
+        );
+
+        present.store(true, Ordering::SeqCst);
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert_eq!(status_of(&mgr, &id), "Connected");
+        assert_eq!(
+            *changes.lock().unwrap(),
+            vec![(id, "Connected".to_string())]
+        );
+
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            2,
+            "Connected cam is not re-probed"
+        );
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert_eq!(changes.lock().unwrap().len(), 1, "Error→Connected once");
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_protocol_none_uvc_missing_stays_error() {
+        let (mgr, id, gate, _dir) = shared_uvc(CameraProtocol::None, CameraConnectionStatus::Error);
+        let present = Arc::new(AtomicBool::new(false));
+        let UvcLoopObs {
+            handle,
+            probes,
+            checks,
+            changes,
+            seen,
+        } = spawn_uvc_loop(&mgr, &gate, true, present.clone());
+
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            0,
+            "protocol None is never probed"
+        );
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [("OBSBOT Tiny 2".to_string(), 2)]
+        );
+        assert_eq!(status_of(&mgr, &id), "Error");
+        assert!(changes.lock().unwrap().is_empty());
+
+        present.store(true, Ordering::SeqCst);
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert_eq!(status_of(&mgr, &id), "Connected");
+        assert_eq!(
+            *changes.lock().unwrap(),
+            vec![(id, "Connected".to_string())]
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_user_disconnect_uvc_never_probed() {
+        let (mgr, id, gate, _dir) =
+            shared_uvc(CameraProtocol::ObsbotOsc, CameraConnectionStatus::Connected);
+        {
+            let mut m = mgr.write().unwrap();
+            gate.set_auto_reconnect(id, false);
+            m.update_camera_status(&id, CameraConnectionStatus::Disconnected);
+        }
+        let UvcLoopObs {
+            handle,
+            probes,
+            checks,
+            changes,
+            ..
+        } = spawn_uvc_loop(&mgr, &gate, true, Arc::new(AtomicBool::new(true)));
+
+        tokio::time::sleep(Duration::from_millis(15_100)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            checks.load(Ordering::SeqCst),
+            0,
+            "user Disconnect skips presence too"
+        );
+        assert_eq!(status_of(&mgr, &id), "Disconnected");
+        assert!(changes.lock().unwrap().is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_control_failure_skips_uvc_presence() {
+        let (mgr, id, gate, _dir) = shared_uvc(
+            CameraProtocol::ViscaUdp,
+            CameraConnectionStatus::Disconnected,
+        );
+        let UvcLoopObs {
+            handle,
+            probes,
+            checks,
+            changes,
+            ..
+        } = spawn_uvc_loop(&mgr, &gate, false, Arc::new(AtomicBool::new(true)));
+
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            checks.load(Ordering::SeqCst),
+            0,
+            "dead control does not enumerate USB"
+        );
+        assert_eq!(status_of(&mgr, &id), "Error");
+        assert_eq!(*changes.lock().unwrap(), vec![(id, "Error".to_string())]);
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_non_uvc_video_skips_presence() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![(
+            CameraProtocol::None,
+            CameraConnectionStatus::Disconnected,
+        )]);
+        {
+            let mut cam = mgr.read().unwrap().get_camera(&ids[0]).unwrap().clone();
+            cam.video.protocol = "Ndi".into();
+            cam.status = CameraConnectionStatus::Disconnected;
+            mgr.write().unwrap().update_camera(cam).unwrap();
+        }
+        let UvcLoopObs {
+            handle,
+            probes,
+            checks,
+            changes,
+            ..
+        } = spawn_uvc_loop(&mgr, &gate, false, Arc::new(AtomicBool::new(false)));
+
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert_eq!(checks.load(Ordering::SeqCst), 0);
+        assert_eq!(status_of(&mgr, &ids[0]), "Connected");
+        assert_eq!(
+            *changes.lock().unwrap(),
+            vec![(ids[0], "Connected".to_string())]
+        );
         handle.abort();
     }
 }
