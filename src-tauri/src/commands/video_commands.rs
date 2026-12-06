@@ -106,6 +106,15 @@ pub(crate) fn apply_capture_failure(
     true
 }
 
+/// `start_video` set Connecting, then UVC resolve failed before a session existed.
+/// Leave the manager Error so §8.4 `needs_reconnect` includes this camera on the next
+/// pass. Connecting is not retried. The caller emits after this write.
+pub(crate) fn record_uvc_resolve_failure(cm: &RwLock<CameraManager>, id: &uuid::Uuid) {
+    if let Ok(mut cm) = cm.write() {
+        cm.update_camera_status(id, CameraConnectionStatus::Error);
+    }
+}
+
 /// Soft-stop grace expired: remove the session only if `lease` is still its current lease
 /// (a reattach replaces it), then demote a CURRENT Streaming to Connected. A user
 /// Disconnect or capture failure (session already gone) and a newer reattached session are
@@ -418,13 +427,17 @@ pub async fn start_video(
     // Resolve UVC identity before open: name first, then index.
     let t_resolve = std::time::Instant::now();
     let (resolved_index, resolved_name) =
-        crate::video::resolve_uvc_device(&camera.uvc.device_name, camera.uvc.device_index)
-            .map_err(|e| {
+        match crate::video::resolve_uvc_device(&camera.uvc.device_name, camera.uvc.device_index) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                drop(vm);
                 let msg = e.to_string();
+                record_uvc_resolve_failure(&state.camera_manager, &uuid);
                 emit_status(&app, &camera_id, "Error");
-                emit_video_error(&app, &camera_id, msg.clone());
-                AppErrorDto::from(e)
-            })?;
+                emit_video_error(&app, &camera_id, msg);
+                return Err(AppErrorDto::from(e));
+            }
+        };
     tracing::info!(
         target: "argus_ptz_lat",
         stage = "cold_open_resolve",
@@ -868,12 +881,14 @@ mod reconnect_lifecycle_tests {
             protocol: CameraProtocol::ViscaUdp,
             ..Default::default()
         };
-        let src = CameraSource {
+        let mut src = CameraSource {
             id: uuid::Uuid::new_v4(),
             source_name: "Cam".into(),
             control,
             ..Default::default()
         };
+        // Control-lifecycle fixtures are not UVC video (blank protocol is presence-checked).
+        src.video.protocol = "None".into();
         let id = src.id;
         mgr.add_camera(src).unwrap();
         mgr.update_camera_status(&id, status);
@@ -1230,5 +1245,115 @@ mod reconnect_lifecycle_tests {
             serde_json::to_value(StopVideoOutcome::Stale).unwrap(),
             serde_json::json!("stale")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uvc_resolve_failure_leaves_error_and_is_reconnect_eligible() {
+        let (cm, _vm, gate, id, _dir) = setup(CameraConnectionStatus::Connecting);
+        gate.set_auto_reconnect(id, true);
+
+        let (handle, calls) = spawn_loop(cm.clone(), gate.clone());
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "Connecting is not retried");
+        assert_eq!(status(&cm, &id), "Connecting");
+        handle.abort();
+
+        record_uvc_resolve_failure(&cm, &id);
+        assert_eq!(status(&cm, &id), "Error");
+
+        let (handle, calls) = spawn_loop(cm.clone(), gate.clone());
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "Error is eligible on the next pass"
+        );
+        assert_eq!(status(&cm, &id), "Connected");
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capture_failure_uvc_absent_stays_error_until_device_returns() {
+        let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+        {
+            let mut cam = cm.read().unwrap().get_camera(&id).unwrap().clone();
+            cam.video.protocol = "Uvc".into();
+            cam.uvc.device_name = "OBSBOT Tiny 2".into();
+            cam.uvc.device_index = 2;
+            cam.control.protocol = CameraProtocol::ObsbotOsc;
+            cam.control.uvc_device_name = "not-video-identity".into();
+            cam.control.uvc_device_index = 9;
+            cam.status = CameraConnectionStatus::Disconnected;
+            cm.write().unwrap().update_camera(cam).unwrap();
+        }
+        let id_str = id.to_string();
+        let (s, ring, _cancel) = session();
+        vm.write().unwrap().insert(id_str.clone(), s);
+        commit_streaming(&cm, &gate, &id);
+        assert!(apply_capture_failure(&vm, &cm, &id_str, &ring));
+        assert_eq!(status(&cm, &id), "Error");
+        assert!(gate.auto_reconnect(&id));
+
+        let present = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = present.clone();
+        let probes = std::sync::Arc::new(AtomicUsize::new(0));
+        let checks = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::new(Mutex::new(Vec::<(String, u32)>::new()));
+        let changes = std::sync::Arc::new(Mutex::new(Vec::<(uuid::Uuid, String)>::new()));
+        let (p, c, sn, ch) = (
+            probes.clone(),
+            checks.clone(),
+            seen.clone(),
+            changes.clone(),
+        );
+        let handle = tokio::spawn(CameraManager::reconnect_loop_with_video(
+            cm.clone(),
+            gate.clone(),
+            move |_| {
+                p.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<String, AppError>("ok".to_string()) }
+            },
+            move |name, index| {
+                c.fetch_add(1, Ordering::SeqCst);
+                sn.lock().unwrap().push((name, index));
+                let found = flag.load(Ordering::SeqCst);
+                async move { found }
+            },
+            move |cam_id, st| ch.lock().unwrap().push((cam_id, format!("{st:?}"))),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(4_900)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 0, "still the 5s backoff");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1, "control probe ran");
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [("OBSBOT Tiny 2".to_string(), 2)]
+        );
+        assert_eq!(status(&cm, &id), "Error");
+        assert!(
+            changes.lock().unwrap().is_empty(),
+            "absent video does not emit Connected"
+        );
+
+        present.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(status(&cm, &id), "Connected");
+        assert_eq!(
+            *changes.lock().unwrap(),
+            vec![(id, "Connected".to_string())]
+        );
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            2,
+            "Connected cam is not re-probed"
+        );
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert_eq!(changes.lock().unwrap().len(), 1, "Error→Connected once");
+        handle.abort();
     }
 }
