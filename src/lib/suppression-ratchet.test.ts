@@ -28,6 +28,7 @@ const BASELINE: Record<string, number> = {
   "../../src-tauri/src/transports/traits.rs": 1,
   "../../src-tauri/src/transports/uvc_control.rs": 6,
   "../../src-tauri/src/video/mod.rs": 1,
+  "../../src-tauri/src/video/uvc_resolve.rs": 1,
   "../../src-tauri/src/video/ndi_source.rs": 1,
   "../../src-tauri/src/video/rtmp_stub.rs": 2,
   "../../src-tauri/src/video/traits.rs": 1,

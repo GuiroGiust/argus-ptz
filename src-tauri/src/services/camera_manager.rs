@@ -19,6 +19,9 @@ pub struct CameraManager {
     active_camera_id: Option<Uuid>,
     data_dir: PathBuf,
     persist_path: PathBuf,
+    /// Bumped only by a user Disconnect. A start in flight compares it to the value it
+    /// captured; `status` is not a signal (it starts Disconnected and is clobbered).
+    user_disconnects: HashMap<Uuid, u64>,
 }
 
 impl Default for CameraManager {
@@ -36,6 +39,7 @@ impl CameraManager {
             active_camera_id: None,
             data_dir,
             persist_path,
+            user_disconnects: HashMap::new(),
         }
     }
 
@@ -201,6 +205,16 @@ impl CameraManager {
         self.save()?;
         info!(id = %id, "Active camera set");
         Ok(())
+    }
+
+    pub fn user_disconnect_epoch(&self, id: &Uuid) -> u64 {
+        self.user_disconnects.get(id).copied().unwrap_or(0)
+    }
+
+    /// User Disconnect: Disconnected, and any start that captured an older epoch must not open.
+    pub fn mark_user_disconnected(&mut self, id: &Uuid) {
+        *self.user_disconnects.entry(*id).or_insert(0) += 1;
+        self.update_camera_status(id, CameraConnectionStatus::Disconnected);
     }
 
     pub fn update_camera_status(&mut self, id: &Uuid, status: CameraConnectionStatus) {

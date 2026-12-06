@@ -1,4 +1,5 @@
 #![deny(clippy::await_holding_lock)]
+#![deny(clippy::disallowed_methods)]
 
 #[cfg(test)]
 mod send_asserts;

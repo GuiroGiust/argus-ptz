@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "nokhwa::query", reason = "nokhwa::query blocks (Media Foundation). Use crate::video::list_uvc_devices or crate::video::resolve_uvc_device (async, spawn_blocking), or the *_blocking wrappers from a blocking thread." },
+]
