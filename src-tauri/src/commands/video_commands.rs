@@ -124,13 +124,31 @@ pub(crate) fn on_capture_failure(
     failed
 }
 
+/// The camera was removed, or the user hit Disconnect, while `start_video` awaited the UVC
+/// resolve with the VideoManager guard dropped. `apply_user_disconnect` writes Disconnected
+/// under that guard, so checking under the retaken guard cannot miss it.
+pub(crate) fn camera_gone_or_disconnected(cm: &RwLock<CameraManager>, id: &uuid::Uuid) -> bool {
+    let Ok(cm) = cm.read() else {
+        return false;
+    };
+    match cm.get_camera(id) {
+        None => true,
+        Some(c) => matches!(c.status, CameraConnectionStatus::Disconnected),
+    }
+}
+
 /// `start_video` set Connecting, then UVC resolve failed before a session existed.
 /// Leave the manager Error so §8.4 `needs_reconnect` includes this camera on the next
-/// pass. Connecting is not retried. The caller emits after this write.
-pub(crate) fn record_uvc_resolve_failure(cm: &RwLock<CameraManager>, id: &uuid::Uuid) {
+/// pass. Connecting is not retried. A camera the user disconnected (or removed) during the
+/// resolve stays as is. Returns true when Error was written and the caller should emit.
+pub(crate) fn record_uvc_resolve_failure(cm: &RwLock<CameraManager>, id: &uuid::Uuid) -> bool {
+    if camera_gone_or_disconnected(cm, id) {
+        return false;
+    }
     if let Ok(mut cm) = cm.write() {
         cm.update_camera_status(id, CameraConnectionStatus::Error);
     }
+    true
 }
 
 /// Soft-stop grace expired: remove the session only if `lease` is still its current lease
@@ -451,9 +469,10 @@ pub async fn start_video(
             Ok(resolved) => resolved,
             Err(e) => {
                 let msg = e.to_string();
-                record_uvc_resolve_failure(&state.camera_manager, &uuid);
-                emit_status(&app, &camera_id, "Error");
-                emit_video_error(&app, &camera_id, msg);
+                if record_uvc_resolve_failure(&state.camera_manager, &uuid) {
+                    emit_status(&app, &camera_id, "Error");
+                    emit_video_error(&app, &camera_id, msg);
+                }
                 return Err(AppErrorDto::from(e));
             }
         };
@@ -495,6 +514,11 @@ pub async fn start_video(
             "start_video: reattached after UVC resolve"
         );
         return Ok(lease);
+    }
+    if camera_gone_or_disconnected(&state.camera_manager, &uuid) {
+        return Err(AppErrorDto::from(AppError::VideoError(
+            "Camera was disconnected while the webcam was being resolved".into(),
+        )));
     }
 
     {
@@ -1308,6 +1332,24 @@ mod reconnect_lifecycle_tests {
             serde_json::to_value(StopVideoOutcome::Stale).unwrap(),
             serde_json::json!("stale")
         );
+    }
+
+    #[test]
+    fn disconnect_during_resolve_blocks_start_and_keeps_status() {
+        let (cm, _vm, _gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+        assert!(camera_gone_or_disconnected(&cm, &id));
+        assert!(!record_uvc_resolve_failure(&cm, &id));
+        assert_eq!(status(&cm, &id), "Disconnected");
+
+        assert!(camera_gone_or_disconnected(&cm, &uuid::Uuid::new_v4()));
+        for live in [
+            CameraConnectionStatus::Connecting,
+            CameraConnectionStatus::Connected,
+            CameraConnectionStatus::Error,
+        ] {
+            cm.write().unwrap().update_camera_status(&id, live);
+            assert!(!camera_gone_or_disconnected(&cm, &id));
+        }
     }
 
     #[tokio::test(start_paused = true)]

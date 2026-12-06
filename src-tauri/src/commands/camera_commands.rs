@@ -613,17 +613,17 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
     // Stop any live video session so the grid cannot keep streaming after disconnect.
-    {
-        let mut vm = state
-            .video_manager
-            .write()
-            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        if let Some(mut session) = vm.remove(id) {
-            session
-                .cancel
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = session.source.stop();
-        }
+    // Lock order video_manager -> camera_manager; Disconnected is written under the video
+    // guard so a start_video retaking it after its UVC resolve sees it (never opens).
+    let mut vm = state
+        .video_manager
+        .write()
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    if let Some(mut session) = vm.remove(id) {
+        session
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = session.source.stop();
     }
 
     let mut mgr = state
@@ -640,6 +640,7 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
     state.reconnect_gate.set_auto_reconnect(uuid, false);
     mgr.update_camera_status(&uuid, CameraConnectionStatus::Disconnected);
     drop(mgr);
+    drop(vm);
     state.clear_last_pose(&uuid);
     Ok(())
 }
