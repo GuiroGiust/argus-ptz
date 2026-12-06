@@ -606,13 +606,10 @@ pub async fn connect_camera(
     }
 }
 
-#[tauri::command]
-pub async fn disconnect_camera(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-) -> CmdResult<()> {
-    let uuid = Uuid::parse_str(&id)
+/// User Disconnect: stop video, stay Disconnected (no auto-reconnect), drop the cached pose.
+/// The pre-disconnect pose is not valid for a later New Center.
+pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), AppErrorDto> {
+    let uuid = Uuid::parse_str(id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
     // Stop any live video session so the grid cannot keep streaming after disconnect.
@@ -621,7 +618,7 @@ pub async fn disconnect_camera(
             .video_manager
             .write()
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        if let Some(mut session) = vm.remove(&id) {
+        if let Some(mut session) = vm.remove(id) {
             session
                 .cancel
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -635,7 +632,7 @@ pub async fn disconnect_camera(
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     if mgr.get_camera(&uuid).is_none() {
-        return Err(AppErrorDto::from(AppError::CameraNotFound(id)));
+        return Err(AppErrorDto::from(AppError::CameraNotFound(id.to_string())));
     }
 
     // User Disconnect: never auto-reconnect (cleared under the manager write lock so an
@@ -643,8 +640,30 @@ pub async fn disconnect_camera(
     state.reconnect_gate.set_auto_reconnect(uuid, false);
     mgr.update_camera_status(&uuid, CameraConnectionStatus::Disconnected);
     drop(mgr);
+    state.clear_last_pose(&uuid);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn disconnect_camera(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<()> {
+    apply_user_disconnect(&state, &id)?;
     emit_camera_status(&app, &id, "Disconnected");
     Ok(())
+}
+
+/// Reconnect loop saw a new link state. `Connected` follows a drop; `Error` is a failed
+/// probe. The cached pose is from before that link and must not seed New Center.
+pub(crate) fn on_reconnect_status(state: &AppState, id: Uuid, status: &CameraConnectionStatus) {
+    if matches!(
+        status,
+        CameraConnectionStatus::Connected | CameraConnectionStatus::Error
+    ) {
+        state.clear_last_pose(&id);
+    }
 }
 
 /// Ask the camera's transport for its hardware pose (any protocol that implements
@@ -760,8 +779,12 @@ mod live_pose_tests {
     use super::*;
     use crate::services::CameraManager;
     use crate::transports::traits::TransportResult;
+    use crate::video::traits::VideoSource;
+    use crate::video::{FramePacket, RingBuffer1, VideoSession};
     use async_trait::async_trait;
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, RwLock};
+    use std::time::Duration;
 
     /// Hardware that reports a fixed pose, like a UVC head after the user jogged it.
     #[derive(Debug)]
@@ -793,6 +816,140 @@ mod live_pose_tests {
         async fn query_pose(&self) -> TransportResult<Option<(f64, f64, f64)>> {
             Ok(Some(self.0))
         }
+    }
+
+    /// Inquiry unsupported (OBSBOT OSC `query_pose` is `Ok(None)`).
+    #[derive(Debug)]
+    struct SilentTransport;
+
+    #[async_trait]
+    impl CameraTransport for SilentTransport {
+        async fn send_async(&self, _c: Vec<u8>, _d: u64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_pan_tilt_relative(&self, _p: f64, _t: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_zoom_relative(&self, _z: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_pan_tilt_absolute(&self, _p: f64, _t: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_zoom_absolute(&self, _z: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn recall_preset(&self, _p: f64, _t: f64, _z: f64, _f: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_command(&self, _c: Vec<u8>) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn query_pose(&self) -> TransportResult<Option<(f64, f64, f64)>> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Debug)]
+    struct IdleSource;
+
+    impl VideoSource for IdleSource {
+        fn start(&mut self) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn configure(&mut self, _config: crate::models::VideoSourceConfig) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    fn pre_loss_pose() -> PtzPose {
+        PtzPose {
+            pan: 0.33,
+            tilt: -0.22,
+            zoom: 0.15,
+        }
+    }
+
+    fn uvc_state() -> (Arc<AppState>, Uuid, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState {
+            camera_manager: Arc::new(RwLock::new(CameraManager::new(dir.path().to_path_buf()))),
+            ..Default::default()
+        });
+        let uuid = Uuid::new_v4();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .add_camera(CameraSource {
+                id: uuid,
+                control: ControlConnectionSettings {
+                    protocol: CameraProtocol::Uvc,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        (state, uuid, dir)
+    }
+
+    fn cam_status(state: &AppState, id: &Uuid) -> String {
+        format!(
+            "{:?}",
+            state
+                .camera_manager
+                .read()
+                .unwrap()
+                .get_camera(id)
+                .unwrap()
+                .status
+        )
+    }
+
+    fn arm_streaming(state: &AppState, uuid: Uuid) -> Arc<RingBuffer1<FramePacket>> {
+        let ring = Arc::new(RingBuffer1::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let session = VideoSession::new(Box::new(IdleSource), ring.clone(), cancel);
+        state
+            .video_manager
+            .write()
+            .unwrap()
+            .insert(uuid.to_string(), session);
+        crate::commands::video_commands::commit_streaming(
+            &state.camera_manager,
+            &state.reconnect_gate,
+            &uuid,
+        );
+        ring
+    }
+
+    fn register_silent(state: &AppState) {
+        state.transport_registry.write().unwrap().register(
+            CameraProtocol::Uvc,
+            Arc::new(|_s| {
+                Box::pin(async { Ok(Box::new(SilentTransport) as Box<dyn CameraTransport>) })
+            }),
+        );
+    }
+
+    /// Same callback `lib.rs` passes to the reconnect loop; the UVC device counts as present
+    /// (the real presence gate enumerates Media Foundation, which linux lacks).
+    async fn drive_reconnect(state: &Arc<AppState>) {
+        let cb = Arc::clone(state);
+        let handle = tokio::spawn(CameraManager::reconnect_loop_with_video(
+            Arc::clone(&state.camera_manager),
+            Arc::clone(&state.reconnect_gate),
+            |_settings| async { Ok::<String, AppError>("ok".to_string()) },
+            |_name, _index| async { true },
+            move |id, status| {
+                super::on_reconnect_status(&cb, id, &status);
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        handle.abort();
     }
 
     #[tokio::test]
@@ -880,6 +1037,163 @@ mod live_pose_tests {
             .await
             .expect("pose");
         assert_eq!((pose.pan, pose.tilt, pose.zoom), live);
+    }
+
+    /// Link never dropped and inquiry is unsupported: tracked pose stays the fallback.
+    #[tokio::test]
+    async fn new_center_uses_tracked_pose_when_inquiry_unsupported() {
+        let (state, uuid, _dir) = uvc_state();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .update_camera_status(&uuid, CameraConnectionStatus::Connected);
+        let tracked = pre_loss_pose();
+        state.set_last_pose(uuid, tracked);
+        register_silent(&state);
+
+        let pose = crate::commands::preset_commands::new_center_pose(&state, &uuid)
+            .await
+            .expect("tracked fallback");
+        assert_eq!(
+            (pose.pan, pose.tilt, pose.zoom),
+            (tracked.pan, tracked.tilt, tracked.zoom)
+        );
+    }
+
+    /// NEWCENTER-STALE (a): loss left the old pose in cache; reconnect's status hook
+    /// drops it, then New Center reads the live head.
+    #[tokio::test(start_paused = true)]
+    async fn new_center_after_reconnect_uses_live_pose_not_pre_loss_cache() {
+        let (state, uuid, _dir) = uvc_state();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .update_camera_status(&uuid, CameraConnectionStatus::Error);
+        state.reconnect_gate.set_auto_reconnect(uuid, true);
+        let old = pre_loss_pose();
+        state.set_last_pose(uuid, old);
+
+        drive_reconnect(&state).await;
+
+        assert_eq!(cam_status(&state, &uuid), "Connected");
+        assert!(
+            state.get_last_pose(&uuid).is_none(),
+            "reconnect hook dropped the pre-loss pose"
+        );
+
+        let live = (-0.55, 0.12, 0.4);
+        state.transport_registry.write().unwrap().register(
+            CameraProtocol::Uvc,
+            Arc::new(move |_s| {
+                Box::pin(
+                    async move { Ok(Box::new(PosedTransport(live)) as Box<dyn CameraTransport>) },
+                )
+            }),
+        );
+
+        let pose = crate::commands::preset_commands::new_center_pose(&state, &uuid)
+            .await
+            .expect("live pose");
+        assert_eq!((pose.pan, pose.tilt, pose.zoom), live);
+        assert_ne!(
+            (pose.pan, pose.tilt, pose.zoom),
+            (old.pan, old.tilt, old.zoom)
+        );
+    }
+
+    /// NEWCENTER-STALE (b): capture loss clears the cache; after reconnect an inquiry
+    /// miss (`Ok(None)`) must not bring the pre-unplug coordinates back.
+    #[tokio::test(start_paused = true)]
+    async fn new_center_after_loss_without_live_pose_is_none() {
+        let (state, uuid, _dir) = uvc_state();
+        let ring = arm_streaming(&state, uuid);
+        state.set_last_pose(uuid, pre_loss_pose());
+
+        assert!(crate::commands::video_commands::on_capture_failure(
+            &state,
+            &uuid.to_string(),
+            &ring,
+        ));
+        assert!(
+            state.get_last_pose(&uuid).is_none(),
+            "capture failure dropped the pre-loss pose"
+        );
+        assert_eq!(cam_status(&state, &uuid), "Error");
+
+        drive_reconnect(&state).await;
+
+        assert_eq!(cam_status(&state, &uuid), "Connected");
+        assert!(state.get_last_pose(&uuid).is_none());
+        register_silent(&state);
+
+        assert!(
+            crate::commands::preset_commands::new_center_pose(&state, &uuid)
+                .await
+                .is_none(),
+            "failed inquiry after loss must not reuse the pre-unplug pose"
+        );
+        assert!(state.get_last_pose(&uuid).is_none());
+    }
+
+    #[test]
+    fn user_disconnect_drops_only_that_cached_pose() {
+        let (state, dropped, _dir) = uvc_state();
+        let kept = Uuid::new_v4();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .add_camera(CameraSource {
+                id: kept,
+                control: ControlConnectionSettings {
+                    protocol: CameraProtocol::Uvc,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        state.reconnect_gate.set_auto_reconnect(dropped, true);
+        state.set_last_pose(dropped, pre_loss_pose());
+        state.set_last_pose(
+            kept,
+            PtzPose {
+                pan: 0.1,
+                tilt: 0.2,
+                zoom: 0.3,
+            },
+        );
+
+        super::apply_user_disconnect(&state, &dropped.to_string()).unwrap();
+
+        assert!(state.get_last_pose(&dropped).is_none());
+        let still = state.get_last_pose(&kept).expect("other camera stays");
+        assert_eq!((still.pan, still.tilt, still.zoom), (0.1, 0.2, 0.3));
+        assert!(!state.reconnect_gate.auto_reconnect(&dropped));
+        assert_eq!(cam_status(&state, &dropped), "Disconnected");
+    }
+
+    #[test]
+    fn stale_capture_failure_keeps_cached_pose() {
+        let (state, uuid, _dir) = uvc_state();
+        let _current = arm_streaming(&state, uuid);
+        let stale = Arc::new(RingBuffer1::new());
+        let old = pre_loss_pose();
+        state.set_last_pose(uuid, old);
+
+        assert!(!crate::commands::video_commands::on_capture_failure(
+            &state,
+            &uuid.to_string(),
+            &stale,
+        ));
+        let kept = state
+            .get_last_pose(&uuid)
+            .expect("stale failure does not clear");
+        assert_eq!(
+            (kept.pan, kept.tilt, kept.zoom),
+            (old.pan, old.tilt, old.zoom)
+        );
     }
 
     /// SAVE-N-LIVE: controller "Preset Save N" after a UVC joystick jog must store

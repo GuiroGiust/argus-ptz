@@ -57,6 +57,9 @@ pub async fn set_preset_offset_from_current(
 
 /// Pose New Center captures: hardware readback first (UVC joystick motion never updates
 /// the tracked pose, so it is stale), tracked pose only when readback is unavailable.
+/// Link loss and reconnect clear that tracked pose, so a miss after unplug does not
+/// reuse pre-loss coordinates. A session that never dropped still falls back to it
+/// (no inquiry, or a transient miss on a live link).
 pub(crate) async fn new_center_pose(state: &AppState, uuid: &Uuid) -> Option<PtzPose> {
     let live = crate::commands::camera_commands::capture_live_pose(state, uuid).await;
     live.or_else(|| state.get_last_pose(uuid))
