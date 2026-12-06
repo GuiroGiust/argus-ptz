@@ -106,6 +106,24 @@ pub(crate) fn apply_capture_failure(
     true
 }
 
+/// Current capture session died (`apply_capture_failure` returned true): status is Error
+/// and the pre-loss PTZ pose is no longer the head's position. A stale session (returns
+/// false) must not wipe the pose of the session that replaced it.
+pub(crate) fn on_capture_failure(
+    state: &AppState,
+    camera_id: &str,
+    ring: &Arc<RingBuffer1<FramePacket>>,
+) -> bool {
+    let failed =
+        apply_capture_failure(&state.video_manager, &state.camera_manager, camera_id, ring);
+    if failed {
+        if let Ok(uuid) = uuid::Uuid::parse_str(camera_id) {
+            state.clear_last_pose(&uuid);
+        }
+    }
+    failed
+}
+
 /// Soft-stop grace expired: remove the session only if `lease` is still its current lease
 /// (a reattach replaces it), then demote a CURRENT Streaming to Connected. A user
 /// Disconnect or capture failure (session already gone) and a newer reattached session are
@@ -153,12 +171,7 @@ fn capture_failure_sink(
     let ring = ring.clone();
     Arc::new(move |message: &str| {
         let state = app.state::<AppState>();
-        if apply_capture_failure(
-            &state.video_manager,
-            &state.camera_manager,
-            &camera_id,
-            &ring,
-        ) {
+        if on_capture_failure(&state, &camera_id, &ring) {
             tracing::warn!(camera_id = %camera_id, %message, "capture failure: session dropped, status Error");
             emit_video_error(&app, &camera_id, message.to_string());
             emit_status(&app, &camera_id, "Error");

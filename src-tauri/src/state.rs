@@ -85,6 +85,7 @@ pub struct AppState {
     /// Final send speed = mult × camera.control.default_{pan_tilt,zoom}_speed.
     pub ui_ptz_speed_scale: Arc<RwLock<f64>>,
     /// Last software-tracked PTZ pose per camera (OBSBOT absolute coords, etc.).
+    /// Cleared on link loss and on reconnect so New Center cannot reuse a pre-unplug pose.
     pub last_ptz_pose: Arc<RwLock<HashMap<Uuid, PtzPose>>>,
     /// Legacy flag (UI/query); prefer latency_monitor_svc.
     pub latency_monitor: Arc<RwLock<bool>>,
@@ -146,6 +147,14 @@ impl AppState {
         }
     }
 
+    /// Drop one camera's cached pose. Other cameras stay. After this,
+    /// [`Self::seed_transport_pose`] will not write that camera's old pose.
+    pub fn clear_last_pose(&self, id: &Uuid) {
+        if let Ok(mut m) = self.last_ptz_pose.write() {
+            m.remove(id);
+        }
+    }
+
     /// Seed transport from last known pose and record pose after commands.
     pub fn seed_transport_pose(&self, id: &Uuid, transport: &dyn CameraTransport) {
         if let Some(pose) = self.get_last_pose(id) {
@@ -162,9 +171,111 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
     use uuid::Uuid;
 
-    use super::{lock, ReconnectGate};
+    use super::{lock, AppState, ReconnectGate};
+    use crate::models::PtzPose;
+    use crate::transports::traits::{CameraTransport, TransportResult};
+
+    #[derive(Debug, Default)]
+    struct SeedSpy {
+        seeded: AtomicBool,
+    }
+
+    impl SeedSpy {
+        fn was_seeded(&self) -> bool {
+            self.seeded.load(Ordering::SeqCst)
+        }
+
+        fn reset(&self) {
+            self.seeded.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl CameraTransport for SeedSpy {
+        async fn send_async(&self, _c: Vec<u8>, _d: u64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_pan_tilt_relative(&self, _p: f64, _t: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_zoom_relative(&self, _z: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_pan_tilt_absolute(&self, _p: f64, _t: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_zoom_absolute(&self, _z: f64, _s: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn recall_preset(&self, _p: f64, _t: f64, _z: f64, _f: f64) -> TransportResult<()> {
+            Ok(())
+        }
+        async fn send_command(&self, _c: Vec<u8>) -> TransportResult<()> {
+            Ok(())
+        }
+        fn seed_pose(&self, _pan: f64, _tilt: f64, _zoom: f64) {
+            self.seeded.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn clear_last_pose_drops_only_that_camera() {
+        let state = AppState::default();
+        let dropped = Uuid::new_v4();
+        let kept = Uuid::new_v4();
+        state.set_last_pose(
+            dropped,
+            PtzPose {
+                pan: 0.2,
+                tilt: -0.3,
+                zoom: 0.4,
+            },
+        );
+        state.set_last_pose(
+            kept,
+            PtzPose {
+                pan: -0.5,
+                tilt: 0.6,
+                zoom: 0.7,
+            },
+        );
+
+        state.clear_last_pose(&dropped);
+
+        assert!(state.get_last_pose(&dropped).is_none());
+        let still = state.get_last_pose(&kept).expect("other camera stays");
+        assert_eq!((still.pan, still.tilt, still.zoom), (-0.5, 0.6, 0.7));
+    }
+
+    #[test]
+    fn clear_last_pose_does_not_reseed_transport() {
+        let state = AppState::default();
+        let id = Uuid::new_v4();
+        state.set_last_pose(
+            id,
+            PtzPose {
+                pan: 0.2,
+                tilt: -0.3,
+                zoom: 0.4,
+            },
+        );
+        let spy = SeedSpy::default();
+        state.seed_transport_pose(&id, &spy);
+        assert!(spy.was_seeded(), "cached pose is what seed applies");
+
+        state.clear_last_pose(&id);
+        spy.reset();
+        state.seed_transport_pose(&id, &spy);
+        assert!(
+            !spy.was_seeded(),
+            "cleared pose must not be written back onto the transport"
+        );
+    }
 
     #[test]
     fn try_begin_holds_slot_until_guard_drops() {

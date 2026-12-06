@@ -195,6 +195,8 @@ pub fn run() {
                         commands::camera_commands::probe_control_connection(&control).await
                     },
                     move |id, status| {
+                        let state = emit_handle.state::<AppState>();
+                        commands::camera_commands::on_reconnect_status(&state, id, &status);
                         let _ = emit_handle.emit(
                             crate::events::CAMERA_STATUS_CHANGED,
                             serde_json::json!({ "id": id.to_string(), "status": format!("{status:?}") }),
