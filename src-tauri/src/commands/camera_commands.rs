@@ -935,13 +935,15 @@ mod live_pose_tests {
         );
     }
 
-    /// Same callback `lib.rs` passes to the reconnect loop.
+    /// Same callback `lib.rs` passes to the reconnect loop; the UVC device counts as present
+    /// (the real presence gate enumerates Media Foundation, which linux lacks).
     async fn drive_reconnect(state: &Arc<AppState>) {
         let cb = Arc::clone(state);
-        let handle = tokio::spawn(CameraManager::reconnect_loop(
+        let handle = tokio::spawn(CameraManager::reconnect_loop_with_video(
             Arc::clone(&state.camera_manager),
             Arc::clone(&state.reconnect_gate),
             |_settings| async { Ok::<String, AppError>("ok".to_string()) },
+            |_name, _index| async { true },
             move |id, status| {
                 super::on_reconnect_status(&cb, id, &status);
             },
