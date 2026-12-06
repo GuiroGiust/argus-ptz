@@ -422,7 +422,7 @@ impl VideoSource for UvcVideoSource {
         let (resolved_index, resolved_name) = if std::mem::take(&mut self.pre_resolved) {
             (self.device_index, self.device_name.clone())
         } else {
-            super::uvc_resolve::resolve_uvc_device(&self.device_name, self.device_index)?
+            super::uvc_resolve::resolve_uvc_device_blocking(&self.device_name, self.device_index)?
         };
         let t_enum_ms = t_open.elapsed().as_millis() as u64;
         self.device_index = resolved_index;

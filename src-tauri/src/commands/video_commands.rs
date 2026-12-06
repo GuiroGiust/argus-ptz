@@ -350,100 +350,106 @@ pub async fn start_video(
         return Err(AppErrorDto::from(AppError::VideoError(msg)));
     }
 
-    let mut vm = state
-        .video_manager
-        .write()
-        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    let (cancel, ring) = {
+        let mut vm = state
+            .video_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
-    // Cancel a soft-stop from a simultaneous unmount (role switch).
-    cancel_pending_stop(&camera_id);
+        // Cancel a soft-stop from a simultaneous unmount (role switch).
+        cancel_pending_stop(&camera_id);
 
-    // ── Fast path: session already running → reattach channel only (no reopen).
-    // Critical for PiP camera switch <200 ms: thumbnail → hero reuses the open device.
-    if let Some(session) = vm.get_mut(&camera_id) {
-        let (cancel, lease) = session.reattach();
-        let ring = session.latest.clone();
-        spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
-        commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
-        drop(vm);
-        emit_status(&app, &camera_id, "Streaming");
-        tracing::debug!(camera_id = %camera_id, lease = ?lease, "start_video: reattached to existing session");
-        return Ok(lease);
-    }
-
-    // Mark connecting before open (UI: amber / no green yet).
-    if let Ok(mut cm) = state.camera_manager.write() {
-        cm.update_camera_status(&uuid, crate::models::CameraConnectionStatus::Connecting);
-    }
-    emit_status(&app, &camera_id, "Connecting");
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    let ring: Arc<RingBuffer1<FramePacket>> = Arc::new(RingBuffer1::new());
-
-    // e2e only (feature e2e-mock-video): a UVC camera whose video.url is http://
-    // streams MJPEG over HTTP instead of opening a device.
-    #[cfg(feature = "e2e-mock-video")]
-    if is_uvc && crate::video::mjpeg_source::is_mock_url(&camera.video.url) {
-        let source = crate::video::mjpeg_source::MjpegHttpSource::new(
-            camera_id.clone(),
-            camera.video.url.trim().to_string(),
-            ring.clone(),
-        );
-        let mut session = VideoSession::new(Box::new(source), ring.clone(), cancel.clone());
-        if let Err(e) = session.source.start() {
+        // ── Fast path: session already running → reattach channel only (no reopen).
+        // Critical for PiP camera switch <200 ms: thumbnail → hero reuses the open device.
+        if let Some(session) = vm.get_mut(&camera_id) {
+            let (cancel, lease) = session.reattach();
+            let ring = session.latest.clone();
+            spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
+            commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
             drop(vm);
-            let msg = e.to_string();
-            if let Ok(mut cm) = state.camera_manager.write() {
-                cm.update_camera_status(&uuid, crate::models::CameraConnectionStatus::Error);
-            }
-            emit_status(&app, &camera_id, "Error");
-            emit_video_error(&app, &camera_id, msg.clone());
-            return Err(AppErrorDto::from(e));
+            emit_status(&app, &camera_id, "Streaming");
+            tracing::debug!(camera_id = %camera_id, lease = ?lease, "start_video: reattached to existing session");
+            return Ok(lease);
         }
-        spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
-        let lease = session.lease.clone();
-        vm.insert(camera_id.clone(), session);
-        commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
-        drop(vm);
-        emit_status(&app, &camera_id, "Streaming");
-        return Ok(lease);
-    }
 
-    if is_ndi {
-        let ndi_name = if !camera.video.source_name.trim().is_empty() {
-            camera.video.source_name.clone()
-        } else {
-            camera.video.url.clone()
-        };
-        let source = NdiVideoSource::new(camera_id.clone(), ndi_name, ring.clone());
-        let mut session = VideoSession::new(Box::new(source), ring.clone(), cancel.clone());
-        if let Err(e) = session.source.start() {
-            drop(vm);
-            let msg = e.to_string();
-            if let Ok(mut cm) = state.camera_manager.write() {
-                cm.update_camera_status(&uuid, crate::models::CameraConnectionStatus::Error);
-            }
-            emit_status(&app, &camera_id, "Error");
-            emit_video_error(&app, &camera_id, msg.clone());
-            return Err(AppErrorDto::from(e));
+        // Mark connecting before open (UI: amber / no green yet).
+        if let Ok(mut cm) = state.camera_manager.write() {
+            cm.update_camera_status(&uuid, crate::models::CameraConnectionStatus::Connecting);
         }
-        spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
-        let lease = session.lease.clone();
-        vm.insert(camera_id.clone(), session);
-        commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
-        drop(vm);
-        emit_status(&app, &camera_id, "Streaming");
-        return Ok(lease);
-    }
+        emit_status(&app, &camera_id, "Connecting");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ring: Arc<RingBuffer1<FramePacket>> = Arc::new(RingBuffer1::new());
+
+        // e2e only (feature e2e-mock-video): a UVC camera whose video.url is http://
+        // streams MJPEG over HTTP instead of opening a device.
+        #[cfg(feature = "e2e-mock-video")]
+        if is_uvc && crate::video::mjpeg_source::is_mock_url(&camera.video.url) {
+            let source = crate::video::mjpeg_source::MjpegHttpSource::new(
+                camera_id.clone(),
+                camera.video.url.trim().to_string(),
+                ring.clone(),
+            );
+            let mut session = VideoSession::new(Box::new(source), ring.clone(), cancel.clone());
+            if let Err(e) = session.source.start() {
+                drop(vm);
+                let msg = e.to_string();
+                if let Ok(mut cm) = state.camera_manager.write() {
+                    cm.update_camera_status(&uuid, crate::models::CameraConnectionStatus::Error);
+                }
+                emit_status(&app, &camera_id, "Error");
+                emit_video_error(&app, &camera_id, msg.clone());
+                return Err(AppErrorDto::from(e));
+            }
+            spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
+            let lease = session.lease.clone();
+            vm.insert(camera_id.clone(), session);
+            commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
+            drop(vm);
+            emit_status(&app, &camera_id, "Streaming");
+            return Ok(lease);
+        }
+
+        if is_ndi {
+            let ndi_name = if !camera.video.source_name.trim().is_empty() {
+                camera.video.source_name.clone()
+            } else {
+                camera.video.url.clone()
+            };
+            let source = NdiVideoSource::new(camera_id.clone(), ndi_name, ring.clone());
+            let mut session = VideoSession::new(Box::new(source), ring.clone(), cancel.clone());
+            if let Err(e) = session.source.start() {
+                drop(vm);
+                let msg = e.to_string();
+                if let Ok(mut cm) = state.camera_manager.write() {
+                    cm.update_camera_status(&uuid, crate::models::CameraConnectionStatus::Error);
+                }
+                emit_status(&app, &camera_id, "Error");
+                emit_video_error(&app, &camera_id, msg.clone());
+                return Err(AppErrorDto::from(e));
+            }
+            spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
+            let lease = session.lease.clone();
+            vm.insert(camera_id.clone(), session);
+            commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
+            drop(vm);
+            emit_status(&app, &camera_id, "Streaming");
+            return Ok(lease);
+        }
+
+        (cancel, ring)
+    };
 
     // ── UVC path ──
     // Resolve UVC identity before open: name first, then index.
+    // Enumerate can block (Media Foundation); the video-manager lock is already dropped.
     let t_resolve = std::time::Instant::now();
     let (resolved_index, resolved_name) =
-        match crate::video::resolve_uvc_device(&camera.uvc.device_name, camera.uvc.device_index) {
+        match crate::video::resolve_uvc_device(&camera.uvc.device_name, camera.uvc.device_index)
+            .await
+        {
             Ok(resolved) => resolved,
             Err(e) => {
-                drop(vm);
                 let msg = e.to_string();
                 record_uvc_resolve_failure(&state.camera_manager, &uuid);
                 emit_status(&app, &camera_id, "Error");
@@ -470,6 +476,27 @@ pub async fn start_video(
     // Prefer stable name for conflict checks (index can renumber).
     let device_name = camera.uvc.device_name.clone();
     let device_index = camera.uvc.device_index;
+
+    let mut vm = state
+        .video_manager
+        .write()
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    cancel_pending_stop(&camera_id);
+    if let Some(session) = vm.get_mut(&camera_id) {
+        let (cancel, lease) = session.reattach();
+        let ring = session.latest.clone();
+        spawn_frame_forwarder(ring, cancel, on_frame, camera_id.clone());
+        commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
+        drop(vm);
+        emit_status(&app, &camera_id, "Streaming");
+        tracing::debug!(
+            camera_id = %camera_id,
+            lease = ?lease,
+            "start_video: reattached after UVC resolve"
+        );
+        return Ok(lease);
+    }
+
     {
         let mgr = state
             .camera_manager
@@ -588,7 +615,9 @@ pub async fn stop_video(
 
 #[tauri::command]
 pub async fn list_webcam_devices() -> CmdResult<Vec<WebcamDeviceInfo>> {
-    let devices = crate::video::list_uvc_devices().map_err(AppErrorDto::from)?;
+    let devices = crate::video::list_uvc_devices()
+        .await
+        .map_err(AppErrorDto::from)?;
     Ok(devices
         .into_iter()
         .map(|(index, name)| WebcamDeviceInfo { index, name })
@@ -734,24 +763,41 @@ pub async fn start_video_preview(
     let h = height.clamp(120, PREVIEW_MAX_H);
     let fps = frame_rate.clamp(1, PREVIEW_MAX_FPS);
 
+    {
+        let mut vm = state
+            .video_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+
+        // Cancel any existing preview session (hard stop — not soft-stop).
+        if let Some(mut old) = vm.remove(&preview_id) {
+            old.cancel.store(true, Ordering::SeqCst);
+            let _ = old.source.stop();
+        }
+        // Also abort a pending soft-stop if something used the same id.
+        cancel_pending_stop(&preview_id);
+    }
+
+    let (resolved_index, resolved_name) =
+        crate::video::resolve_uvc_device(&device_name.unwrap_or_default(), device_index)
+            .await
+            .map_err(AppErrorDto::from)?;
+
     let mut vm = state
         .video_manager
         .write()
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-
-    // Cancel any existing preview session (hard stop — not soft-stop).
     if let Some(mut old) = vm.remove(&preview_id) {
         old.cancel.store(true, Ordering::SeqCst);
         let _ = old.source.stop();
     }
-    // Also abort a pending soft-stop if something used the same id.
     cancel_pending_stop(&preview_id);
 
     let cancel = Arc::new(AtomicBool::new(false));
     let ring: Arc<RingBuffer1<FramePacket>> = Arc::new(RingBuffer1::new());
     let uvc_settings = crate::models::UvcSettings {
-        device_index,
-        device_name: device_name.unwrap_or_default(),
+        device_index: resolved_index,
+        device_name: resolved_name,
         width: w,
         height: h,
         frame_rate: fps,
@@ -761,12 +807,16 @@ pub async fn start_video_preview(
         Some(app.clone()),
         uvc_settings,
         ring.clone(),
-    );
+    )
+    .with_resolved_device();
 
     let mut session = VideoSession::new(Box::new(source), ring.clone(), cancel.clone());
     session.source.start().map_err(|e| {
         let msg = e.to_string();
-        tracing::warn!(device_index, "start_video_preview open failed: {msg}");
+        tracing::warn!(
+            device_index = resolved_index,
+            "start_video_preview open failed: {msg}"
+        );
         AppErrorDto::from(e)
     })?;
     // Thumbnail pacing + 320×180 desired (same as grid idle tiles).
