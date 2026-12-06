@@ -7,11 +7,14 @@ export function useTauriEvent<T>(
   event: string,
   handler: EventCallback<T>,
   deps: unknown[] = [],
+  enabled = true,
 ): void {
   const handlerRef = useRef(handler);
   handlerRef.current = handler;
 
   useEffect(() => {
+    if (!enabled) return;
+
     let cancelled = false;
     let unlisten: UnlistenFn | undefined;
 
@@ -33,5 +36,5 @@ export function useTauriEvent<T>(
         unlisten = undefined;
       }
     };
-  }, [event, ...deps]);
+  }, [event, enabled, ...deps]);
 }

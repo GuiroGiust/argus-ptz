@@ -1,7 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../../lib/error-message";
-import { listen } from "@tauri-apps/api/event";
 import { useControllerStore } from "../../stores/controller-store";
 import { RawBytesGrid } from "./raw-bytes-grid";
 import { ByteCellPopover } from "./byte-cell-popover";
@@ -9,7 +8,7 @@ import { OverviewTable } from "./overview-table";
 import { HAT_NAMES_SET } from "../../lib/constants";
 import type { ControllerInfo, RawReportPayload, VendorProfile, MappingType, DpadEncoding } from "../../lib/constants";
 import { meanByteBaseline, restFromBaseline } from "../../lib/axis-rest";
-import { bindControllerRawReportListen } from "./controller-raw-report-listen";
+import { useControllerRawReport } from "../../hooks/use-controller-raw-report";
 
 const COMMON_AXIS_NAMES = [
   "left_x", "left_y", "right_x", "right_y",
@@ -311,20 +310,15 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
     [applyPayloadToUi],
   );
 
-  // Subscribe to raw report event
+  useControllerRawReport(controllerId, handleRawReport, !loadingProfile);
+
   useEffect(() => {
-    const unbind = bindControllerRawReportListen({
-      loadingProfile,
-      controllerId,
-      onReport: handleRawReport,
-      listen,
-    });
     return () => {
       if (rafRef.current != null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
-      unbind();
+
     };
   }, [loadingProfile, controllerId, handleRawReport]);
 
