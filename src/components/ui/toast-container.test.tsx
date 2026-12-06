@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useToastStore } from "../../stores/toast-store";
+import { TOAST_DISMISS_MS, useToastStore } from "../../stores/toast-store";
 import { ToastContainer } from "./toast-container";
 
 function dismissAll() {
@@ -30,6 +30,7 @@ describe("ToastContainer", () => {
     render(<ToastContainer />);
 
     const status = screen.getByRole("status");
+    expect(status.getAttribute("aria-live")).toBe("polite");
     expect(status.className).toContain("fixed");
     expect(status.className).toContain("top-12");
     expect(status.className).toContain("right-4");
@@ -48,5 +49,33 @@ describe("ToastContainer", () => {
     expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
       "Camera file was not written",
     ]);
+  });
+
+  it("unmount clears auto-dismiss timers and remount rearms them", () => {
+    useToastStore.getState().push("No active camera selected", "error");
+    const { unmount } = render(<ToastContainer />);
+    expect(screen.getByText("No active camera selected")).not.toBeNull();
+
+    unmount();
+
+    act(() => {
+      vi.advanceTimersByTime(TOAST_DISMISS_MS);
+    });
+    expect(useToastStore.getState().toasts).toHaveLength(1);
+
+    const again = render(<ToastContainer />);
+    expect(screen.getByText("No active camera selected")).not.toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(TOAST_DISMISS_MS - 1);
+    });
+    expect(useToastStore.getState().toasts).toHaveLength(1);
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(useToastStore.getState().toasts).toHaveLength(0);
+    expect(screen.queryByText("No active camera selected")).toBeNull();
+    again.unmount();
   });
 });

@@ -68,6 +68,7 @@ export const useToastStore = create<ToastState>()(
         const at = shownAt.get(existing.id);
         if (at !== undefined && now - at < TOAST_COALESCE_MS) {
           shownAt.set(existing.id, now);
+          scheduleDismiss(existing.id);
           return;
         }
       }

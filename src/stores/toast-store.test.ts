@@ -89,6 +89,32 @@ describe("toast store", () => {
     expect(vi.getTimerCount()).toBe(3);
   });
 
+  it("coalescing refresh restarts the auto-dismiss timer", () => {
+    useToastStore.getState().push("No active camera selected", "error");
+
+    act(() => {
+      vi.advanceTimersByTime(999);
+    });
+    useToastStore.getState().push("No active camera selected", "error");
+    expect(toasts()).toHaveLength(1);
+
+    // 4s from the first push would have fired; the refresh keeps it visible.
+    act(() => {
+      vi.advanceTimersByTime(TOAST_DISMISS_MS - 999);
+    });
+    expect(toasts()).toHaveLength(1);
+
+    act(() => {
+      vi.advanceTimersByTime(998);
+    });
+    expect(toasts()).toHaveLength(1);
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(toasts()).toHaveLength(0);
+  });
+
   it("dismiss clears its timer", () => {
     useToastStore.getState().push("Saved", "success");
     expect(vi.getTimerCount()).toBe(1);
