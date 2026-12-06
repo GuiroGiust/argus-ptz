@@ -177,7 +177,6 @@ fn build_info_list(poll_list: &[HidPollEntry], vendor_profiles: &HashMap<String,
 pub struct HidPoller {
     running: Arc<AtomicBool>,
     handle: Mutex<Option<thread::JoinHandle<()>>>,
-    has_controllers: Arc<AtomicBool>,
 }
 
 impl Default for HidPoller {
@@ -185,7 +184,6 @@ impl Default for HidPoller {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             handle: Mutex::new(None),
-            has_controllers: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -201,7 +199,6 @@ impl HidPoller {
         button_action_service: std::sync::Arc<crate::services::button_action_service::ButtonActionService>,
     ) {
         let running = self.running.clone();
-        let has_controllers = self.has_controllers.clone();
         running.store(true, Ordering::SeqCst);
 
         let handle = thread::spawn(move || {
@@ -378,8 +375,6 @@ impl HidPoller {
                     }
                 }
 
-                has_controllers.store(!poll_list.is_empty(), Ordering::SeqCst);
-
                 if poll_list.is_empty() {
                     // Quiet: empty HID is normal (keyboard/hotkeys only). Avoid spam every 2s.
                     tracing::trace!(
@@ -531,7 +526,6 @@ impl HidPoller {
                             );
                             poll_list.remove(i);
                             if poll_list.is_empty() {
-                                has_controllers.store(false, Ordering::SeqCst);
                                 break 'poll;
                             }
                             continue;
@@ -833,10 +827,6 @@ impl HidPoller {
         if let Some(handle) = self.handle.lock().unwrap().take() {
             handle.join().ok();
         }
-    }
-
-    pub fn has_controllers(&self) -> bool {
-        self.has_controllers.load(Ordering::SeqCst)
     }
 }
 

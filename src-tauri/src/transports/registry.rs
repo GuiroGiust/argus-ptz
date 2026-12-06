@@ -3,7 +3,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::models::{AppError, CameraProtocol, ControlConnectionSettings};
+#[cfg(test)]
+use crate::models::AppError;
+use crate::models::{CameraProtocol, ControlConnectionSettings};
 
 use super::traits::{CameraTransport, TransportResult};
 
@@ -11,11 +13,7 @@ use super::traits::{CameraTransport, TransportResult};
 pub type TransportFuture =
     Pin<Box<dyn Future<Output = TransportResult<Box<dyn CameraTransport>>> + Send>>;
 
-pub type TransportFactory = Arc<
-    dyn Fn(ControlConnectionSettings) -> TransportFuture
-        + Send
-        + Sync,
->;
+pub type TransportFactory = Arc<dyn Fn(ControlConnectionSettings) -> TransportFuture + Send + Sync>;
 
 pub struct TransportRegistry {
     factories: HashMap<CameraProtocol, TransportFactory>,
@@ -32,6 +30,7 @@ impl TransportRegistry {
         self.factories.insert(protocol, factory);
     }
 
+    #[cfg(test)]
     pub async fn create(
         &self,
         settings: &ControlConnectionSettings,
@@ -48,10 +47,12 @@ impl TransportRegistry {
         self.factories.get(protocol).cloned()
     }
 
+    #[cfg(test)]
     pub fn has_protocol(&self, protocol: &CameraProtocol) -> bool {
         self.factories.contains_key(protocol)
     }
 
+    #[cfg(test)]
     pub fn supported_protocols(&self) -> Vec<CameraProtocol> {
         self.factories.keys().cloned().collect()
     }
@@ -112,9 +113,7 @@ mod tests {
         }
     }
 
-    fn mock_factory(
-        _settings: ControlConnectionSettings,
-    ) -> TransportFuture {
+    fn mock_factory(_settings: ControlConnectionSettings) -> TransportFuture {
         Box::pin(async { Ok(Box::new(MockTransport) as Box<dyn CameraTransport>) })
     }
 
@@ -178,7 +177,9 @@ mod tests {
         registry.register(CameraProtocol::ObsbotOsc, Arc::new(mock_factory));
         registry.register(
             CameraProtocol::ObsbotOsc,
-            Arc::new(|_s| Box::pin(async { Ok(Box::new(MockTransport) as Box<dyn CameraTransport>) })),
+            Arc::new(|_s| {
+                Box::pin(async { Ok(Box::new(MockTransport) as Box<dyn CameraTransport>) })
+            }),
         );
 
         let protocols = registry.supported_protocols();

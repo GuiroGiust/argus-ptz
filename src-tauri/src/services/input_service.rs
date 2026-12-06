@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
+#[cfg(not(target_os = "windows"))]
 use std::time::Duration;
 
 #[cfg(not(target_os = "windows"))]
@@ -14,33 +15,25 @@ use tauri::Emitter;
 #[cfg(not(target_os = "windows"))]
 use crate::events;
 use crate::models::{ControllerInfo, ControllerProfile, JoystickValues};
+#[cfg(any(target_os = "windows", test))]
 use crate::models::VendorProfile;
 
 #[cfg(target_os = "windows")]
 use super::input_service_windows::HidPoller;
 
-#[cfg(target_os = "windows")]
-fn play_system_sound(alias: &str) {
-    use winapi::um::playsoundapi::{PlaySoundW, SND_ALIAS, SND_ASYNC};
-    let wide: Vec<u16> = alias.encode_utf16().chain([0]).collect();
-    let result = unsafe {
-        PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC)
-    };
-    if result == 0 {
-        tracing::warn!("PlaySoundW failed for alias: {}", alias);
-    }
-}
-
 #[cfg(not(target_os = "windows"))]
 fn play_system_sound(_alias: &str) {}
 
+#[cfg(not(target_os = "windows"))]
 fn is_configured(name: &str, configured_names: &HashSet<String>) -> bool {
     configured_names.contains(name)
 }
 
+#[cfg(not(target_os = "windows"))]
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Cardinal hat axes used by discover_profile / extract_all (overlapping diagonals).
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const HAT_DIRECTIONS: &[(u8, &str)] = &[
     (0, "dpad_up"),
     (1, "dpad_right"),
@@ -49,6 +42,7 @@ pub(crate) const HAT_DIRECTIONS: &[(u8, &str)] = &[
 ];
 
 /// Discrete 8-way hat nibble (0–7) → button name for mapping / record mode.
+#[cfg(target_os = "windows")]
 pub(crate) const HAT_8_WAY: &[(u32, &str)] = &[
     (0, "dpad_up"),
     (1, "dpad_up_right"),
@@ -62,6 +56,7 @@ pub(crate) const HAT_8_WAY: &[(u32, &str)] = &[
 
 /// Center-map a raw HID logical value to [-1, 1].
 /// Sticks rest near 0; triggers that rest at the low end of an unsigned range rest near -1.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn normalize_hid_value(raw: u32, logical_min: i32, logical_max: i32, bit_size: u16) -> f64 {
     let val: f64 = if logical_min < 0 {
         if bit_size <= 8 {
@@ -99,6 +94,7 @@ pub(crate) fn normalize_hid_value(raw: u32, logical_min: i32, logical_max: i32, 
 }
 
 /// Pre-filtered vendor axes for a specific controller, for fast lookup during polling.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) struct VendorOverride {
     pub(crate) name: String,
     pub(crate) offset: usize,
@@ -113,9 +109,11 @@ pub(crate) struct VendorOverride {
 /// Vendor (Byte Map) overrides for one connected controller, built from its `VendorProfile`.
 /// Platform-independent so box tests cover button/axis decode and hot reload.
 #[derive(Default)]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) struct VendorMappings {
     overrides: Vec<VendorOverride>,
 }
+#[cfg(any(target_os = "windows", test))]
 impl VendorMappings {
     pub(crate) fn from_profile(vp: Option<&VendorProfile>) -> Self {
         let overrides: Vec<VendorOverride> = vp
@@ -168,7 +166,9 @@ impl VendorMappings {
         Self { overrides }
     }
     pub(crate) fn is_empty(&self) -> bool { self.overrides.is_empty() }
+    #[cfg(target_os = "windows")]
     pub(crate) fn len(&self) -> usize { self.overrides.len() }
+    #[cfg(target_os = "windows")]
     pub(crate) fn iter(&self) -> std::slice::Iter<'_, VendorOverride> { self.overrides.iter() }
     /// Byte Map `inverted` flag of the analog axis `name` (case-insensitive, spaces as `_`).
     /// False when the axis is not vendor-mapped or is a dpad.
@@ -263,6 +263,7 @@ impl VendorMappings {
         out
     }
     /// Was the two vendor sections of RuntimeHandle::extract_dpad_buttons ("Vendor nibble hat" loop incl. `break`, and "Vendor bitfield dpad" block), verbatim, pushing into `out` with the same dedupe.
+    #[cfg(target_os = "windows")]
     pub(crate) fn push_vendor_dpad_buttons(&self, report: &[u8], out: &mut Vec<String>) {
         // Vendor nibble hat (mapping_type dpad, multi-bit) → same 8-way mapping.
         for ov in &self.overrides {
@@ -334,11 +335,13 @@ impl VendorMappings {
 }
 
 /// Newly pressed controls between two polls (press edges only; releases ignored).
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn newly_pressed(prev: &HashSet<String>, current: &HashSet<String>) -> Vec<String> {
     current.difference(prev).cloned().collect()
 }
 
 /// Same profile content? Compared via JSON value (HashMap order-insensitive). Dirty path only.
+#[cfg(any(target_os = "windows", test))]
 fn vendor_profile_changed(old: Option<&VendorProfile>, new: Option<&VendorProfile>) -> bool {
     match (old, new) {
         (None, None) => false,
@@ -351,6 +354,7 @@ fn vendor_profile_changed(old: Option<&VendorProfile>, new: Option<&VendorProfil
 /// Cost when clean: one atomic swap. When dirty: clear the flag *before* `load` reads disk
 /// (a save landing mid-read re-sets it and reloads next poll), then rebuild only connected
 /// entries whose VID:PID profile was added, changed or removed. Returns rebuilt count.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn apply_vendor_reload<E>(
     dirty: &AtomicBool,
     vendor_profiles: &mut HashMap<String, VendorProfile>,
@@ -386,6 +390,7 @@ pub(crate) fn apply_vendor_reload<E>(
 /// `inverted: true` on that axis was the user's way to make up read +, which the contract now
 /// guarantees, so it is undone first: same result with or without it (no double flip).
 /// Any other axis chosen as tilt passes through unchanged.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn tilt_from_source(value: f64, tilt_axis: &str, vendor_inverted: bool) -> f64 {
     if !is_stick_y_axis(tilt_axis) {
         return value;
@@ -395,12 +400,14 @@ pub(crate) fn tilt_from_source(value: f64, tilt_axis: &str, vendor_inverted: boo
 }
 
 /// `left_y` / `right_y`, case-insensitive, spaces treated as `_`.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_stick_y_axis(name: &str) -> bool {
     let n = name.trim().replace(' ', "_").to_ascii_uppercase();
     n == "LEFT_Y" || n == "RIGHT_Y"
 }
 
 /// gilrs stick Y is already up = + (gilrs convention), so the contract passes it through.
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) fn gilrs_tilt(stick_y: f64) -> f64 {
     stick_y
 }

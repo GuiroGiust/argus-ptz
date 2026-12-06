@@ -289,28 +289,6 @@ impl RuntimeHandle {
         out
     }
 
-    /// Request a specific input report by ID using HidD_GetInputReport.
-    /// buf must be at least `report_size` bytes.
-    /// On success, buf[0] contains the report ID and buf[1..] the report data.
-    /// Returns false if the device handle has been closed.
-    pub fn read_report(&self, report_id: u8, buf: &mut [u8]) -> bool {
-        let handle = match self.device_handle.as_ref() {
-            Some(h) => *h,
-            None => return false,
-        };
-        if buf.len() < self.report_size as usize {
-            return false;
-        }
-        buf[0] = report_id;
-        unsafe {
-            HidD_GetInputReport(
-                handle,
-                buf.as_mut_ptr() as *mut _,
-                buf.len() as u32,
-            )
-        }
-    }
-
     /// Send an output report to the device (used to initialize PS4 controllers
     /// so they start sending the standard gamepad input report 0x01).
     /// buf[0] is the output report ID, rest is the report data.
@@ -331,7 +309,7 @@ impl RuntimeHandle {
 
     /// Close the underlying device handle (CreateFileW) to avoid holding
     /// a duplicate handle when hidapi's open_path provides its own.
-    /// After calling this, read_report() and send_output_report() return false.
+    /// After calling this, send_output_report() returns false.
     /// extract_all() continues to work because it only needs preparsed_data.
     pub fn close_device(&mut self) {
         if let Some(handle) = self.device_handle.take() {
@@ -357,24 +335,11 @@ impl Drop for RuntimeHandle {
 }
 
 pub struct RuntimeProfile {
-    pub name: String,
-    pub vendor_id: u16,
-    pub product_id: u16,
     pub runtime: RuntimeHandle,
     pub ui_axes: Vec<String>,
     pub button_count: u16,
     pub button_byte_offsets: Vec<u8>,
     pub discovery_dump: String,
-}
-
-impl RuntimeProfile {
-    pub fn report_size(&self) -> usize {
-        self.runtime.report_size as usize
-    }
-
-    pub fn axis_names(&self) -> Vec<&str> {
-        self.runtime.axes.iter().map(|a| a.name).collect()
-    }
 }
 
 fn preferred_report_id(vp: Option<&VendorProfile>, axes: &[DiscoveredAxis]) -> Option<u8> {
@@ -789,9 +754,6 @@ pub fn discover_profile(device_path: &str, product_name: &str, vendor_id: u16, p
     let preferred_report_id = preferred_report_id(vendor_profiles.get(&profile_key), &axes);
 
     Ok(RuntimeProfile {
-        name: product_name.to_string(),
-        vendor_id,
-        product_id,
         runtime: RuntimeHandle {
             preparsed_data: preparsed,
             report_size,

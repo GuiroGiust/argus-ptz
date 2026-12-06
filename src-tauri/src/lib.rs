@@ -14,7 +14,6 @@ mod state;
 mod transports;
 mod video;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,20 +69,7 @@ fn ndi_control_factory() -> crate::transports::TransportFactory {
 fn visca_udp_factory() -> crate::transports::TransportFactory {
     Arc::new(|settings: crate::models::ControlConnectionSettings| {
         Box::pin(async move {
-            let bind_addr: SocketAddr = "0.0.0.0:0"
-                .parse()
-                .map_err(|e| crate::models::AppError::UdpError(format!("Invalid bind address: {e}")))?;
-
-            let target_addr: SocketAddr = format!("{}:{}", settings.ip_address, settings.port)
-                .parse()
-                .map_err(|e| {
-                    crate::models::AppError::UdpError(format!(
-                        "Invalid target address {}:{}: {e}",
-                        settings.ip_address, settings.port
-                    ))
-                })?;
-
-            let transport = ViscaUdpTransport::new(bind_addr, target_addr).await?;
+            let transport = ViscaUdpTransport::from_settings(&settings).await?;
             Ok(Box::new(transport) as Box<dyn crate::transports::CameraTransport>)
         })
     })

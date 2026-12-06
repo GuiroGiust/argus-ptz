@@ -1,8 +1,13 @@
+#[cfg(target_os = "windows")]
 use std::collections::HashSet;
 
-use tauri::{AppHandle, Emitter, Manager};
+#[cfg(target_os = "windows")]
+use tauri::Manager;
+use tauri::{AppHandle, Emitter};
 
-use crate::models::{AppError, CameraProtocol, CameraSource, ControllerProfile};
+#[cfg(target_os = "windows")]
+use crate::models::ControllerProfile;
+use crate::models::{AppError, CameraProtocol, CameraSource};
 use crate::state::AppState;
 use crate::transports::obsbot_osc::ObsbotOscTransport;
 use crate::transports::traits::CameraTransport;
@@ -10,6 +15,7 @@ use crate::transports::traits::CameraTransport;
 /// Normalize control names for matching (L1, LT, DPAD_UP, …).
 ///
 /// Collapses any whitespace run to a single `_`, matching TS `normalizeControlName`.
+#[cfg(any(target_os = "windows", test))]
 pub fn normalize_control_name(name: &str) -> String {
     name.split_whitespace()
         .collect::<Vec<_>>()
@@ -20,14 +26,24 @@ pub fn normalize_control_name(name: &str) -> String {
 /// Dispatches controller button presses to application actions based on the
 /// active profile's button mappings.
 pub struct ButtonActionService {
+    #[cfg(target_os = "windows")]
     app_handle: AppHandle,
 }
 
 impl ButtonActionService {
     pub fn new(app_handle: AppHandle) -> Self {
-        Self { app_handle }
+        #[cfg(target_os = "windows")]
+        {
+            Self { app_handle }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = app_handle;
+            Self {}
+        }
     }
 
+    #[cfg(target_os = "windows")]
     /// Resolve and fire the action for the **current** pressed set after a change.
     ///
     /// - 1 button → solo mapping (`primary` only)
@@ -104,17 +120,6 @@ impl ButtonActionService {
         });
     }
 
-    /// Legacy single-button dispatch — prefer `dispatch_pressed_set`.
-    pub fn dispatch(
-        &self,
-        button_name: &str,
-        secondary_pressed: &HashSet<String>,
-        active_profile: &ControllerProfile,
-    ) {
-        let mut set = secondary_pressed.clone();
-        set.insert(button_name.to_string());
-        self.dispatch_pressed_set(&set, active_profile);
-    }
 }
 
 /// Seam for the `camera-updated` event so box tests can observe it without a running Tauri app.
@@ -145,9 +150,10 @@ pub async fn execute_action(
     match action {
         // ── Camera selection ──────────────────────────────────────────────
         a if a.starts_with("Select Camera ") => {
-            let num: u32 = a.trim_start_matches("Select Camera ").parse().map_err(|_| {
-                AppError::Internal(format!("Invalid camera number in action: {a}"))
-            })?;
+            let num: u32 = a
+                .trim_start_matches("Select Camera ")
+                .parse()
+                .map_err(|_| AppError::Internal(format!("Invalid camera number in action: {a}")))?;
             let cameras = {
                 let mgr = state
                     .camera_manager
@@ -219,9 +225,10 @@ pub async fn execute_action(
 
         // ── Presets ───────────────────────────────────────────────────────
         a if a.starts_with("Preset Load ") => {
-            let num: u32 = a.trim_start_matches("Preset Load ").parse().map_err(|_| {
-                AppError::Internal(format!("Invalid preset number in action: {a}"))
-            })?;
+            let num: u32 = a
+                .trim_start_matches("Preset Load ")
+                .parse()
+                .map_err(|_| AppError::Internal(format!("Invalid preset number in action: {a}")))?;
             load_preset_for_active(state, num).await?;
         }
 
@@ -332,8 +339,15 @@ fn bump_camera_axis_speeds(
 
 async fn create_active_transport(
     state: &AppState,
-) -> Result<(Box<dyn crate::transports::CameraTransport>, CameraProtocol, String, uuid::Uuid), AppError>
-{
+) -> Result<
+    (
+        Box<dyn crate::transports::CameraTransport>,
+        CameraProtocol,
+        String,
+        uuid::Uuid,
+    ),
+    AppError,
+> {
     let (control, name, id, protocol) = {
         let mgr = state
             .camera_manager
@@ -554,9 +568,8 @@ async fn load_preset_for_active(state: &AppState, preset_number: u32) -> Result<
         return load_obsbot_hardware_preset(state, control, name, camera_id, preset_number).await;
     }
 
-    let preset = preset_opt.ok_or_else(|| {
-        AppError::Internal(format!("Preset {preset_number} not found"))
-    })?;
+    let preset = preset_opt
+        .ok_or_else(|| AppError::Internal(format!("Preset {preset_number} not found")))?;
 
     // Same rule as the UI Go path (preset_commands::recall_preset_with_offset).
     let (pan, tilt, zoom, focus) = crate::services::preset_math::recall_command(
@@ -705,7 +718,9 @@ mod tests {
         let (state, _tmpdir, id) = state_with_active_camera();
         let rec = Recorder(std::sync::Mutex::new(Vec::new()));
 
-        preset_save_action(&state, "Preset Save 3", &rec).await.unwrap();
+        preset_save_action(&state, "Preset Save 3", &rec)
+            .await
+            .unwrap();
 
         let payloads = rec.0.lock().unwrap();
         assert_eq!(payloads.len(), 1);
@@ -751,7 +766,9 @@ mod tests {
         }
         let rec = Recorder(std::sync::Mutex::new(Vec::new()));
 
-        preset_save_action(&state, "Preset Save 3", &rec).await.unwrap();
+        preset_save_action(&state, "Preset Save 3", &rec)
+            .await
+            .unwrap();
 
         assert!(rec.0.lock().unwrap().is_empty());
     }
