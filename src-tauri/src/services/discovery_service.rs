@@ -331,14 +331,12 @@ fn enumerate_serial_ports() -> Result<Vec<DiscoveredDevice>, String> {
 }
 
 fn enumerate_webcams() -> Result<Vec<DiscoveredDevice>, String> {
-    let cameras =
-        nokhwa::query(nokhwa::utils::ApiBackend::Auto).map_err(|e| format!("nokhwa error: {e}"))?;
+    let cameras = crate::video::uvc_resolve::list_uvc_devices_blocking()
+        .map_err(|e| e.to_string())?;
 
     let devices: Vec<DiscoveredDevice> = cameras
         .into_iter()
-        .map(|info| {
-            let name = info.human_name().to_string();
-            let index = info.index();
+        .map(|(index, name)| {
             let device_id = format!("uvc-{index}");
             DiscoveredDevice {
                 id: device_id,

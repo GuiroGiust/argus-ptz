@@ -613,17 +613,17 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
     // Stop any live video session so the grid cannot keep streaming after disconnect.
-    {
-        let mut vm = state
-            .video_manager
-            .write()
-            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        if let Some(mut session) = vm.remove(id) {
-            session
-                .cancel
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = session.source.stop();
-        }
+    // Lock order video_manager -> camera_manager; the disconnect epoch is bumped under the
+    // video guard so a start_video retaking it after its UVC resolve sees it (never opens).
+    let mut vm = state
+        .video_manager
+        .write()
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    if let Some(mut session) = vm.remove(id) {
+        session
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = session.source.stop();
     }
 
     let mut mgr = state
@@ -638,8 +638,9 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
     // User Disconnect: never auto-reconnect (cleared under the manager write lock so an
     // in-flight reconnect probe cannot write Connected over it).
     state.reconnect_gate.set_auto_reconnect(uuid, false);
-    mgr.update_camera_status(&uuid, CameraConnectionStatus::Disconnected);
+    mgr.mark_user_disconnected(&uuid);
     drop(mgr);
+    drop(vm);
     state.clear_last_pose(&uuid);
     Ok(())
 }
@@ -1172,6 +1173,27 @@ mod live_pose_tests {
         assert_eq!((still.pan, still.tilt, still.zoom), (0.1, 0.2, 0.3));
         assert!(!state.reconnect_gate.auto_reconnect(&dropped));
         assert_eq!(cam_status(&state, &dropped), "Disconnected");
+    }
+
+    #[test]
+    fn user_disconnect_cancels_a_start_that_captured_the_old_epoch() {
+        let (state, uuid, _dir) = uvc_state();
+        let epoch = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .user_disconnect_epoch(&uuid);
+        let cm = &state.camera_manager;
+        assert!(!crate::commands::video_commands::start_cancelled(
+            cm, &uuid, epoch
+        ));
+
+        super::apply_user_disconnect(&state, &uuid.to_string()).unwrap();
+
+        assert!(crate::commands::video_commands::start_cancelled(
+            cm, &uuid, epoch
+        ));
+        assert_eq!(cam_status(&state, &uuid), "Disconnected");
     }
 
     #[test]
