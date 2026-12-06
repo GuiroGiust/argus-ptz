@@ -59,7 +59,7 @@ Mounted in `App.tsx` (always on).
 | Capture | `window` **capture** phase keydown/keyup |
 | Modifiers | **Physical latch** from Shift/Ctrl/Alt keydown/keyup (not sticky `e.shiftKey` alone) so plain `1` and `Shift+1` coexist |
 | Match | Exact chord (`ctrl/alt/shift/key`); bindings normalized with `canonicalizeChord` |
-| Discrete | `dispatch_button_action` on keydown (no repeat) |
+| Discrete | `dispatch_button_action` on keydown (no repeat). A rejection pushes one toast (`getErrorMessage`, kind `error`). Hold-axis invokes stay silent (they repeat every 50 ms). |
 | Hold | `set_manual_ptz_axes` on interval (~50 ms); **release by physical `code` map** on keyup — never re-lookup bindings |
 | Safety | Clear holds on `blur` + `visibilitychange` (hidden) |
 | Gates | Backend `ptz_input_armed` (Main Cameras, Remap closed); skip when focus in input/textarea/contenteditable |

@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { TitleBar } from "./components/layout/menu-bar";
 import { AppShell } from "./components/layout/app-shell";
+import { ToastContainer } from "./components/ui/toast-container";
 import { useThemeSync } from "./styles/theme";
 import { useControllerPoll } from "./hooks/use-controller-poll";
 import { useCameraEvents } from "./hooks/use-camera-events";
@@ -41,6 +42,7 @@ function App() {
     <div className="h-screen w-screen flex flex-col bg-surface-primary text-content-primary overflow-hidden">
       <TitleBar />
       <AppShell />
+      <ToastContainer />
     </div>
   );
 }

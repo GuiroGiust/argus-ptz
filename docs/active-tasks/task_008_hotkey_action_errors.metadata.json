@@ -1,0 +1,9 @@
+{
+  "id": "task_008_hotkey_action_errors",
+  "epic": "EPIC-008",
+  "title": "Toast when a discrete hotkey action fails",
+  "status": "done",
+  "created": "2026-12-06",
+  "updated": "2026-12-06",
+  "notes": "Web only. Generic push(message, kind) for a later camera-save failure. No Rust."
+}
