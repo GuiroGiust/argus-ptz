@@ -77,3 +77,4 @@ Add a row when a mistake repeats. A rule with no enforcer is a wish; fix it at t
 |------|-------------|
 | Tauri event listeners go through `useTauriEvent` (unlisten a listener that resolves after unmount) | `src/lib/tauri-listen-owner.test.ts` (`npm test`; legacy list may only shrink) |
 | No std lock held across `.await` | `#![deny(clippy::await_holding_lock)]` in `src-tauri/src/lib.rs` |
+| Lint and type suppressions (`#[allow(..)]`, `eslint-disable`, `@ts-ignore` / `@ts-expect-error`) in `src/` and `src-tauri/src/` can only shrink; fix the warning or delete dead code, and lower the baseline when you remove one | `src/lib/suppression-ratchet.test.ts` (`npm test`; per-file count) |
