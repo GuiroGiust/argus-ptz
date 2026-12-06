@@ -124,25 +124,28 @@ pub(crate) fn on_capture_failure(
     failed
 }
 
-/// The camera was removed, or the user hit Disconnect, while `start_video` awaited the UVC
-/// resolve with the VideoManager guard dropped. `apply_user_disconnect` writes Disconnected
-/// under that guard, so checking under the retaken guard cannot miss it.
-pub(crate) fn camera_gone_or_disconnected(cm: &RwLock<CameraManager>, id: &uuid::Uuid) -> bool {
+/// While `start_video` awaited the UVC resolve (VideoManager guard dropped) the camera was
+/// removed or the USER hit Disconnect (`epoch` is the value captured before the await).
+/// Status is deliberately not consulted: cameras start Disconnected and start_video's own
+/// persist writes a stale snapshot status. `apply_user_disconnect` bumps the epoch under
+/// the video guard, so checking under the retaken guard cannot miss it.
+pub(crate) fn start_cancelled(cm: &RwLock<CameraManager>, id: &uuid::Uuid, epoch: u64) -> bool {
     let Ok(cm) = cm.read() else {
         return false;
     };
-    match cm.get_camera(id) {
-        None => true,
-        Some(c) => matches!(c.status, CameraConnectionStatus::Disconnected),
-    }
+    cm.get_camera(id).is_none() || cm.user_disconnect_epoch(id) != epoch
 }
 
 /// `start_video` set Connecting, then UVC resolve failed before a session existed.
 /// Leave the manager Error so §8.4 `needs_reconnect` includes this camera on the next
 /// pass. Connecting is not retried. A camera the user disconnected (or removed) during the
 /// resolve stays as is. Returns true when Error was written and the caller should emit.
-pub(crate) fn record_uvc_resolve_failure(cm: &RwLock<CameraManager>, id: &uuid::Uuid) -> bool {
-    if camera_gone_or_disconnected(cm, id) {
+pub(crate) fn record_uvc_resolve_failure(
+    cm: &RwLock<CameraManager>,
+    id: &uuid::Uuid,
+    epoch: u64,
+) -> bool {
+    if start_cancelled(cm, id, epoch) {
         return false;
     }
     if let Ok(mut cm) = cm.write() {
@@ -368,7 +371,7 @@ pub async fn start_video(
         return Err(AppErrorDto::from(AppError::VideoError(msg)));
     }
 
-    let (cancel, ring) = {
+    let (cancel, ring, disconnect_epoch) = {
         let mut vm = state
             .video_manager
             .write()
@@ -389,6 +392,12 @@ pub async fn start_video(
             tracing::debug!(camera_id = %camera_id, lease = ?lease, "start_video: reattached to existing session");
             return Ok(lease);
         }
+
+        // Captured under the guard: a user Disconnect during the resolve await changes it.
+        let disconnect_epoch = state
+            .camera_manager
+            .read()
+            .map_or(0, |m| m.user_disconnect_epoch(&uuid));
 
         // Mark connecting before open (UI: amber / no green yet).
         if let Ok(mut cm) = state.camera_manager.write() {
@@ -455,7 +464,7 @@ pub async fn start_video(
             return Ok(lease);
         }
 
-        (cancel, ring)
+        (cancel, ring, disconnect_epoch)
     };
 
     // ── UVC path ──
@@ -469,7 +478,7 @@ pub async fn start_video(
             Ok(resolved) => resolved,
             Err(e) => {
                 let msg = e.to_string();
-                if record_uvc_resolve_failure(&state.camera_manager, &uuid) {
+                if record_uvc_resolve_failure(&state.camera_manager, &uuid, disconnect_epoch) {
                     emit_status(&app, &camera_id, "Error");
                     emit_video_error(&app, &camera_id, msg);
                 }
@@ -515,7 +524,7 @@ pub async fn start_video(
         );
         return Ok(lease);
     }
-    if camera_gone_or_disconnected(&state.camera_manager, &uuid) {
+    if start_cancelled(&state.camera_manager, &uuid, disconnect_epoch) {
         return Err(AppErrorDto::from(AppError::VideoError(
             "Camera was disconnected while the webcam was being resolved".into(),
         )));
@@ -1334,22 +1343,49 @@ mod reconnect_lifecycle_tests {
         );
     }
 
+    /// Startup: a non-active camera is Disconnected on load and start_video's own persist
+    /// writes its stale snapshot status back. That must not cancel the start.
     #[test]
-    fn disconnect_during_resolve_blocks_start_and_keeps_status() {
-        let (cm, _vm, _gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
-        assert!(camera_gone_or_disconnected(&cm, &id));
-        assert!(!record_uvc_resolve_failure(&cm, &id));
+    fn startup_start_of_initial_disconnected_camera_is_not_cancelled() {
+        let (cm, vm, gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+        let epoch = cm.read().unwrap().user_disconnect_epoch(&id);
+        cm.write()
+            .unwrap()
+            .update_camera_status(&id, CameraConnectionStatus::Connecting);
+
+        let snapshot = {
+            let mut cam = cm.read().unwrap().get_camera(&id).unwrap().clone();
+            cam.status = CameraConnectionStatus::Disconnected;
+            cam
+        };
+        cm.write().unwrap().update_camera(snapshot).unwrap();
         assert_eq!(status(&cm, &id), "Disconnected");
 
-        assert!(camera_gone_or_disconnected(&cm, &uuid::Uuid::new_v4()));
-        for live in [
-            CameraConnectionStatus::Connecting,
-            CameraConnectionStatus::Connected,
-            CameraConnectionStatus::Error,
-        ] {
-            cm.write().unwrap().update_camera_status(&id, live);
-            assert!(!camera_gone_or_disconnected(&cm, &id));
-        }
+        assert!(!start_cancelled(&cm, &id, epoch));
+        let (s, _ring, _cancel) = session();
+        vm.write().unwrap().insert(id.to_string(), s);
+        commit_streaming(&cm, &gate, &id);
+        assert_eq!(status(&cm, &id), "Streaming");
+        assert!(vm.read().unwrap().contains(&id.to_string()));
+    }
+
+    #[test]
+    fn user_disconnect_or_removal_cancels_start_and_resolve_failure_keeps_status() {
+        let (cm, _vm, _gate, id, _dir) = setup(CameraConnectionStatus::Connecting);
+        let epoch = cm.read().unwrap().user_disconnect_epoch(&id);
+        assert!(!start_cancelled(&cm, &id, epoch));
+
+        cm.write().unwrap().mark_user_disconnected(&id);
+        assert!(start_cancelled(&cm, &id, epoch));
+        assert!(!record_uvc_resolve_failure(&cm, &id, epoch));
+        assert_eq!(status(&cm, &id), "Disconnected");
+
+        let fresh = cm.read().unwrap().user_disconnect_epoch(&id);
+        assert!(
+            !start_cancelled(&cm, &id, fresh),
+            "a new start is not blocked"
+        );
+        assert!(start_cancelled(&cm, &uuid::Uuid::new_v4(), 0));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1363,7 +1399,7 @@ mod reconnect_lifecycle_tests {
         assert_eq!(status(&cm, &id), "Connecting");
         handle.abort();
 
-        record_uvc_resolve_failure(&cm, &id);
+        record_uvc_resolve_failure(&cm, &id, 0);
         assert_eq!(status(&cm, &id), "Error");
 
         let (handle, calls) = spawn_loop(cm.clone(), gate.clone());
