@@ -68,3 +68,13 @@ No frontend test framework. After Rust changes: `cargo clippy`. After TS changes
 - **`VendorAxisDef.mapping_type`:** one of `"axis"`, `"button"`, `"dpad"`.
 - **`bit_index: null`** serializes as JSON `null`; JS check uses `!= null`.
 - **Docs:** `docs/README.md` is project README. Bugs in `docs/bugs/`, epics in `docs/epics/`, active tasks in `docs/active-tasks/`.
+
+## Rules and what enforces them
+
+Add a row when a mistake repeats. A rule with no enforcer is a wish; fix it at the highest level that works.
+
+| Rule | Enforced by |
+|------|-------------|
+| Tauri event listeners go through `useTauriEvent` (unlisten a listener that resolves after unmount) | `src/lib/tauri-listen-owner.test.ts` (`npm test`; legacy list may only shrink) |
+| No std lock held across `.await` | `#![deny(clippy::await_holding_lock)]` in `src-tauri/src/lib.rs` |
+| Lint and type suppressions (`#[allow(..)]`, `eslint-disable`, `@ts-ignore` / `@ts-expect-error`) in `src/` and `src-tauri/src/` can only shrink; fix the warning or delete dead code, and lower the baseline when you remove one | `src/lib/suppression-ratchet.test.ts` (`npm test`; per-file count) |

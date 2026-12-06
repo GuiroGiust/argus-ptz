@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from "react";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { useControllerRawReport } from "../../hooks/use-controller-raw-report";
 import { HAT_NAMES } from "../../lib/constants";
 import { findAxisByRange } from "../../lib/detection-utils";
 import type { RawReportPayload, WizardAxisMapping } from "../../lib/constants";
@@ -64,7 +64,6 @@ export function WizardStepAxis({
 
   const modeRef = useRef(mode);
   const snapshotsRef = useRef<number[][]>([]);
-  const unlistenRef = useRef<UnlistenFn | null>(null);
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => { modeRef.current = mode; }, [mode]);
@@ -86,23 +85,7 @@ export function WizardStepAxis({
     }
   }, [candidateOffset, bitSize]);
 
-  useEffect(() => {
-    let cancelled = false;
-    const setup = async () => {
-      const unlisten = await listen<RawReportPayload>("controller-raw-report", (e) => {
-        if (!cancelled && e.payload.controller_id === controllerId) {
-          handleReport(e.payload);
-        }
-      });
-      if (!cancelled) unlistenRef.current = unlisten;
-      else unlisten();
-    };
-    setup();
-    return () => {
-      cancelled = true;
-      if (unlistenRef.current) { unlistenRef.current(); unlistenRef.current = null; }
-    };
-  }, [controllerId, handleReport]);
+  useControllerRawReport(controllerId, handleReport);
 
   useEffect(() => {
     return () => {

@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from "react";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { useControllerRawReport } from "../../hooks/use-controller-raw-report";
 import { findChangedBits } from "../../lib/detection-utils";
 import type { RawReportPayload, WizardButtonMapping } from "../../lib/constants";
 
@@ -49,7 +49,6 @@ export function WizardStepButton({
 
   const prevBytesRef = useRef<number[]>([]);
   const pressValRef = useRef(0);
-  const unlistenRef = useRef<UnlistenFn | null>(null);
   const timeoutRef = useRef<number | null>(null);
   const modeRef = useRef(mode);
   const detectedOffsetRef = useRef(detectedOffset);
@@ -141,23 +140,7 @@ export function WizardStepButton({
     }
   }, [clearTimer, startReleaseTimer]);
 
-  useEffect(() => {
-    let cancelled = false;
-    const setup = async () => {
-      const unlisten = await listen<RawReportPayload>("controller-raw-report", (e) => {
-        if (!cancelled && e.payload.controller_id === controllerId) {
-          handleReport(e.payload);
-        }
-      });
-      if (!cancelled) unlistenRef.current = unlisten;
-      else unlisten();
-    };
-    setup();
-    return () => {
-      cancelled = true;
-      if (unlistenRef.current) { unlistenRef.current(); unlistenRef.current = null; }
-    };
-  }, [controllerId]);
+  useControllerRawReport(controllerId, handleReport);
 
   useEffect(() => {
     return () => { clearTimer(); };
