@@ -406,6 +406,90 @@ describe("ControllerRemapDialog record listener", () => {
     fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
     expect(button1ForAction("Select Camera 1").value).toBe("");
   });
+
+  it("unlistens on close after listen resolved and records a button after reopen", async () => {
+    vi.mocked(invoke).mockImplementation((command: string) => {
+      if (command === "load_vendor_profile") return Promise.resolve(RECORD_VENDOR);
+      return Promise.resolve([]);
+    });
+
+    const pressed: Array<{
+      handler: (evt: { payload: { controller_id: string; button: string } }) => void;
+      resolve: (fn: () => void) => void;
+      unlisten: ReturnType<typeof vi.fn<() => void>>;
+    }> = [];
+
+    vi.mocked(listen).mockImplementation((event: string, handler: (evt: never) => void) => {
+      if (event === EVENTS.CONTROLLER_BUTTON_PRESSED) {
+        return new Promise<() => void>((resolve) => {
+          const unlisten = vi.fn<() => void>(() => {});
+          pressed.push({
+            handler: handler as (evt: { payload: { controller_id: string; button: string } }) => void,
+            resolve,
+            unlisten,
+          });
+        });
+      }
+      return Promise.resolve(() => {});
+    });
+
+    useControllerStore.setState({ controllers: [makeController()] });
+    useUiStore.getState().openRemapDialog();
+    render(<ControllerRemapDialog />);
+
+    await waitFor(() => {
+      expect((screen.getAllByRole("combobox")[0] as HTMLSelectElement).value).toBe(
+        "054C:09CC:test",
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
+    await waitFor(() => {
+      expect(screen.getAllByRole("option", { name: "X" }).length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Record" })[0]);
+    expect(pressed).toHaveLength(1);
+
+    await act(async () => {
+      pressed[0].resolve(pressed[0].unlisten);
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Close dialog" }));
+    expect(pressed[0].unlisten).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pressed[0].handler({ payload: { controller_id: "054C:09CC:test", button: "X" } });
+    });
+
+    await act(async () => {
+      useUiStore.getState().openRemapDialog();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
+    expect(button1ForAction("Select Camera 1").value).toBe("");
+
+    if (!screen.queryByText(/Listening/)) {
+      fireEvent.click(screen.getAllByRole("button", { name: "Record" })[0]);
+    }
+
+    await waitFor(() => {
+      expect(pressed).toHaveLength(2);
+    });
+
+    await act(async () => {
+      pressed[1].resolve(pressed[1].unlisten);
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      pressed[1].handler({ payload: { controller_id: "054C:09CC:test", button: "X" } });
+    });
+
+    expect(button1ForAction("Select Camera 1").value).toBe("X");
+    expect(pressed[0].unlisten).toHaveBeenCalledTimes(1);
+    // successful record exits record mode, which disables the listener
+    expect(pressed[1].unlisten).toHaveBeenCalledTimes(1);
+  });
 });
 
 function openByteMapperWithCloseSpy() {

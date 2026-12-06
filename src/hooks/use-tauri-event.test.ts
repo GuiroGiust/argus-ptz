@@ -138,4 +138,94 @@ describe("useTauriEvent", () => {
     expect(handler).toHaveBeenCalledWith("gone");
     expect(secondUnlisten).not.toHaveBeenCalled();
   });
+
+  it("does not listen while enabled is false, then listens once when enabled becomes true", async () => {
+    const pending = installDeferredListen();
+    const handler = vi.fn();
+    const { rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) => useTauriEvent("camera-status", handler, [], enabled),
+      { initialProps: { enabled: false } },
+    );
+
+    expect(listenMock).not.toHaveBeenCalled();
+
+    rerender({ enabled: true });
+    expect(listenMock).toHaveBeenCalledTimes(1);
+    expect(listenMock.mock.calls[0][0]).toBe("camera-status");
+
+    const unlisten = vi.fn();
+    await act(async () => {
+      pending[0].resolve(unlisten);
+      await Promise.resolve();
+    });
+
+    pending[0].handler({ payload: "live" });
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledWith("live");
+    expect(unlisten).not.toHaveBeenCalled();
+  });
+
+  it("calls unlisten immediately if listen resolves after enabled becomes false, and does not run the handler", async () => {
+    const pending = installDeferredListen();
+    const handler = vi.fn();
+    const { rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) => useTauriEvent("camera-status", handler, [], enabled),
+      { initialProps: { enabled: true } },
+    );
+
+    expect(pending).toHaveLength(1);
+    rerender({ enabled: false });
+
+    const unlisten = vi.fn();
+    await act(async () => {
+      pending[0].resolve(unlisten);
+      await Promise.resolve();
+    });
+
+    expect(unlisten).toHaveBeenCalledTimes(1);
+    pending[0].handler({ payload: "late" });
+    expect(handler).not.toHaveBeenCalled();
+    expect(listenMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("toggling enabled off then on unlistens once, does not double-subscribe, and delivers events after resubscribe", async () => {
+    const pending = installDeferredListen();
+    const handler = vi.fn();
+    const { rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) => useTauriEvent("camera-status", handler, [], enabled),
+      { initialProps: { enabled: true } },
+    );
+
+    const firstUnlisten = vi.fn();
+    await act(async () => {
+      pending[0].resolve(firstUnlisten);
+      await Promise.resolve();
+    });
+
+    pending[0].handler({ payload: "before" });
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledWith("before");
+
+    rerender({ enabled: false });
+    expect(firstUnlisten).toHaveBeenCalledTimes(1);
+
+    pending[0].handler({ payload: "while-disabled" });
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    rerender({ enabled: true });
+    expect(listenMock).toHaveBeenCalledTimes(2);
+    expect(pending).toHaveLength(2);
+
+    const secondUnlisten = vi.fn();
+    await act(async () => {
+      pending[1].resolve(secondUnlisten);
+      await Promise.resolve();
+    });
+
+    pending[1].handler({ payload: "after" });
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(handler).toHaveBeenCalledWith("after");
+    expect(secondUnlisten).not.toHaveBeenCalled();
+    expect(firstUnlisten).toHaveBeenCalledTimes(1);
+  });
 });
