@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from "react";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { useControllerRawReport } from "../../hooks/use-controller-raw-report";
 import type { RawReportPayload } from "../../lib/constants";
 import { meanByteBaseline } from "../../lib/axis-rest";
 
@@ -19,30 +19,13 @@ export function WizardStepIdle({ controllerId, onComplete }: WizardStepIdleProps
   const noisyBitsRef = useRef<Set<string>>(new Set());
   const idleBaselineRef = useRef<number[]>([]);
   const reportLengthRef = useRef(0);
-  const unlistenRef = useRef<UnlistenFn | null>(null);
   const timerRef = useRef<number | null>(null);
 
   const handleReport = useCallback((payload: RawReportPayload) => {
     snapshotsRef.current.push([...payload.bytes]);
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    const setup = async () => {
-      const unlisten = await listen<RawReportPayload>("controller-raw-report", (e) => {
-        if (!cancelled && e.payload.controller_id === controllerId) {
-          handleReport(e.payload);
-        }
-      });
-      if (!cancelled) unlistenRef.current = unlisten;
-      else unlisten();
-    };
-    setup();
-    return () => {
-      cancelled = true;
-      if (unlistenRef.current) { unlistenRef.current(); unlistenRef.current = null; }
-    };
-  }, [controllerId, handleReport]);
+  useControllerRawReport(controllerId, handleReport);
 
   useEffect(() => {
     return () => {
