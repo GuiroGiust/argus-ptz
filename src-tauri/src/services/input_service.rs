@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
+#[cfg(not(target_os = "windows"))]
 use std::time::Duration;
 
 #[cfg(not(target_os = "windows"))]
@@ -20,25 +21,15 @@ use crate::models::VendorProfile;
 #[cfg(target_os = "windows")]
 use super::input_service_windows::HidPoller;
 
-#[cfg(target_os = "windows")]
-fn play_system_sound(alias: &str) {
-    use winapi::um::playsoundapi::{PlaySoundW, SND_ALIAS, SND_ASYNC};
-    let wide: Vec<u16> = alias.encode_utf16().chain([0]).collect();
-    let result = unsafe {
-        PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC)
-    };
-    if result == 0 {
-        tracing::warn!("PlaySoundW failed for alias: {}", alias);
-    }
-}
-
 #[cfg(not(target_os = "windows"))]
 fn play_system_sound(_alias: &str) {}
 
+#[cfg(not(target_os = "windows"))]
 fn is_configured(name: &str, configured_names: &HashSet<String>) -> bool {
     configured_names.contains(name)
 }
 
+#[cfg(not(target_os = "windows"))]
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Cardinal hat axes used by discover_profile / extract_all (overlapping diagonals).
@@ -416,6 +407,7 @@ pub(crate) fn is_stick_y_axis(name: &str) -> bool {
 }
 
 /// gilrs stick Y is already up = + (gilrs convention), so the contract passes it through.
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) fn gilrs_tilt(stick_y: f64) -> f64 {
     stick_y
 }

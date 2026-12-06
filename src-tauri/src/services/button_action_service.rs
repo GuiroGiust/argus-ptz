@@ -120,18 +120,6 @@ impl ButtonActionService {
         });
     }
 
-    /// Legacy single-button dispatch — prefer `dispatch_pressed_set`.
-    #[cfg(target_os = "windows")]
-    pub fn dispatch(
-        &self,
-        button_name: &str,
-        secondary_pressed: &HashSet<String>,
-        active_profile: &ControllerProfile,
-    ) {
-        let mut set = secondary_pressed.clone();
-        set.insert(button_name.to_string());
-        self.dispatch_pressed_set(&set, active_profile);
-    }
 }
 
 /// Seam for the `camera-updated` event so box tests can observe it without a running Tauri app.
