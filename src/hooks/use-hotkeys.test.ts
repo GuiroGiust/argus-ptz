@@ -3,6 +3,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultHotkeyBindings, type HotkeyChord } from "../lib/hotkeys";
 import { useHotkeyStore } from "../stores/hotkey-store";
+import { useToastStore } from "../stores/toast-store";
 import { useHotkeys } from "./use-hotkeys";
 
 const h = vi.hoisted(() => ({
@@ -49,6 +50,7 @@ function setVisibility(state: DocumentVisibilityState) {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  dismissToasts();
   h.invoke.mockReset();
   h.invoke.mockImplementation(async () => undefined);
   useHotkeyStore.setState({
@@ -61,10 +63,23 @@ beforeEach(() => {
   });
 });
 
+function dismissToasts() {
+  for (const toast of [...useToastStore.getState().toasts]) {
+    useToastStore.getState().dismiss(toast.id);
+  }
+}
+
+async function settle() {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
+}
+
 afterEach(() => {
   cleanup();
   document.body.replaceChildren();
   setVisibility("visible");
+  dismissToasts();
   vi.clearAllTimers();
   vi.useRealTimers();
 });
@@ -325,5 +340,72 @@ describe("useHotkeys", () => {
     advance(200);
     expect(invoked("set_manual_ptz_axes")).toHaveLength(setsWhileMounted);
     expect(invoked("clear_manual_ptz_axes")).toHaveLength(1);
+  });
+
+  it("a failing discrete action pushes one toast with the dto message", async () => {
+    h.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "dispatch_button_action") {
+        throw { code: "NoActiveCamera", message: "No active camera selected", detail: null };
+      }
+      return undefined;
+    });
+    useHotkeyStore.setState({
+      bindings: {
+        "Preset Load 1": { ctrl: false, alt: false, shift: false, key: "Digit1" },
+      },
+    });
+    renderHook(() => useHotkeys());
+
+    dispatchKey("keydown", "Digit1");
+    dispatchKey("keyup", "Digit1");
+    dispatchKey("keydown", "Digit1");
+    await settle();
+
+    expect(invoked("dispatch_button_action")).toEqual([
+      ["dispatch_button_action", { action: "Preset Load 1" }],
+      ["dispatch_button_action", { action: "Preset Load 1" }],
+    ]);
+    expect(useToastStore.getState().toasts).toHaveLength(1);
+    expect(useToastStore.getState().toasts[0]).toMatchObject({
+      message: "No active camera selected",
+      kind: "error",
+    });
+  });
+
+  it("a successful discrete action pushes none", async () => {
+    useHotkeyStore.setState({
+      bindings: {
+        "Preset Load 1": { ctrl: false, alt: false, shift: false, key: "Digit1" },
+      },
+    });
+    renderHook(() => useHotkeys());
+
+    dispatchKey("keydown", "Digit1");
+    await settle();
+
+    expect(invoked("dispatch_button_action")).toEqual([
+      ["dispatch_button_action", { action: "Preset Load 1" }],
+    ]);
+    expect(useToastStore.getState().toasts).toHaveLength(0);
+  });
+
+  it("a failing hold axes push does not toast", async () => {
+    h.invoke.mockImplementation(async () => {
+      throw { code: "NoActiveCamera", message: "No active camera selected", detail: null };
+    });
+    renderHook(() => useHotkeys());
+
+    dispatchKey("keydown", "ArrowLeft");
+    await settle();
+
+    expect(invoked("set_manual_ptz_axes").length).toBeGreaterThan(0);
+    expect(useToastStore.getState().toasts).toHaveLength(0);
+
+    advance(50);
+    await settle();
+
+    expect(invoked("set_manual_ptz_axes").length).toBeGreaterThan(1);
+    expect(invoked("dispatch_button_action")).toHaveLength(0);
+    expect(useToastStore.getState().toasts).toHaveLength(0);
   });
 });

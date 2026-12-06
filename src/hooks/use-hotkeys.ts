@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorMessage } from "../lib/error-message";
 import { useHotkeyStore } from "../stores/hotkey-store";
+import { useToastStore } from "../stores/toast-store";
 import {
   applyModifierKeyState,
   chordFromEventWithMods,
@@ -156,7 +158,10 @@ export function useHotkeys() {
         return;
       }
 
-      void invoke("dispatch_button_action", { action }).catch(() => {});
+      // Discrete failures must be visible. Hold invokes stay silent — they repeat every 50ms.
+      void invoke("dispatch_button_action", { action }).catch((err: unknown) => {
+        useToastStore.getState().push(getErrorMessage(err), "error");
+      });
     }
 
     function handleKeyUp(e: KeyboardEvent) {
