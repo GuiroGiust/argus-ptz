@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { useTauriEvent } from "../../hooks/use-tauri-event";
 import {
   PixelFormat,
   parseBinaryFrame,
@@ -152,29 +152,21 @@ export function CameraFeed({
   }, [drawFrame]);
 
   // Fatal capture (including MF 0xC00D3704) happens after start_video returns Ok.
-  useEffect(() => {
-    if (!cameraId) return;
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    void listen<{ camera_id: string; message: string }>(EVENTS.VIDEO_ERROR, (e) => {
-      // Tauri may still deliver to a callback after unlisten; ignore it once this effect ended.
-      if (cancelled || e.payload.camera_id !== cameraId) return;
+  useTauriEvent<{ camera_id: string; message: string }>(
+    EVENTS.VIDEO_ERROR,
+    (payload) => {
+      if (payload.camera_id !== cameraId) return;
       // Backend already removed this session (VIDEO_ERROR precedes status Error).
       const session = sessionRef.current;
       if (!session || session.cameraId !== cameraId) return;
       session.ended = true;
       recoveryPendingRef.current = true;
       setHealth("error");
-      setErrorMsg(e.payload.message || "Camera stream failed");
-    }).then((u) => {
-      if (cancelled) u();
-      else unlisten = u;
-    });
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [cameraId]);
+      setErrorMsg(payload.message || "Camera stream failed");
+    },
+    [],
+    Boolean(cameraId),
+  );
 
   // ── Session lifecycle: start once per cameraId (do NOT depend on lowResPreview) ──
   useEffect(() => {

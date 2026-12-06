@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { useTauriEvent } from "../../hooks/use-tauri-event";
 import { useUiStore } from "../../stores/ui-store";
 import { useControllerStore } from "../../stores/controller-store";
 import { useTauri } from "../../hooks/use-tauri";
@@ -660,33 +660,14 @@ export function ControllerRemapDialog() {
   const handleRecordButtonRef = useRef(handleRecordButton);
   handleRecordButtonRef.current = handleRecordButton;
 
-  useEffect(() => {
-    if (!remapDialogOpen || !recordMode) return;
-
-    let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    void listen<{ controller_id: string; button: string }>(
-      EVENTS.CONTROLLER_BUTTON_PRESSED,
-      (evt) => {
-        if (cancelled) return;
-        handleRecordButtonRef.current(evt.payload.button);
-      },
-    ).then((fn) => {
-      if (cancelled) {
-        fn();
-        return;
-      }
-      unlisten = fn;
-    });
-
-    return () => {
-      cancelled = true;
-      if (unlisten) {
-        unlisten();
-        unlisten = undefined;
-      }
-    };
-  }, [remapDialogOpen, recordMode]);
+  useTauriEvent<{ controller_id: string; button: string }>(
+    EVENTS.CONTROLLER_BUTTON_PRESSED,
+    (payload) => {
+      handleRecordButtonRef.current(payload.button);
+    },
+    [],
+    remapDialogOpen && recordMode,
+  );
 
   // Last Button = full pressed chord; Command = last valid mapping (≤2 buttons).
   const onButtonsChangedRef = useRef<(raw: string[]) => void>(() => {});
@@ -722,31 +703,14 @@ export function ControllerRemapDialog() {
     }
   };
 
-  useEffect(() => {
-    if (!remapDialogOpen) return;
-    let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    void listen<{ controller_id: string; buttons: string[] }>(
-      EVENTS.CONTROLLER_BUTTONS_CHANGED,
-      (evt) => {
-        if (cancelled) return;
-        onButtonsChangedRef.current(evt.payload.buttons ?? []);
-      },
-    ).then((fn) => {
-      if (cancelled) {
-        fn();
-        return;
-      }
-      unlisten = fn;
-    });
-    return () => {
-      cancelled = true;
-      if (unlisten) {
-        unlisten();
-        unlisten = undefined;
-      }
-    };
-  }, [remapDialogOpen]);
+  useTauriEvent<{ controller_id: string; buttons: string[] }>(
+    EVENTS.CONTROLLER_BUTTONS_CHANGED,
+    (payload) => {
+      onButtonsChangedRef.current(payload.buttons ?? []);
+    },
+    [],
+    remapDialogOpen,
+  );
 
   async function loadVendorProfileForController(ctrlId: string): Promise<VendorProfile | null> {
     const parts = ctrlId.split(":");
