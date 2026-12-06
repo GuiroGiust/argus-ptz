@@ -8,7 +8,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tracing::info;
 
-use crate::models::{AppError, ControlConnectionSettings, UvcSettings};
+use crate::models::{AppError, ControlConnectionSettings};
+#[cfg(test)]
+use crate::models::UvcSettings;
 use crate::transports::traits::{CameraTransport, TransportResult};
 
 /// Integer UVC control range; maps normalized `[-1, 1]` to device units and back.
@@ -156,13 +158,6 @@ impl UvcControlTransport {
         Ok(transport)
     }
 
-    pub async fn from_settings_and_uvc(
-        settings: &ControlConnectionSettings,
-        uvc: &UvcSettings,
-    ) -> TransportResult<Self> {
-        let merged = settings.clone().with_uvc_identity(uvc);
-        Self::from_settings(&merged).await
-    }
 
     /// Capability probe without retaining a long-lived exclusive open.
     pub async fn probe(&self) -> TransportResult<String> {

@@ -1,12 +1,10 @@
-#![allow(dead_code)]
-
 pub mod button_action_service;
 mod camera_manager;
 pub mod curve_engine;
 mod discovery_service;
-mod input_service;
 #[cfg(target_os = "windows")]
 mod hid_report_parser;
+mod input_service;
 #[cfg(target_os = "windows")]
 mod input_service_windows;
 pub mod latency_monitor;

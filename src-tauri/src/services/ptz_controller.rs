@@ -70,8 +70,6 @@ pub(crate) fn controller_tilt(joystick_tilt: f64, profile: &ControllerProfile) -
     )
 }
 
-/// Fallback if UI Speed scale is missing (matches frontend DEFAULT_SPEED_MULTIPLIER).
-const DEFAULT_SPEED_MULTIPLIER: f64 = 0.5;
 
 fn is_trigger_axis_name(name: &str) -> bool {
     matches!(

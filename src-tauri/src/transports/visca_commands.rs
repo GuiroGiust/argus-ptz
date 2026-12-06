@@ -71,12 +71,7 @@ fn tilt_direction(tilt: f64) -> u8 {
 /// `pan_speed`/`tilt_speed`: base speed factors [0, 1].
 ///
 /// Returns `81 01 06 01 VV WW PD TD FF`
-pub fn build_pan_tilt_drive(
-    pan: f64,
-    tilt: f64,
-    pan_speed: f64,
-    tilt_speed: f64,
-) -> Vec<u8> {
+pub fn build_pan_tilt_drive(pan: f64, tilt: f64, pan_speed: f64, tilt_speed: f64) -> Vec<u8> {
     let v = scale_pan_speed(pan_speed);
     let w = scale_tilt_speed(tilt_speed);
     let pd = pan_direction(pan);
@@ -97,11 +92,7 @@ pub fn build_pan_tilt_stop() -> Vec<u8> {
 /// The position is encoded as 4 bytes each (pan high/low, tilt high/low).
 ///
 /// Returns `81 01 06 02 VV WW PH PL TH TL FF`
-pub fn build_pan_tilt_absolute(
-    pan_position: u32,
-    tilt_position: u32,
-    speed: f64,
-) -> Vec<u8> {
+pub fn build_pan_tilt_absolute(pan_position: u32, tilt_position: u32, speed: f64) -> Vec<u8> {
     let v = scale_pan_speed(speed);
     let w = scale_tilt_speed(speed);
     let ph = ((pan_position >> 8) & 0xFF) as u8;
@@ -143,6 +134,7 @@ pub fn build_zoom_stop() -> Vec<u8> {
 /// `preset_number`: 0–255 (VISCA range 0–5 typically supported; higher may be ignored).
 ///
 /// Returns `81 01 04 3F 01 pp FF`
+#[cfg(test)]
 pub fn build_preset_save(preset_number: u8) -> Vec<u8> {
     vec![0x81, 0x01, 0x04, 0x3F, 0x01, preset_number, 0xFF]
 }
@@ -152,6 +144,7 @@ pub fn build_preset_save(preset_number: u8) -> Vec<u8> {
 /// `preset_number`: 0–255.
 ///
 /// Returns `81 01 04 3F 02 pp FF`
+#[cfg(test)]
 pub fn build_preset_recall(preset_number: u8) -> Vec<u8> {
     vec![0x81, 0x01, 0x04, 0x3F, 0x02, preset_number, 0xFF]
 }
@@ -161,6 +154,7 @@ pub fn build_preset_recall(preset_number: u8) -> Vec<u8> {
 /// `preset_number`: 0–255.
 ///
 /// Returns `81 01 04 3F 03 pp FF`
+#[cfg(test)]
 pub fn build_preset_clear(preset_number: u8) -> Vec<u8> {
     vec![0x81, 0x01, 0x04, 0x3F, 0x03, preset_number, 0xFF]
 }
@@ -365,7 +359,10 @@ mod tests {
     #[test]
     fn test_pan_tilt_stop() {
         let cmd = build_pan_tilt_stop();
-        assert_eq!(cmd, vec![0x81, 0x01, 0x06, 0x01, 0x00, 0x00, 0x03, 0x03, 0xFF]);
+        assert_eq!(
+            cmd,
+            vec![0x81, 0x01, 0x06, 0x01, 0x00, 0x00, 0x03, 0x03, 0xFF]
+        );
     }
 
     // ── Pan/Tilt Absolute ──

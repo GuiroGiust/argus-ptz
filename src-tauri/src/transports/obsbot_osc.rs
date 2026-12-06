@@ -101,21 +101,8 @@ pub fn build_set_zoom(device: i32, value: i32) -> Vec<u8> {
     )
 }
 
-pub fn build_set_zoom_max(device: i32) -> Vec<u8> {
-    encode_msg(
-        "/OBSBOT/WebCam/General/SetZoomMax",
-        vec![i(device), i(0)],
-    )
-}
-
-pub fn build_set_zoom_min(device: i32) -> Vec<u8> {
-    encode_msg(
-        "/OBSBOT/WebCam/General/SetZoomMin",
-        vec![i(device), i(0)],
-    )
-}
-
 /// Directional gimbal (optional path; relative uses motor-degree stepping).
+#[cfg(test)]
 pub fn build_set_gimbal_up(device: i32, speed: i32) -> Vec<u8> {
     encode_msg(
         "/OBSBOT/WebCam/General/SetGimbalUp",
@@ -123,13 +110,7 @@ pub fn build_set_gimbal_up(device: i32, speed: i32) -> Vec<u8> {
     )
 }
 
-pub fn build_set_gimbal_down(device: i32, speed: i32) -> Vec<u8> {
-    encode_msg(
-        "/OBSBOT/WebCam/General/SetGimbalDown",
-        vec![i(device), i(speed)],
-    )
-}
-
+#[cfg(test)]
 pub fn build_set_gimbal_left(device: i32, speed: i32) -> Vec<u8> {
     encode_msg(
         "/OBSBOT/WebCam/General/SetGimbalLeft",
@@ -137,23 +118,9 @@ pub fn build_set_gimbal_left(device: i32, speed: i32) -> Vec<u8> {
     )
 }
 
-pub fn build_set_gimbal_right(device: i32, speed: i32) -> Vec<u8> {
-    encode_msg(
-        "/OBSBOT/WebCam/General/SetGimbalRight",
-        vec![i(device), i(speed)],
-    )
-}
-
 pub fn build_reset_gimbal(device: i32) -> Vec<u8> {
     encode_msg(
         "/OBSBOT/WebCam/General/ResetGimbal",
-        vec![i(device), i(0)],
-    )
-}
-
-pub fn build_get_gimbal_pos_info(device: i32) -> Vec<u8> {
-    encode_msg(
-        "/OBSBOT/WebCam/General/GetGimbalPosInfo",
         vec![i(device), i(0)],
     )
 }
@@ -207,13 +174,6 @@ pub fn parse_white_balance_kelvin_action(action: &str) -> Option<i32> {
     let digits = rest.strip_suffix('K').or_else(|| rest.strip_suffix('k'))?;
     let k: i32 = digits.trim().parse().ok()?;
     Some(k.clamp(COLOR_TEMP_MIN_K, COLOR_TEMP_MAX_K))
-}
-
-pub fn build_set_zoom_speed(device: i32, target: i32, speed: i32) -> Vec<u8> {
-    encode_msg(
-        "/OBSBOT/WebCam/General/SetZoomSpeed",
-        vec![i(device), i(target), i(speed)],
-    )
 }
 
 pub fn build_set_ai_mode(device: i32, mode: i32) -> Vec<u8> {
@@ -287,6 +247,7 @@ pub struct ObsbotOscTransport {
 }
 
 impl ObsbotOscTransport {
+    #[cfg(test)]
     pub async fn new(bind_addr: SocketAddr, target_addr: SocketAddr) -> TransportResult<Self> {
         Self::new_with_device(bind_addr, target_addr, 0).await
     }

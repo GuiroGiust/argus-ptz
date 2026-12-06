@@ -54,16 +54,6 @@ impl NdiControlTransport {
         std::thread::sleep(std::time::Duration::from_millis(200));
         f(&recv)
     }
-
-    #[cfg(not(windows))]
-    fn with_receiver<T, F>(&self, _f: F) -> TransportResult<T>
-    where
-        F: FnOnce() -> TransportResult<T>,
-    {
-        Err(AppError::Internal(
-            "NDI PTZ is only supported on Windows".into(),
-        ))
-    }
 }
 
 #[async_trait]
@@ -74,12 +64,7 @@ impl CameraTransport for NdiControlTransport {
         ))
     }
 
-    async fn send_pan_tilt_relative(
-        &self,
-        pan: f64,
-        tilt: f64,
-        speed: f64,
-    ) -> TransportResult<()> {
+    async fn send_pan_tilt_relative(&self, pan: f64, tilt: f64, speed: f64) -> TransportResult<()> {
         let pan = pan.clamp(-1.0, 1.0) * speed.clamp(0.0, 1.0).max(0.05);
         let tilt = tilt.clamp(-1.0, 1.0) * speed.clamp(0.0, 1.0).max(0.05);
         let source = self.source_name.clone();

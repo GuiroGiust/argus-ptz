@@ -247,9 +247,6 @@ impl CameraManager {
         self.cameras.len()
     }
 
-    pub fn data_dir(&self) -> &PathBuf {
-        &self.data_dir
-    }
 
     /// Spec §8.4: spawn the 5s auto-reconnect loop on the tauri runtime.
     /// Abort the returned handle on shutdown.

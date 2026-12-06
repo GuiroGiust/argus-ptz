@@ -380,6 +380,7 @@ pub struct VendorProfile {
 
 // ── Layer 1: Raw report event payload ──
 
+#[cfg(target_os = "windows")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawReportPayload {
     pub controller_id: String,
@@ -396,6 +397,7 @@ pub struct ActiveProfileChanged {
     pub profile_name: Option<String>,
 }
 
+#[cfg(target_os = "windows")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ByteDelta {
     pub offset: usize,
@@ -428,8 +430,6 @@ pub struct VideoSourceConfig {
 pub enum AppError {
     #[error("Camera not found: {0}")]
     CameraNotFound(String),
-    #[error("Camera ({0}) is not connected")]
-    CameraNotConnected(String),
     #[error("No active camera selected")]
     NoActiveCamera,
     #[error("Transport error for camera '{camera}': {message}")]
@@ -442,8 +442,6 @@ pub enum AppError {
     UdpError(String),
     #[error("{0}")]
     VideoError(String),
-    #[error("Controller not connected: {0}")]
-    ControllerNotConnected(String),
     #[error("Profile parse error: {0}")]
     ProfileParseError(String),
     #[error("Internal error: {0}")]
@@ -454,14 +452,12 @@ pub enum AppError {
 fn app_error_code(err: &AppError) -> &'static str {
     match err {
         AppError::CameraNotFound(_) => "CameraNotFound",
-        AppError::CameraNotConnected(_) => "CameraNotConnected",
         AppError::NoActiveCamera => "NoActiveCamera",
         AppError::TransportError { .. } => "TransportError",
         AppError::ProtocolNotSupported(_) => "ProtocolNotSupported",
         AppError::SerialError(_) => "SerialError",
         AppError::UdpError(_) => "UdpError",
         AppError::VideoError(_) => "VideoError",
-        AppError::ControllerNotConnected(_) => "ControllerNotConnected",
         AppError::ProfileParseError(_) => "ProfileParseError",
         AppError::Internal(_) => "Internal",
     }

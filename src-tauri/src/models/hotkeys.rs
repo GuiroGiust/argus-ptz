@@ -41,6 +41,7 @@ impl HotkeyChord {
     }
 
     /// Human-readable chord: `Ctrl+Alt+Shift+T`.
+    #[cfg(test)]
     pub fn display_string(&self) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(4);
         if self.ctrl {
@@ -81,6 +82,7 @@ impl Default for HotkeyBindingsFile {
 }
 
 /// Continuous PTZ hold actions (not in controller `DEFAULT_ACTIONS`).
+#[cfg(test)]
 pub const HOLD_ACTIONS: &[&str] = &[
     "Pan Left",
     "Pan Right",
@@ -135,6 +137,7 @@ pub fn is_modifier_code(code: &str) -> bool {
 }
 
 /// Short label for UI (`KeyQ` → `Q`, `Digit1` → `1`, `ArrowLeft` → `←`).
+#[cfg(test)]
 pub fn code_to_label(code: &str) -> String {
     match code {
         "ArrowUp" => "↑".into(),
