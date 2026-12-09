@@ -690,9 +690,7 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
         .write()
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
     if let Some(mut session) = vm.remove(id) {
-        session
-            .cancel
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        session.cancel_all();
         let _ = session.source.stop();
     }
 

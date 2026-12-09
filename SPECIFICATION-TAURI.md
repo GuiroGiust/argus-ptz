@@ -548,7 +548,7 @@ pub fn apply_curve(input: f64, curve: CurveType, bezier: BezierParams) -> f64 {
 - **Grid:** CSS Grid camera area, `repeat(auto-fill, minmax(360px, 1fr))`.
 - **Pip:** large active camera, with thumbnail tiles of the others.
 - **List:** large active camera (same hero as pip) plus a compact scrolling list of camera rows (about 32–40px). Each row shows the name, a status dot (Connected / Disconnected / Error), and the protocol/type. No video thumbnails. Activate a row (click, Enter, or Space) to make that camera active.
-- Desirable future feature, not implemented: pop-out the active camera to its own window.
+- **Pop-out:** the Cameras title bar opens the active camera in a second window (label `popout`, `index.html?view=popout`, 960×540, native title bar). The pop-out follows the active camera, so it stays Live when the grid is in pip or list. Closing the main window closes the pop-out. Closing the pop-out releases only that feed's video lease and does not stop input, PTZ, patrol, or reconnect. One capture per camera: the session pump fans each frame out to every subscriber.
 
 ### 7.2 Theme System
 

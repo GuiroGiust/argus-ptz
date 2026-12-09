@@ -12,3 +12,4 @@ pub mod ptz_commands;
 pub mod startup_commands;
 pub mod uvc_image_commands;
 pub mod video_commands;
+pub mod window_commands;

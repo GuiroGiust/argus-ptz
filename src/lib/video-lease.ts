@@ -17,7 +17,7 @@ const STOP_OUTCOMES: ReadonlySet<string> = new Set<StopVideoOutcome>([
 
 export type VideoFrameChannel = Channel<ArrayBuffer | Uint8Array | number[]>;
 
-/** Starts (or reattaches) a camera's video; resolves to the lease this caller owns. */
+/** Starts a camera's video, or subscribes to the session already open. Resolves to this caller's lease. */
 export async function startVideoSession(
   cameraId: string,
   onFrame: VideoFrameChannel,

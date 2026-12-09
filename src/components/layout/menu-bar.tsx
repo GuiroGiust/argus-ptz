@@ -1,5 +1,9 @@
 import { useEffect, useState, useCallback } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { nextLayoutMode, useUiStore, type LayoutMode } from "../../stores/ui-store";
+import { useCameraStore } from "../../stores/camera-store";
+import { useToastStore } from "../../stores/toast-store";
+import { getErrorMessage } from "../../lib/error-message";
 import { getAppWindow } from "../../lib/safe-window";
 
 const RESIZE_COALESCE_MS = 100;
@@ -48,6 +52,16 @@ function PipIcon({ className }: { className?: string }) {
     <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
       <rect x="2" y="3" width="20" height="18" rx="2" />
       <rect x="11" y="11" width="9" height="8" rx="1" fill="currentColor" className="text-surface-secondary" stroke="currentColor" />
+    </svg>
+  );
+}
+
+function PopoutIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+      <rect x="3" y="4" width="12" height="10" rx="1.5" />
+      <path d="M13 14h6a1.5 1.5 0 0 0 1.5-1.5V8" />
+      <path d="M16 6l4 4M20 6v4h-4" />
     </svg>
   );
 }
@@ -115,6 +129,15 @@ export function TitleBar() {
   const layoutMode = useUiStore((s) => s.layoutMode);
   const toggleLayoutMode = useUiStore((s) => s.toggleLayoutMode);
   const activeNav = useUiStore((s) => s.activeNav);
+  const activeCameraId = useCameraStore((s) => s.activeCameraId);
+
+  const openPopout = useCallback(() => {
+    invoke("open_popout_window").catch((err: unknown) => {
+      useToastStore
+        .getState()
+        .push(`Couldn't open the pop-out window: ${getErrorMessage(err)}`, "error");
+    });
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -221,6 +244,14 @@ export function TitleBar() {
             >
               <LayoutToggleIcon mode={layoutMode} />
             </WindowButton>
+            <WindowButton
+              onClick={openPopout}
+              label="Open active camera in new window"
+              ariaLabel="popout-active-camera"
+              disabled={!activeCameraId}
+            >
+              <PopoutIcon className="h-4 w-4" />
+            </WindowButton>
           </>
         )}
         <div className="mx-1 w-px bg-border" />
@@ -256,18 +287,30 @@ interface WindowButtonProps {
   ariaLabel: string;
   children: React.ReactNode;
   className?: string;
+  disabled?: boolean;
 }
 
-function WindowButton({ onClick, label, ariaLabel, children, className = "" }: WindowButtonProps) {
+function WindowButton({
+  onClick,
+  label,
+  ariaLabel,
+  children,
+  className = "",
+  disabled = false,
+}: WindowButtonProps) {
   return (
     <button
       type="button"
       data-tauri-drag-region="false"
       aria-label={ariaLabel}
       title={label}
-      onClick={onClick}
+      disabled={disabled}
+      onClick={() => {
+        if (!disabled) onClick();
+      }}
       className={`flex h-full w-11 items-center justify-center text-content-secondary outline-none transition-colors
-        hover:bg-surface-tertiary hover:text-content-primary active:brightness-90 ${className}`}
+        hover:bg-surface-tertiary hover:text-content-primary active:brightness-90
+        disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-content-secondary ${className}`}
     >
       {children}
     </button>

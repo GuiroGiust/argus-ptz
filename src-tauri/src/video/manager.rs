@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
 
 #[cfg(test)]
 use crate::models::AppError;
@@ -10,9 +11,9 @@ use crate::models::AppError;
 use super::frame::{FramePacket, RingBuffer1};
 use super::traits::VideoSource;
 
-/// Opaque ownership token for ONE frame forwarder of a session. Minted on every successful
-/// start_video (fresh open or reattach); a reattach replaces it, so an older holder can no
-/// longer stop the session. IPC: a JSON string; callers must treat it as opaque.
+/// Opaque ownership token for ONE subscriber of a session. Minted on every successful
+/// `start_video` (fresh open or an additional viewer). IPC: a JSON string; callers must
+/// treat it as opaque. Stopping one lease removes only that subscriber.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct VideoLease(String);
@@ -25,37 +26,111 @@ impl VideoLease {
     }
 }
 
-/// A single camera's capture session: its source handle, frame ring buffer, the cancel
-/// flag of its CURRENT forwarder, and that forwarder's lease (the only stop_video key).
+/// One viewer of a session (main feed, pop-out, …). The session pump sends each frame
+/// to every live subscriber. `cancel` drops this viewer without touching the others.
+#[derive(Clone)]
+pub struct FrameSubscriber {
+    pub lease: VideoLease,
+    pub cancel: Arc<AtomicBool>,
+    pub channel: Channel<Vec<u8>>,
+}
+
+/// A single camera's capture session: its source, the size-1 ring, and N subscribers
+/// fed by one pump. `pump_cancel` stops that pump. `closing_lease` is the last
+/// subscriber whose `stop_video` armed the soft-stop grace.
 pub struct VideoSession {
     pub source: Box<dyn VideoSource>,
     pub latest: Arc<RingBuffer1<FramePacket>>,
-    pub cancel: Arc<AtomicBool>,
-    pub lease: VideoLease,
+    pub subscribers: Arc<Mutex<Vec<FrameSubscriber>>>,
+    pub pump_cancel: Arc<AtomicBool>,
+    pump_started: bool,
+    closing_lease: Option<VideoLease>,
 }
 
 impl VideoSession {
     pub fn new(
         source: Box<dyn VideoSource>,
         latest: Arc<RingBuffer1<FramePacket>>,
-        cancel: Arc<AtomicBool>,
+        pump_cancel: Arc<AtomicBool>,
     ) -> Self {
         Self {
             source,
             latest,
-            cancel,
-            lease: VideoLease::mint(),
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            pump_cancel,
+            pump_started: false,
+            closing_lease: None,
         }
     }
 
-    /// Hand the session to a new forwarder: cancel the old forwarder, install a fresh
-    /// cancel flag and a fresh lease (old lease becomes stale). Returns both.
-    pub fn reattach(&mut self) -> (Arc<AtomicBool>, VideoLease) {
-        self.cancel.store(true, Ordering::SeqCst);
+    fn subs(&self) -> std::sync::MutexGuard<'_, Vec<FrameSubscriber>> {
+        self.subscribers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Add a viewer. Does not cancel anyone already subscribed. The bool is true only
+    /// when no pump is running yet, so the caller spawns exactly one pump per session.
+    /// A new subscriber also clears a pending soft-stop lease (the grace must not
+    /// tear the session down once someone is watching again).
+    pub fn subscribe(&mut self, channel: Channel<Vec<u8>>) -> (VideoLease, bool) {
+        self.closing_lease = None;
+        let lease = VideoLease::mint();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel = cancel.clone();
-        self.lease = VideoLease::mint();
-        (cancel, self.lease.clone())
+        self.subs().push(FrameSubscriber {
+            lease: lease.clone(),
+            cancel,
+            channel,
+        });
+        let start_pump = !self.pump_started;
+        if start_pump {
+            self.pump_started = true;
+        }
+        (lease, start_pump)
+    }
+
+    /// Remove one viewer. `None` when this lease is not subscribed. Otherwise the
+    /// number of subscribers still attached (0 means the caller may arm a soft-stop).
+    pub fn unsubscribe(&mut self, lease: &VideoLease) -> Option<usize> {
+        let mut subs = self.subs();
+        let idx = subs.iter().position(|s| &s.lease == lease)?;
+        let removed = subs.remove(idx);
+        removed.cancel.store(true, Ordering::SeqCst);
+        Some(subs.len())
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.subs().len()
+    }
+
+    #[cfg(test)]
+    pub fn subscriber_leases(&self) -> Vec<VideoLease> {
+        self.subs().iter().map(|s| s.lease.clone()).collect()
+    }
+
+    #[cfg(test)]
+    pub fn subscriber_cancel(&self, lease: &VideoLease) -> Option<Arc<AtomicBool>> {
+        self.subs()
+            .iter()
+            .find(|s| &s.lease == lease)
+            .map(|s| s.cancel.clone())
+    }
+
+    /// Remember which lease armed the soft-stop, so a stale lease cannot finish it.
+    pub fn arm_closing(&mut self, lease: VideoLease) {
+        self.closing_lease = Some(lease);
+    }
+
+    pub fn closing_lease_is(&self, lease: &VideoLease) -> bool {
+        self.closing_lease.as_ref() == Some(lease)
+    }
+
+    /// Capture failure, disconnect, and soft-stop completion: stop the pump and every
+    /// subscriber. Does not stop the source; callers that are not on the capture thread
+    /// do that themselves.
+    pub fn cancel_all(&self) {
+        self.pump_cancel.store(true, Ordering::SeqCst);
+        for sub in self.subs().iter() {
+            sub.cancel.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -107,7 +182,7 @@ impl VideoManager {
             .sessions
             .get_mut(camera_id)
             .ok_or_else(|| AppError::CameraNotFound(camera_id.to_string()))?;
-        session.cancel.store(true, Ordering::SeqCst);
+        session.cancel_all();
         session.source.stop()
     }
 }
@@ -163,7 +238,7 @@ mod tests {
         assert!(!mgr.contains("cam-1"));
     }
 
-    /// US-004-4.3: cancel flag on session stops consumers that watch it.
+    /// US-004-4.3: the pump cancel flag stops the session forwarder that watches it.
     #[test]
     fn session_cancel_signals_forwarder() {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -172,8 +247,8 @@ mod tests {
             Arc::new(RingBuffer1::new()),
             cancel.clone(),
         );
-        assert!(!session.cancel.load(Ordering::SeqCst));
-        session.cancel.store(true, Ordering::SeqCst);
+        assert!(!session.pump_cancel.load(Ordering::SeqCst));
+        session.pump_cancel.store(true, Ordering::SeqCst);
         assert!(cancel.load(Ordering::SeqCst));
         drop(session);
     }
@@ -184,6 +259,11 @@ mod tests {
         mgr.insert("cam-1".into(), make_session());
         assert!(mgr.start_session("cam-1").is_ok());
         assert!(mgr.stop_session("cam-1").is_ok());
+        assert!(mgr
+            .get_mut("cam-1")
+            .unwrap()
+            .pump_cancel
+            .load(Ordering::SeqCst));
     }
 
     #[test]
