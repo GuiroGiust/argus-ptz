@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { useControllerRawReport } from "../../hooks/use-controller-raw-report";
 import { findChangedBits } from "../../lib/detection-utils";
 import type { RawReportPayload, WizardButtonMapping } from "../../lib/constants";
+import { WizardStepFrame } from "./wizard-step-frame";
 
 const COMMON_BUTTON_NAMES = [
   "a", "b", "x", "y",
@@ -181,8 +182,36 @@ export function WizardStepButton({
     onBack();
   }
 
+  const quietButton = "rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors";
+  const accentButton = "rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all";
+
   return (
-    <div className="space-y-6">
+    <WizardStepFrame
+      footer={
+        mode === "idle" ? (
+          <div className="flex justify-center gap-3">
+            <button type="button" onClick={handleBackInternal} className={quietButton}>Back</button>
+            <button type="button" onClick={onFinish} className={quietButton}>Finish</button>
+          </div>
+        ) : mode === "timedout" || mode === "press" ? (
+          <div className="flex justify-center">
+            <button type="button" onClick={handleRetry} className={accentButton}>Retry</button>
+          </div>
+        ) : mode === "confirm" ? (
+          <div className="space-y-6">
+            <div className="flex justify-center gap-3">
+              <button type="button" onClick={handleBackInternal} className={quietButton}>Back</button>
+              <button type="button" onClick={handleRetry} className={quietButton}>Redetect</button>
+              <button type="button" onClick={handleSkip} className={quietButton}>Skip</button>
+              <button type="button" onClick={handleSave} className={accentButton}>Save</button>
+            </div>
+            <div className="flex justify-center">
+              <button type="button" onClick={onFinish} className={quietButton}>Finish (end early)</button>
+            </div>
+          </div>
+        ) : undefined
+      }
+    >
       <div className="text-center space-y-2">
         <p className="text-sm text-content-primary">
           Button {buttonIndex + 1} of {totalButtons}: <span className="text-accent font-mono font-semibold">{name || "unnamed"}</span>
@@ -195,37 +224,6 @@ export function WizardStepButton({
           {mode === "timedout" && "No release detected. Try again."}
         </p>
       </div>
-
-      {mode === "idle" && (
-        <div className="flex justify-center gap-3">
-          <button
-            type="button"
-            onClick={handleBackInternal}
-            className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-          >
-            Back
-          </button>
-          <button
-            type="button"
-            onClick={onFinish}
-            className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-          >
-            Finish
-          </button>
-        </div>
-      )}
-
-      {mode === "timedout" && (
-        <div className="flex justify-center">
-          <button
-            type="button"
-            onClick={handleRetry}
-            className="rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
-          >
-            Retry
-          </button>
-        </div>
-      )}
 
       {(mode === "press" || mode === "confirm") && (
         <>
@@ -246,18 +244,6 @@ export function WizardStepButton({
               {inverted ? (!liveBitValue ? "ON" : "OFF") : liveBitValue ? "ON" : "OFF"}
             </span>
           </div>
-
-          {mode === "press" && (
-            <div className="flex justify-center">
-              <button
-                type="button"
-                onClick={handleRetry}
-                className="rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
-              >
-                Retry
-              </button>
-            </div>
-          )}
 
           {mode === "confirm" && (
             <>
@@ -298,51 +284,10 @@ export function WizardStepButton({
                   {inverted ? "INV" : "INV"}
                 </button>
               </div>
-
-              <div className="flex justify-center gap-3">
-                <button
-                  type="button"
-                  onClick={handleBackInternal}
-                  className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-                >
-                  Back
-                </button>
-                <button
-                  type="button"
-                  onClick={handleRetry}
-                  className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-                >
-                  Redetect
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSkip}
-                  className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-                >
-                  Skip
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSave}
-                  className="rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
-                >
-                  Save
-                </button>
-              </div>
-
-              <div className="flex justify-center">
-                <button
-                  type="button"
-                  onClick={onFinish}
-                  className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-                >
-                  Finish (end early)
-                </button>
-              </div>
             </>
           )}
         </>
       )}
-    </div>
+    </WizardStepFrame>
   );
 }

@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { useControllerRawReport } from "../../hooks/use-controller-raw-report";
 import type { RawReportPayload } from "../../lib/constants";
 import { meanByteBaseline } from "../../lib/axis-rest";
+import { WizardStepFrame } from "./wizard-step-frame";
 
 interface WizardStepIdleProps {
   controllerId: string;
@@ -88,7 +89,61 @@ export function WizardStepIdle({ controllerId, onComplete }: WizardStepIdleProps
   }
 
   return (
-    <div className="space-y-6">
+    <WizardStepFrame
+      footer={
+        <>
+          {!done && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={startCalibration}
+                disabled={calibrating}
+                className="rounded-md px-6 py-2 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {calibrating ? "Calibrating..." : "Start Calibration"}
+              </button>
+            </div>
+          )}
+
+          {calibrating && (
+            <div className="space-y-2">
+              <div className="w-full h-2 bg-surface-tertiary rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-accent rounded-full transition-all duration-200"
+                  style={{ width: `${progress}%` }}
+                />
+              </div>
+              <p className="text-xs text-content-secondary/60 text-center">{progress}%</p>
+            </div>
+          )}
+
+          {done && (
+            <div className="flex justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setNoisyCount(null);
+                  setDone(false);
+                  startCalibration();
+                }}
+                className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
+              >
+                Recalibrate
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onComplete(noisyBitsRef.current, reportLengthRef.current, idleBaselineRef.current)
+                }
+                className="rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
+              >
+                Next
+              </button>
+            </div>
+          )}
+        </>
+      }
+    >
       <div className="text-center space-y-2">
         <p className="text-sm text-content-primary">Idle Calibration</p>
         <p className="text-xs text-content-secondary">
@@ -96,31 +151,6 @@ export function WizardStepIdle({ controllerId, onComplete }: WizardStepIdleProps
           &quot;Start Calibration&quot;. Idle samples also set axis rest for speed bars.
         </p>
       </div>
-
-      {!done && (
-        <div className="flex justify-center">
-          <button
-            type="button"
-            onClick={startCalibration}
-            disabled={calibrating}
-            className="rounded-md px-6 py-2 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            {calibrating ? "Calibrating..." : "Start Calibration"}
-          </button>
-        </div>
-      )}
-
-      {calibrating && (
-        <div className="space-y-2">
-          <div className="w-full h-2 bg-surface-tertiary rounded-full overflow-hidden">
-            <div
-              className="h-full bg-accent rounded-full transition-all duration-200"
-              style={{ width: `${progress}%` }}
-            />
-          </div>
-          <p className="text-xs text-content-secondary/60 text-center">{progress}%</p>
-        </div>
-      )}
 
       {noisyCount !== null && (
         <div className="text-center space-y-1">
@@ -134,31 +164,6 @@ export function WizardStepIdle({ controllerId, onComplete }: WizardStepIdleProps
           </p>
         </div>
       )}
-
-      {done && (
-        <div className="flex justify-center gap-3">
-          <button
-            type="button"
-            onClick={() => {
-              setNoisyCount(null);
-              setDone(false);
-              startCalibration();
-            }}
-            className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-          >
-            Recalibrate
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              onComplete(noisyBitsRef.current, reportLengthRef.current, idleBaselineRef.current)
-            }
-            className="rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
-          >
-            Next
-          </button>
-        </div>
-      )}
-    </div>
+    </WizardStepFrame>
   );
 }

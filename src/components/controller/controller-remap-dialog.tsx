@@ -736,7 +736,7 @@ export function ControllerRemapDialog() {
   const effectiveByteMapperControllerId = byteMapperControllerId ?? profile.controllerId;
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center" onClick={() => {
+    <div className="fixed inset-0 z-[100] flex items-center justify-center overflow-hidden px-2" onClick={() => {
       if (showByteMapper && byteMapperDirty && !window.confirm("Quit without saving")) return;
       closeRemapDialog();
       setShowByteMapper(false);
@@ -746,10 +746,8 @@ export function ControllerRemapDialog() {
 
       <div
         className={[
-          "relative bg-surface-primary border border-border shadow-2xl flex flex-col",
-          showByteMapper || showWizard
-            ? "fixed inset-2 rounded-xl"
-            : "rounded-xl w-[820px] max-h-[85vh]",
+          "relative z-10 bg-surface-primary border border-border shadow-2xl flex flex-col overflow-hidden min-h-0 min-w-0 max-w-full rounded-xl",
+          showByteMapper || showWizard ? "w-max max-h-[calc(100vh-1rem)]" : "w-[820px] max-h-[85vh]",
         ].join(" ")}
         onClick={(e) => e.stopPropagation()}
       >
@@ -789,8 +787,8 @@ export function ControllerRemapDialog() {
 
         {/* Byte Mapper mode */}
         {showByteMapper && (
-          <div className="flex-1 overflow-hidden p-4 min-h-0">
-            <div className="h-full min-h-0">
+          <div className="min-h-0 min-w-0 overflow-hidden p-4 flex flex-col">
+            <div className="min-h-0 min-w-0 flex flex-col">
               <ControllerByteMapper
                 controllerId={effectiveByteMapperControllerId}
                 onProfileSaved={handleByteProfileSaved}
@@ -802,8 +800,8 @@ export function ControllerRemapDialog() {
 
         {/* Wizard mode */}
         {showWizard && (
-          <div className="flex-1 overflow-hidden p-4 min-h-0">
-            <div className="h-full min-h-0">
+          <div className="min-h-0 min-w-0 overflow-hidden p-4 flex flex-col">
+            <div className="min-h-0 min-w-0 flex flex-col">
               <ControllerSetupWizard
                 controllerId={profile.controllerId}
                 existingProfile={existingVendorProfile}
@@ -832,7 +830,7 @@ export function ControllerRemapDialog() {
         {!showByteMapper && !showWizard && (
           <>
             {/* Fixed: Controller + Profile + Last Button/Command */}
-            <div className="shrink-0 border-b border-border px-6 py-3 space-y-2">
+            <div data-dialog-footer className="shrink-0 border-b border-border px-6 py-3 space-y-2">
               {/* Row 1: Controller */}
               <div className="flex items-center gap-2">
                 <label className="text-xs text-content-secondary shrink-0 w-[72px] text-right">Controller</label>
@@ -965,7 +963,7 @@ export function ControllerRemapDialog() {
             </div>
 
             {/* Scrollable content */}
-            <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4 scrollbar-thin">
+            <div data-dialog-body className="min-h-0 overflow-y-auto px-4 py-3 space-y-4 scrollbar-thin">
 
               {/* Gate screen for controllers without vendor profile */}
               {selectedController && !selectedController.has_vendor_profile && (
@@ -999,7 +997,7 @@ export function ControllerRemapDialog() {
               {/* Capabilities: vendor profile when present; else HID auto-detect (full list, sorted) */}
               {selectedController && (vendorProfile || selectedController.axes.length > 0) && (
                 <CollapsibleSection label="Capabilities" defaultOpen={false}>
-                  <div className="text-xs text-content-secondary space-y-2 p-3 bg-surface-secondary rounded-lg border border-border">
+                  <div className="text-xs text-content-secondary space-y-2 p-3 bg-surface-secondary rounded-lg border border-border overflow-x-auto">
                     {vendorProfile ? (
                       <CapabilitiesTable
                         sourceLabel={`Source: vendor profile (${vendorProfile.name})`}
@@ -1025,7 +1023,7 @@ export function ControllerRemapDialog() {
                   then use them as Button 1 with another key as Button 2 (shown as{" "}
                   <span className="font-mono text-accent">L1 + X</span>).
                 </p>
-                <div className="overflow-hidden border border-border-subtle rounded-lg">
+                <div className="overflow-x-auto border border-border-subtle rounded-lg">
                   <table className="w-full text-xs border-collapse">
                     <thead>
                       <tr className="bg-surface-secondary/50 text-content-secondary uppercase tracking-wider">

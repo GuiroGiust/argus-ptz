@@ -1,0 +1,8 @@
+{
+  "taskId": "CONTROLLER-720P",
+  "epic": "controller-settings",
+  "title": "Controller settings usable at the restored 720p window",
+  "status": "complete",
+  "updatedAt": "2026-12-09T01:20:00Z",
+  "implementationPlan": "task_CONTROLLER-720P_implementation_plan.md"
+}
