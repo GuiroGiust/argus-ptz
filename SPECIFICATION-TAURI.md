@@ -544,8 +544,11 @@ pub fn apply_curve(input: f64, curve: CurveType, bezier: BezierParams) -> f64 {
 
 - 1280×720 default, borderless (`decorations: false`), custom draggable title bar. Header uses `data-tauri-drag-region="deep"` so the label and SVG icon drag; window controls use `data-tauri-drag-region="false"`. Capability `core:window:allow-start-dragging` is required (`core:window:default` does not include it). Double-click maximize is Tauri's drag script (`internal_toggle_maximize`).
 - Responsive via Tailwind breakpoints: `sm` (1280×720 compact) → `2xl` (3440×1440 ultrawide with right panel).
-- Layout modes: Single camera, 2×2 grid, 1+3 picture-in-picture, list view. Persisted in UiStore.
-- CSS Grid for camera area: `grid-cols-[auto-fill_minmax(360px,1fr)]`.
+- Layout modes: grid, pip, list. Persisted in UiStore. A persisted `single` value migrates to `pip`.
+- **Grid:** CSS Grid camera area, `repeat(auto-fill, minmax(360px, 1fr))`.
+- **Pip:** large active camera, with thumbnail tiles of the others.
+- **List:** large active camera (same hero as pip) plus a compact scrolling list of camera rows (about 32–40px). Each row shows the name, a status dot (Connected / Disconnected / Error), and the protocol/type. No video thumbnails. Activate a row (click, Enter, or Space) to make that camera active.
+- Desirable future feature, not implemented: pop-out the active camera to its own window.
 
 ### 7.2 Theme System
 
@@ -586,7 +589,7 @@ pub fn apply_curve(input: f64, curve: CurveType, bezier: BezierParams) -> f64 {
 
 ### 7.6 Hero Camera Overlay (Context Menu)
 
-- Right-click on the hero/active camera feed (PiP hero section or hero mode) opens a context menu.
+- Right-click on the hero/active camera feed (PiP or list hero) opens a context menu.
 - Two independent overlay groups, each radio-style (one active at a time):
   - **Grid Overlay:** None, Rule of Thirds (33/67%), Phi Grid (38.2/61.8%), Triangle & Diagonal (corner-to-midpoint lines).
   - **Margin Overlay:** None, 5%, 10%, 15% — shows Action Safe (full %) and Title Safe (half %) boundaries with dashed borders and darkened outer bands.

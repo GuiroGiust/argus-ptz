@@ -61,38 +61,54 @@ export function AppShell() {
     void setPtzInputArmed(armed).catch(() => { });
   }, [activeNav, remapDialogOpen, setPtzInputArmed]);
 
-  const isPip = layoutMode === "pip" && activeNav === "cameras";
+  const isHeroLayout =
+    (layoutMode === "pip" || layoutMode === "list") && activeNav === "cameras";
+  const isList = layoutMode === "list" && activeNav === "cameras";
 
   return (
     <div className="flex flex-1 min-h-0 overflow-hidden">
       <Sidebar open={sidebarOpen} onToggle={() => setSidebarOpen(!sidebarOpen)} activeNav={activeNav} />
 
-      {isPip ? (
+      {isHeroLayout ? (
         <main
           className="flex-1 min-h-0 overflow-hidden p-3 grid gap-3"
           style={{
-            // col1 = thumbs, col2 = hero+controls stack
-            gridTemplateColumns: "minmax(160px, 220px) minmax(0, 1fr)",
+            // col1 = tiles, col2 = hero + controls. List rows span both rows so 8+ scroll in view; dock row is auto so the hero keeps its height.
+            gridTemplateColumns: isList
+              ? "minmax(200px, 260px) minmax(0, 1fr)"
+              : "minmax(160px, 220px) minmax(0, 1fr)",
             gridTemplateRows: "minmax(0, 1fr) auto",
           }}
         >
           {/*
-            Single CameraGrid mode="pip" keeps one feed mounted per camera.
-            Switch = CSS visibility + Live/Thumbnail mode (no stop/start).
+            Pip keeps one feed per camera (hero Live, tiles Thumbnail).
+            List mounts only the hero feed; rows are name/status/protocol.
           */}
           <Suspense fallback={<PanelFallback label="Loading cameras…" />}>
-            <CameraGrid mode="pip" />
+            <CameraGrid mode={isList ? "list" : "pip"} />
           </Suspense>
 
-          {/* Controls under hero — PTZ dock; collapses to status when no control */}
-          <section
-            className="min-h-0 min-w-0 flex flex-col overflow-hidden rounded-lg border border-border bg-surface-secondary/80 h-[min(36vh,300px)] max-h-[min(36vh,300px)]"
-            style={{ gridColumn: 2, gridRow: 2 }}
-          >
-            <Suspense fallback={null}>
-              <PtzControlPanel compact />
-            </Suspense>
-          </section>
+          {/* Controls under hero. List uses the grid dock's scroll cap so commands are not clipped. */}
+          {isList ? (
+            <section
+              data-testid="list-ptz-dock"
+              className="min-h-0 min-w-0 flex h-full w-full flex-col overflow-y-auto overflow-x-hidden rounded-lg border border-border bg-surface-secondary/80 max-h-[min(50vh,420px)]"
+              style={{ gridColumn: 2, gridRow: 2 }}
+            >
+              <Suspense fallback={null}>
+                <PtzControlPanel />
+              </Suspense>
+            </section>
+          ) : (
+            <section
+              className="min-h-0 min-w-0 flex flex-col overflow-hidden rounded-lg border border-border bg-surface-secondary/80 h-[min(36vh,300px)] max-h-[min(36vh,300px)]"
+              style={{ gridColumn: 2, gridRow: 2 }}
+            >
+              <Suspense fallback={null}>
+                <PtzControlPanel compact />
+              </Suspense>
+            </section>
+          )}
         </main>
       ) : (
         <main

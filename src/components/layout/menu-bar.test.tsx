@@ -34,6 +34,7 @@ vi.mock("../../lib/safe-window", () => ({
   }),
 }));
 
+import { useUiStore } from "../../stores/ui-store";
 import { TitleBar } from "./menu-bar";
 
 function defer<T>() {
@@ -163,6 +164,27 @@ describe("TitleBar resize coalesce", () => {
     view.unmount();
     await advance(250);
     expect(h.isMaximized).not.toHaveBeenCalled();
+  });
+
+  it("layout toggle cycles grid, pip, and list", async () => {
+    useUiStore.setState({ layoutMode: "grid", activeNav: "cameras" });
+    render(<TitleBar />);
+    await advance(0);
+
+    const clickToggle = async (title: string) => {
+      const button = screen.getByRole("button", { name: "toggle-layout" });
+      expect(button.getAttribute("title")).toBe(title);
+      await act(async () => {
+        fireEvent.click(button);
+      });
+    };
+
+    await clickToggle("Switch to PiP");
+    expect(useUiStore.getState().layoutMode).toBe("pip");
+    await clickToggle("Switch to list");
+    expect(useUiStore.getState().layoutMode).toBe("list");
+    await clickToggle("Switch to grid");
+    expect(useUiStore.getState().layoutMode).toBe("grid");
   });
 
   it("maximize click toggles once", async () => {

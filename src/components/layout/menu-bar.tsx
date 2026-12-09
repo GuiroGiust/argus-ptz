@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
-import { useUiStore } from "../../stores/ui-store";
+import { nextLayoutMode, useUiStore, type LayoutMode } from "../../stores/ui-store";
 import { getAppWindow } from "../../lib/safe-window";
 
 const RESIZE_COALESCE_MS = 100;
@@ -50,6 +50,29 @@ function PipIcon({ className }: { className?: string }) {
       <rect x="11" y="11" width="9" height="8" rx="1" fill="currentColor" className="text-surface-secondary" stroke="currentColor" />
     </svg>
   );
+}
+
+function ListIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+      <path d="M8 6h13M8 12h13M8 18h13" />
+      <path d="M4 6h.01M4 12h.01M4 18h.01" />
+    </svg>
+  );
+}
+
+function layoutToggleLabel(mode: LayoutMode): string {
+  const next = nextLayoutMode(mode);
+  if (next === "grid") return "Switch to grid";
+  if (next === "list") return "Switch to list";
+  return "Switch to PiP";
+}
+
+function LayoutToggleIcon({ mode }: { mode: LayoutMode }) {
+  const next = nextLayoutMode(mode);
+  if (next === "grid") return <GridIcon className="h-4 w-4" />;
+  if (next === "list") return <ListIcon className="h-4 w-4" />;
+  return <PipIcon className="h-4 w-4" />;
 }
 
 function MinimizeIcon({ className }: { className?: string }) {
@@ -193,10 +216,10 @@ export function TitleBar() {
             <div className="mx-1 w-px bg-border" />
             <WindowButton
               onClick={toggleLayoutMode}
-              label={layoutMode === "pip" ? "Switch to grid" : "Switch to PiP"}
+              label={layoutToggleLabel(layoutMode)}
               ariaLabel="toggle-layout"
             >
-              {layoutMode === "pip" ? <GridIcon className="h-4 w-4" /> : <PipIcon className="h-4 w-4" />}
+              <LayoutToggleIcon mode={layoutMode} />
             </WindowButton>
           </>
         )}

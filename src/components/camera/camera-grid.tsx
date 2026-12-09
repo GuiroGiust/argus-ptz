@@ -4,11 +4,11 @@ import { useCameraStore } from "../../stores/camera-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { GridOverlay, MarginOverlay } from "../../stores/ui-store";
 import type { CameraConnectionStatus, CameraSource } from "../../lib/constants";
-import { isNdiProtocol, isUvcProtocol } from "../../lib/video-protocol";
+import { isNdiProtocol, isUvcProtocol, normalizeVideoProtocol } from "../../lib/video-protocol";
 import { CameraFeed } from "./camera-feed";
 import { ContextMenu, type ContextMenuGroup } from "../ui/context-menu";
 
-export type CameraGridMode = "grid" | "pip";
+export type CameraGridMode = "grid" | "pip" | "list";
 
 interface CameraGridProps {
   mode?: CameraGridMode;
@@ -135,26 +135,26 @@ function sortCameras(cameras: CameraSource[]) {
   });
 }
 
+/** Video protocol / control type, matching the settings camera list's protocol text. */
+function cameraProtocolLabel(camera: CameraSource): string {
+  const video = normalizeVideoProtocol(camera.video.protocol);
+  const control = camera.control.protocol;
+  if (!control || control === "None" || control === "Unknown") return video;
+  if (control === video) return control;
+  return `${video}/${control}`;
+}
+
 /**
- * PiP layout: one session per camera.
- * - Sidebar: low-res feeds for inactive; active = name card (hero owns that stream)
- * - Hero: full Live feed for active
- *
- * Switch uses backend soft-stop + reattach so UVC is not reopened (<200 ms target).
+ * Shared hero for pip and list. Right-click opens the overlay menu.
+ * The menu stays inside the section so a fixed popover is not a grid item.
  */
-function PipLayout({
-  cameras,
-  activeCameraId,
+function HeroSection({
+  activeCamera,
   onSelect,
 }: {
-  cameras: CameraSource[];
-  activeCameraId: string | null;
+  activeCamera: CameraSource | null;
   onSelect: (id: string) => void;
 }) {
-  const sorted = sortCameras(cameras);
-  const activeId = activeCameraId ?? sorted[0]?.id ?? null;
-  const activeCamera = sorted.find((c) => c.id === activeId) ?? null;
-
   const gridOverlay = useUiStore((s) => s.heroGridOverlay);
   const marginOverlay = useUiStore((s) => s.heroMarginOverlay);
   const setGridOverlay = useUiStore((s) => s.setHeroGridOverlay);
@@ -186,6 +186,69 @@ function PipLayout({
       ],
     },
   ];
+
+  return (
+    <section
+      className="relative min-h-0 min-w-0 overflow-hidden rounded-lg h-full"
+      onContextMenu={handleContextMenu}
+    >
+      {activeCamera ? (
+        <div className="h-full w-full min-h-0">
+          <CameraCell
+            key={activeCamera.id}
+            camera={activeCamera}
+            isActive
+            onSelect={onSelect}
+            fillContainer
+            lowResPreview={false}
+            gridOverlay={gridOverlay}
+            marginOverlay={marginOverlay}
+          />
+        </div>
+      ) : (
+        <div className="flex items-center justify-center h-full text-content-secondary text-sm">
+          Select a camera to control
+        </div>
+      )}
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          groups={menuGroups}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
+    </section>
+  );
+}
+
+function activeCameraOf(cameras: CameraSource[], activeCameraId: string | null) {
+  const sorted = sortCameras(cameras);
+  const activeId = activeCameraId ?? sorted[0]?.id ?? null;
+  return {
+    sorted,
+    activeId,
+    activeCamera: sorted.find((c) => c.id === activeId) ?? null,
+  };
+}
+
+/**
+ * PiP layout: one session per camera.
+ * - Sidebar: low-res feeds for inactive; active = name card (hero owns that stream)
+ * - Hero: full Live feed for active
+ *
+ * Switch uses backend soft-stop + reattach so UVC is not reopened (<200 ms target).
+ */
+function PipLayout({
+  cameras,
+  activeCameraId,
+  onSelect,
+}: {
+  cameras: CameraSource[];
+  activeCameraId: string | null;
+  onSelect: (id: string) => void;
+}) {
+  const { sorted, activeId, activeCamera } = activeCameraOf(cameras, activeCameraId);
 
   return (
     <div className="contents">
@@ -229,39 +292,68 @@ function PipLayout({
           );
         })}
       </aside>
+      <HeroSection activeCamera={activeCamera} onSelect={onSelect} />
+    </div>
+  );
+}
 
-      <section
-        className="relative min-h-0 min-w-0 overflow-hidden rounded-lg h-full"
-        onContextMenu={handleContextMenu}
+/**
+ * List layout: same hero as pip, plus one compact row per camera.
+ * Rows are buttons (click, Enter, Space) like the pip tiles. No thumbnails.
+ * h-9 is 36px, inside the 32–40px row budget. The column scrolls.
+ */
+function ListLayout({
+  cameras,
+  activeCameraId,
+  onSelect,
+}: {
+  cameras: CameraSource[];
+  activeCameraId: string | null;
+  onSelect: (id: string) => void;
+}) {
+  const { sorted, activeId, activeCamera } = activeCameraOf(cameras, activeCameraId);
+
+  return (
+    <div className="contents">
+      <aside
+        data-testid="camera-list"
+        aria-label="Cameras"
+        className="min-h-0 overflow-y-auto overflow-x-hidden scrollbar-thin flex flex-col gap-1"
+        style={{ gridColumn: 1, gridRow: "1 / span 2" }}
       >
-        {activeCamera ? (
-          <div className="h-full w-full min-h-0">
-            <CameraCell
-              key={activeCamera.id}
-              camera={activeCamera}
-              isActive
-              onSelect={onSelect}
-              fillContainer
-              lowResPreview={false}
-              gridOverlay={gridOverlay}
-              marginOverlay={marginOverlay}
-            />
-          </div>
-        ) : (
-          <div className="flex items-center justify-center h-full text-content-secondary text-sm">
-            Select a camera to control
-          </div>
-        )}
-      </section>
-
-      {ctxMenu && (
-        <ContextMenu
-          x={ctxMenu.x}
-          y={ctxMenu.y}
-          groups={menuGroups}
-          onClose={() => setCtxMenu(null)}
-        />
-      )}
+        {sorted.map((cam) => {
+          const isActive = cam.id === activeId;
+          const protocol = cameraProtocolLabel(cam);
+          return (
+            <button
+              key={cam.id}
+              type="button"
+              data-testid={`camera-list-row-${cam.id}`}
+              data-status={cam.status}
+              onClick={() => onSelect(cam.id)}
+              aria-current={isActive ? "true" : undefined}
+              aria-label={`Select ${cam.source_name}`}
+              className={`flex h-9 w-full shrink-0 items-center gap-2 rounded-md border px-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset ${
+                isActive
+                  ? "border-accent ring-1 ring-accent/60 bg-surface-tertiary"
+                  : "border-border bg-surface-secondary hover:border-accent/50"
+              }`}
+            >
+              <StatusDot status={cam.status} />
+              <span className="min-w-0 flex-1 truncate text-xs font-medium text-content-primary">
+                {cam.source_name}
+              </span>
+              <span
+                className="max-w-[45%] shrink-0 truncate text-[10px] text-content-secondary/70"
+                title={protocol}
+              >
+                {protocol}
+              </span>
+            </button>
+          );
+        })}
+      </aside>
+      <HeroSection activeCamera={activeCamera} onSelect={onSelect} />
     </div>
   );
 }
@@ -279,6 +371,7 @@ export function CameraGrid({ mode = "grid" }: CameraGridProps) {
 
   // set_camera_capture_mode no-ops until a video session exists, so a camera
   // that becomes Streaming must re-send its mode (PiP thumbs are 320×180).
+  // List has no thumbs: the hero stays Live and every other session is demoted.
   // Key on ids + streaming flags: every status write replaces `cameras`, and
   // depending on that array re-takes the video_manager write lock per camera.
   const captureSyncKey = cameras
@@ -286,7 +379,7 @@ export function CameraGrid({ mode = "grid" }: CameraGridProps) {
     .join("|");
 
   useEffect(() => {
-    if (mode === "pip") {
+    if (mode === "pip" || mode === "list") {
       if (activeCameraId) {
         invoke("set_camera_capture_mode", {
           cameraId: activeCameraId,
@@ -314,7 +407,7 @@ export function CameraGrid({ mode = "grid" }: CameraGridProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, activeCameraId, captureSyncKey]);
 
-  if (mode === "pip") {
+  if (mode === "pip" || mode === "list") {
     if (cameras.length === 0) {
       return (
         <div className="col-span-2 flex flex-col items-center justify-center text-center gap-2">
@@ -324,8 +417,9 @@ export function CameraGrid({ mode = "grid" }: CameraGridProps) {
         </div>
       );
     }
+    const Layout = mode === "list" ? ListLayout : PipLayout;
     return (
-      <PipLayout
+      <Layout
         cameras={cameras}
         activeCameraId={activeCameraId}
         onSelect={selectActiveCamera}

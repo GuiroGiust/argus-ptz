@@ -178,6 +178,24 @@ describe("CameraGrid capture modes", () => {
     expect(tauri.listen).not.toHaveBeenCalled();
   });
 
+  it("sets the active camera Live and the others Thumbnail in list", () => {
+    setCameras(
+      [camera("cam-a", "Streaming"), camera("cam-b", "Streaming"), camera("cam-c", "Connected")],
+      "cam-a",
+    );
+
+    render(<CameraGrid mode="list" />);
+
+    expect(captureModes()).toEqual([
+      { cameraId: "cam-a", mode: "Live" },
+      { cameraId: "cam-b", mode: "Thumbnail" },
+      { cameraId: "cam-c", mode: "Thumbnail" },
+    ]);
+    expect(screen.queryByTestId("feed-cam-b")).toBeNull();
+    expect(screen.queryByTestId("feed-cam-c")).toBeNull();
+    expect(screen.getByTestId("feed-cam-a")).toBeTruthy();
+  });
+
   it("sets every camera Live in grid", () => {
     setCameras(
       [camera("cam-a", "Streaming"), camera("cam-b", "Connected"), camera("cam-c", "Disconnected")],
@@ -193,5 +211,88 @@ describe("CameraGrid capture modes", () => {
     ]);
     expect(tauri.invoke).toHaveBeenCalledTimes(3);
     expect(tauri.listen).not.toHaveBeenCalled();
+  });
+});
+
+describe("CameraGrid list layout", () => {
+  function listCamera(
+    id: string,
+    status: CameraConnectionStatus,
+    videoProtocol = "Uvc",
+    controlProtocol: CameraSource["control"]["protocol"] = "ViscaUdp",
+  ): CameraSource {
+    const source = camera(id, status);
+    source.source_name = id;
+    source.video = { ...source.video, protocol: videoProtocol };
+    source.control = { ...source.control, protocol: controlProtocol };
+    return source;
+  }
+
+  it("renders one compact row per camera with no video thumbnail", () => {
+    const cameras = [
+      listCamera("cam-1", "Connected"),
+      listCamera("cam-2", "Disconnected"),
+      listCamera("cam-3", "Error"),
+      listCamera("cam-4", "Streaming", "Ndi", "ObsbotOsc"),
+      listCamera("cam-5", "Connecting", "Uvc", "None"),
+      listCamera("cam-6", "Connected"),
+      listCamera("cam-7", "Disconnected"),
+      listCamera("cam-8", "Error"),
+    ];
+    setCameras(cameras, "cam-1");
+    render(<CameraGrid mode="list" />);
+
+    const list = screen.getByTestId("camera-list");
+    const rows = cameras.map((cam) => screen.getByTestId(`camera-list-row-${cam.id}`));
+    expect(rows).toHaveLength(8);
+    for (const row of rows) {
+      expect(list.contains(row)).toBe(true);
+      expect(row.className).toContain("h-9");
+      expect(row.tagName).toBe("BUTTON");
+      expect(row.querySelector("video, canvas, img")).toBeNull();
+    }
+    expect(list.querySelector("video, canvas, img")).toBeNull();
+    expect(list.querySelector("[data-testid^='feed-']")).toBeNull();
+    expect(list.className).toContain("overflow-y-auto");
+
+    expect(screen.getByTestId("camera-list-row-cam-1").getAttribute("data-status")).toBe("Connected");
+    expect(screen.getByTestId("camera-list-row-cam-2").getAttribute("data-status")).toBe("Disconnected");
+    expect(screen.getByTestId("camera-list-row-cam-3").getAttribute("data-status")).toBe("Error");
+    expect(screen.getByTestId("camera-list-row-cam-1").querySelector("[title='OK']")).toBeTruthy();
+    expect(screen.getByTestId("camera-list-row-cam-2").querySelector("[title='Off']")).toBeTruthy();
+    expect(screen.getByTestId("camera-list-row-cam-3").querySelector("[title='Err']")).toBeTruthy();
+
+    expect(screen.getByTestId("camera-list-row-cam-1").textContent).toContain("Uvc/ViscaUdp");
+    expect(screen.getByTestId("camera-list-row-cam-4").textContent).toContain("Ndi/ObsbotOsc");
+    expect(screen.getByTestId("camera-list-row-cam-5").textContent).toContain("Uvc");
+    expect(screen.getByTestId("camera-list-row-cam-5").textContent).not.toContain("None");
+
+    expect(screen.getAllByTestId(/^feed-/)).toHaveLength(1);
+    expect(screen.getByTestId("feed-cam-1")).toBeTruthy();
+  });
+
+  it("selects that camera when a row is clicked", () => {
+    setCameras(
+      [listCamera("cam-a", "Connected"), listCamera("cam-b", "Disconnected")],
+      "cam-a",
+    );
+    render(<CameraGrid mode="list" />);
+
+    const active = screen.getByTestId("camera-list-row-cam-a");
+    const next = screen.getByTestId("camera-list-row-cam-b");
+    expect(active.getAttribute("aria-current")).toBe("true");
+    expect(next.getAttribute("aria-current")).toBeNull();
+    expect(next.tagName).toBe("BUTTON");
+
+    act(() => {
+      fireEvent.click(next);
+    });
+
+    expect(cameraBag.state.selectActiveCamera).toHaveBeenCalledWith("cam-b");
+    expect(cameraBag.state.activeCameraId).toBe("cam-b");
+    expect(screen.getByTestId("camera-list-row-cam-b").getAttribute("aria-current")).toBe("true");
+    expect(screen.getByTestId("camera-list-row-cam-a").getAttribute("aria-current")).toBeNull();
+    expect(screen.getByTestId("feed-cam-b")).toBeTruthy();
+    expect(screen.queryByTestId("feed-cam-a")).toBeNull();
   });
 });
