@@ -287,6 +287,8 @@ export const EVENTS = {
   CAMERA_REMOVED: "camera-removed",
   CAMERA_UPDATED: "camera-updated",
   CAMERA_SELECTED: "camera-selected",
+  CAMERA_PERSIST_FAILED: "camera-persist-failed",
+  CAMERA_PERSIST_RECOVERED: "camera-persist-recovered",
   CAMERA_STATUS_CHANGED: "camera-status-changed",
   CONTROLLER_LIST_CHANGED: "controller-list-changed",
   CONTROLLER_AXIS_CHANGED: "controller-axis-changed",

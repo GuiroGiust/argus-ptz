@@ -629,7 +629,7 @@ pub fn apply_curve(input: f64, curve: CurveType, bezier: BezierParams) -> f64 {
 
 - Auto-reconnect: tokio interval at 5s for cameras in Error/Disconnected status.
 - Resilient polling: controller disconnect → emit event, clear axes, continue loop. Transport failure → log, reset, mark Error.
-- Config writes: failures logged, retry on next save. Never lose in-memory state.
+- Config writes: failures logged, retry on next save. Never lose in-memory state. A failed camera save keeps the in-memory change, marks the manager dirty, and emits `camera-persist-failed` `{message}`. The next successful save clears dirty and emits `camera-persist-recovered` once.
 - Error boundary in React for render-time crashes.
 - Per-method discovery failures don't cancel others.
 
@@ -797,7 +797,7 @@ pub struct AppState {
 
 - `dispatch_button_action(action: String)` — runs a **Controller Remap** action name (exact `DEFAULT_ACTIONS` string). Shared by HID remap and PTZ panel buttons. For `ObsbotOsc`, maps focus/exposure/WB/reset/presets to WebCam OSC.
 
-**Events (Rust → React, 19 in `events.rs`):** `controller-list-changed`, `controller-disconnected`*, `controller-axis-changed`, `controller-button-pressed`*, `controller-buttons-changed`*, `controller-raw-report`*, `active-profile-changed`, `camera-status-changed`, `camera-added`, `camera-removed`, `camera-updated`, `camera-selected`, `video-error`, `latency-sample`, `device-discovered`, `device-removed`, `discovery-stopped`, `patrol-progress`, `ui-ptz-speed-changed`.
+**Events (Rust → React, 21 in `events.rs`):** `controller-list-changed`, `controller-disconnected`*, `controller-axis-changed`, `controller-button-pressed`*, `controller-buttons-changed`*, `controller-raw-report`*, `active-profile-changed`, `camera-status-changed`, `camera-added`, `camera-removed`, `camera-updated`, `camera-selected`, `camera-persist-failed`, `camera-persist-recovered`, `video-error`, `latency-sample`, `device-discovered`, `device-removed`, `discovery-stopped`, `patrol-progress`, `ui-ptz-speed-changed`.
 
 \* Platform-gated in `events.rs`: `controller-disconnected` is non-Windows; `controller-button-pressed`, `controller-buttons-changed`, and `controller-raw-report` are Windows-only.
 
@@ -809,3 +809,5 @@ pub struct AppState {
 
 **New events detail:**
 - `controller-raw-report` — emitted at ~20Hz per controller. Contains `RawReportPayload` with raw bytes and byte delta info. Used by `ControllerByteMapper` to render the live hex grid.
+- `camera-persist-failed` — `{message}` when `CameraSources.json` could not be written. The in-memory change stands. The UI shows an error toast and keeps the new camera state.
+- `camera-persist-recovered` — emitted once when a later save succeeds after `camera-persist-failed`. No payload.

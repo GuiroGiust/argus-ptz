@@ -191,8 +191,8 @@ fn ptz_command_futures_are_send() {
         crate::commands::ptz_commands::start_ptz_control(app, state)
     });
     prove!(|state: State<'_, AppState>| crate::commands::ptz_commands::stop_ptz_control(state));
-    prove!(|state: State<'_, AppState>, json: String| {
-        crate::commands::ptz_commands::import_cameras(state, json)
+    prove!(|app: AppHandle, state: State<'_, AppState>, json: String| {
+        crate::commands::ptz_commands::import_cameras(app, state, json)
     });
 }
 

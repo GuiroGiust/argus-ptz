@@ -497,8 +497,14 @@ pub async fn start_video(
     let mut camera = camera;
     camera.uvc.device_index = resolved_index;
     camera.uvc.device_name = resolved_name.clone();
-    if let Ok(mut cm) = state.camera_manager.write() {
+    let persist = if let Ok(mut cm) = state.camera_manager.write() {
         let _ = cm.update_camera(camera.clone());
+        Some(cm.persist_report())
+    } else {
+        None
+    };
+    if let Some(report) = persist {
+        crate::commands::camera_commands::emit_persist_report(&app, &report);
     }
 
     // Prefer stable name for conflict checks (index can renumber).

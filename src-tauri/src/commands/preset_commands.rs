@@ -108,15 +108,23 @@ async fn write_preset_offset(
     camera_id: String,
     offset: (f64, f64, f64),
 ) -> CmdResult<()> {
-    let camera = {
+    let (camera, report) = {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        set_offset_only(&mut mgr, &uuid, &camera_id, offset).map_err(AppErrorDto::from)?
+        let camera =
+            set_offset_only(&mut mgr, &uuid, &camera_id, offset).map_err(AppErrorDto::from)?;
+        let report = mgr.persist_report();
+        (camera, report)
     };
 
-    let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
+    crate::commands::camera_commands::emit_camera_mutation(
+        app,
+        crate::events::CAMERA_UPDATED,
+        &camera,
+        &report,
+    );
     Ok(())
 }
 
@@ -244,7 +252,17 @@ pub async fn save_preset_v2(
     preset: CameraPreset,
 ) -> CmdResult<CameraPreset> {
     let (camera, preset) = save_preset_core(&state, &camera_id, preset).await?;
-    let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
+    let report = state
+        .camera_manager
+        .read()
+        .map(|mgr| mgr.persist_report())
+        .unwrap_or(crate::services::PersistReport::Saved);
+    crate::commands::camera_commands::emit_camera_mutation(
+        &app,
+        crate::events::CAMERA_UPDATED,
+        &camera,
+        &report,
+    );
     let _ = app.emit(
         "preset-saved",
         &serde_json::json!({

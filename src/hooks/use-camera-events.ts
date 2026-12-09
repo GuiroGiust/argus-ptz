@@ -1,7 +1,19 @@
 import { useTauriEvent } from "./use-tauri-event";
 import { useCameraStore } from "../stores/camera-store";
+import { useToastStore } from "../stores/toast-store";
 import type { CameraConnectionStatus, CameraSource } from "../lib/constants";
 import { EVENTS } from "../lib/constants";
+
+export const CAMERA_PERSIST_FAILED_TOAST =
+  "Couldn't save camera settings to disk: ";
+export const CAMERA_PERSIST_FAILED_TAIL =
+  ". Your changes are kept and Argus will retry.";
+export const CAMERA_PERSIST_RECOVERED_TOAST = "Argus saved camera settings to disk.";
+
+function persistFailedToast(message: string | undefined): string {
+  const detail = message?.trim() ? message.trim() : "unknown error";
+  return `${CAMERA_PERSIST_FAILED_TOAST}${detail}${CAMERA_PERSIST_FAILED_TAIL}`;
+}
 
 interface CameraStatusPayload {
   id: string;
@@ -46,5 +58,14 @@ export function useCameraEvents() {
   useTauriEvent<string>(EVENTS.CAMERA_REMOVED, (id) => {
     if (!id) return;
     useCameraStore.getState().removeCameraLocal(id);
+  });
+
+  // Spec §8.4: the backend kept the edit. Tell the user the disk write failed.
+  useTauriEvent<{ message?: string }>(EVENTS.CAMERA_PERSIST_FAILED, (payload) => {
+    useToastStore.getState().push(persistFailedToast(payload?.message), "error");
+  });
+
+  useTauriEvent<unknown>(EVENTS.CAMERA_PERSIST_RECOVERED, () => {
+    useToastStore.getState().push(CAMERA_PERSIST_RECOVERED_TOAST, "info");
   });
 }
