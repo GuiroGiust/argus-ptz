@@ -6,20 +6,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use crate::models::{
-    BezierParams, CameraProtocol, CameraSource, ControllerProfile, CurveType, JoystickValues,
-    VendorProfile,
+    BezierParams, CameraConnectionStatus, CameraProtocol, CameraSource, ControllerProfile,
+    CurveType, JoystickValues, VendorProfile,
 };
+use crate::services::camera_manager::CameraManager;
 use crate::services::latency_window::LatencyWindow;
 use crate::state::AppState;
-use crate::transports::{CameraTransport, TransportFactory};
+use crate::transports::{CameraTransport, TransportFactory, TransportResult};
 
 type JoinHandle = tauri::async_runtime::JoinHandle<()>;
 
 const PTZ_LOOP_INTERVAL: Duration = Duration::from_millis(50);
+/// Consecutive failed send ticks before the live control link is treated as dead.
+///
+/// 10 × [`PTZ_LOOP_INTERVAL`] (50 ms) ≈ 0.5 s while the stick is moving. Idle stops
+/// are debounced (0.8 s, then 0.3 s), so a dead link at rest takes longer. Tunable:
+/// the loop and the tests both read this const.
+const PTZ_SEND_FAIL_LIMIT: u32 = 10;
+/// First-failure log window. Same 5 s per camera as [`warn_transport_create_fail`].
+const SEND_FAIL_WARN_INTERVAL: Duration = Duration::from_secs(5);
 /// Log rolling dispatch p50/p95 every N sends (~5 s of continuous driving).
 const DISPATCH_LOG_EVERY: u64 = 100;
 
@@ -373,6 +382,12 @@ async fn stop_and_clear_cached(cached: &mut Option<(Uuid, Box<dyn CameraTranspor
     }
 }
 
+/// Forget a transport whose sends are failing. Do not send a stop: the link is
+/// already dead, and a stop would fail the same way.
+fn drop_dead_transport(cached: &mut Option<(Uuid, Box<dyn CameraTransport>)>) {
+    *cached = None;
+}
+
 /// What the loop should drive on this tick.
 enum TickTarget<'a> {
     /// PTZ input is disarmed (not on Main Cameras, or Remap is open).
@@ -494,6 +509,141 @@ fn warn_transport_create_fail(
     *last_log = Some((camera.id, Instant::now()));
 }
 
+/// What one observed send tick asks the loop to do.
+struct SendFailAction {
+    /// Drop the cached transport, mark the camera Error, emit, and clear its pose.
+    reset: bool,
+    /// Log a warn. At most once per [`SEND_FAIL_WARN_INTERVAL`] per camera.
+    warn: bool,
+}
+
+/// Consecutive send failures for the camera the loop is driving.
+///
+/// Pure: no [`AppHandle`]. A success, or a change of camera, clears the streak.
+/// Hitting [`PTZ_SEND_FAIL_LIMIT`] requests reset once and starts a fresh streak,
+/// so the next failure does not reset again.
+struct SendFailTracker {
+    camera_id: Option<Uuid>,
+    consecutive: u32,
+    last_warn: Option<(Uuid, Instant)>,
+}
+
+impl SendFailTracker {
+    fn new() -> Self {
+        Self {
+            camera_id: None,
+            consecutive: 0,
+            last_warn: None,
+        }
+    }
+
+    /// A new transport is a new link: drop the streak, keep the warn window.
+    fn clear_streak(&mut self) {
+        self.consecutive = 0;
+    }
+
+    /// `failed` is true when any send in the tick returned `Err`.
+    fn observe(&mut self, camera: Uuid, failed: bool, now: Instant) -> SendFailAction {
+        if self.camera_id != Some(camera) {
+            self.camera_id = Some(camera);
+            self.consecutive = 0;
+        }
+        if !failed {
+            self.consecutive = 0;
+            return SendFailAction {
+                reset: false,
+                warn: false,
+            };
+        }
+
+        let warn = self.warn_due(camera, now);
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.consecutive >= PTZ_SEND_FAIL_LIMIT {
+            self.consecutive = 0;
+            return SendFailAction { reset: true, warn };
+        }
+        SendFailAction { reset: false, warn }
+    }
+
+    fn warn_due(&mut self, camera: Uuid, now: Instant) -> bool {
+        let due = self
+            .last_warn
+            .map(|(id, at)| {
+                id != camera || now.saturating_duration_since(at) >= SEND_FAIL_WARN_INTERVAL
+            })
+            .unwrap_or(true);
+        if due {
+            self.last_warn = Some((camera, now));
+        }
+        due
+    }
+}
+
+/// Sends this tick actually performed. A skipped idle tick is not a success
+/// and not a failure: the streak stays where it is.
+enum TickSend {
+    Skipped,
+    Ok,
+    Failed(String),
+}
+
+/// First error among the pan/tilt send and the optional zoom send.
+fn classify_sends(pan_tilt: TransportResult<()>, zoom: Option<TransportResult<()>>) -> TickSend {
+    let mut message = None;
+    if let Err(e) = pan_tilt {
+        message = Some(e.to_string());
+    }
+    if let Some(Err(e)) = zoom {
+        if message.is_none() {
+            message = Some(e.to_string());
+        }
+    }
+    match message {
+        Some(err) => TickSend::Failed(err),
+        None => TickSend::Ok,
+    }
+}
+
+/// Flip a live camera (Connected or Streaming) to Error. Any other status stays:
+/// a user Disconnect must not become Error, and an Error camera is already
+/// being probed, so it needs no second write or event. True when it changed.
+fn mark_error_if_live(mgr: &mut CameraManager, id: &Uuid) -> bool {
+    let live = mgr.get_camera(id).is_some_and(|c| {
+        matches!(
+            c.status,
+            CameraConnectionStatus::Connected | CameraConnectionStatus::Streaming
+        )
+    });
+    if live {
+        mgr.update_camera_status(id, CameraConnectionStatus::Error);
+    }
+    live
+}
+
+/// Spec §8.4: transport failure → mark Error, drop the cached pose, tell the UI.
+/// The 5 s reconnect loop probes cameras already in Error. State is written
+/// before the event; the manager lock is not held across the emit.
+fn mark_control_link_dead(app: &AppHandle, id: Uuid) {
+    let changed = {
+        let state = app.state::<AppState>();
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        mark_error_if_live(&mut mgr, &id)
+    };
+    app.state::<AppState>().clear_last_pose(&id);
+    if changed {
+        let _ = app.emit(
+            crate::events::CAMERA_STATUS_CHANGED,
+            serde_json::json!({
+                "id": id.to_string(),
+                "status": "Error",
+            }),
+        );
+    }
+}
+
 async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
     let mut interval = tokio::time::interval(PTZ_LOOP_INTERVAL);
     let mut cached_transport: Option<(Uuid, Box<dyn CameraTransport>)> = None;
@@ -506,6 +656,7 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
     let mut last_create_fail_log: Option<(Uuid, Instant)> = None;
     let mut was_armed = true;
     let mut dispatch_lat = LatencyWindow::new(200);
+    let mut send_fails = SendFailTracker::new();
 
     tracing::info!("PTZ control loop started");
 
@@ -592,6 +743,7 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
                 if created {
                     // Seed OBSBOT software pose so relative steps continue across recreates.
                     last_create_fail_log = None;
+                    send_fails.clear_streak();
                     if let Some((_, ref transport)) = cached_transport {
                         let state = app_handle.state::<AppState>();
                         state.seed_transport_pose(&camera.id, transport.as_ref());
@@ -685,33 +837,55 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
         }
 
         let moving = pan != 0.0 || tilt != 0.0 || zoom != 0.0;
-        if !moving {
-            let was_moving = last_values.pan != 0.0
-                || last_values.tilt != 0.0
-                || last_values.zoom != 0.0;
+        // Do NOT record pose while idle — would overwrite progress from mouse one-shots
+        // with a stale loop-transport pose (often stuck at 0° for OBSBOT).
+        let tick_send = if !moving {
+            let was_moving =
+                last_values.pan != 0.0 || last_values.tilt != 0.0 || last_values.zoom != 0.0;
             let debounce_ms = if stop_cycle_count == 0 { 800 } else { 300 };
 
             if was_moving || last_stop_request.elapsed() >= Duration::from_millis(debounce_ms) {
-                transport.send_pan_tilt_relative(0.0, 0.0, 0.0).await.ok();
-                if zoom != last_values.zoom {
-                    transport.send_zoom_relative(0.0, 0.0).await.ok();
-                }
+                let pan_tilt = transport.send_pan_tilt_relative(0.0, 0.0, 0.0).await;
+                let zoom_stop = if zoom != last_values.zoom {
+                    Some(transport.send_zoom_relative(0.0, 0.0).await)
+                } else {
+                    None
+                };
                 last_stop_request = Instant::now();
                 stop_cycle_count += 1;
                 record_dispatch(&mut dispatch_lat, tick_start);
+                classify_sends(pan_tilt, zoom_stop)
+            } else {
+                TickSend::Skipped
             }
-            // Do NOT record pose while idle — would overwrite progress from mouse one-shots
-            // with a stale loop-transport pose (often stuck at 0° for OBSBOT).
         } else {
-            transport
-                .send_pan_tilt_relative(pan, tilt, speed)
-                .await
-                .ok();
-            transport.send_zoom_relative(zoom, zoom_speed).await.ok();
+            let pan_tilt = transport.send_pan_tilt_relative(pan, tilt, speed).await;
+            let zoom_send = transport.send_zoom_relative(zoom, zoom_speed).await;
             record_dispatch(&mut dispatch_lat, tick_start);
             stop_cycle_count = 0;
-            let state = app_handle.state::<AppState>();
-            state.record_transport_pose(camera.id, transport.as_ref());
+            let tick_send = classify_sends(pan_tilt, Some(zoom_send));
+            if matches!(tick_send, TickSend::Ok) {
+                let state = app_handle.state::<AppState>();
+                state.record_transport_pose(camera.id, transport.as_ref());
+            }
+            tick_send
+        };
+
+        match tick_send {
+            TickSend::Skipped => {}
+            other => {
+                let failed = matches!(other, TickSend::Failed(_));
+                let action = send_fails.observe(camera.id, failed, Instant::now());
+                if let TickSend::Failed(err) = other {
+                    if action.warn {
+                        tracing::warn!("PTZ send failed for {}: {err}", camera.source_name);
+                    }
+                }
+                if action.reset {
+                    drop_dead_transport(&mut cached_transport);
+                    mark_control_link_dead(&app_handle, camera.id);
+                }
+            }
         }
 
         last_values = JoystickValues {
@@ -1659,5 +1833,153 @@ mod tests {
         assert_eq!(rig.cached.as_ref().map(|(id, _)| *id), Some(a.id));
         assert_one_stop(&rig.counts("cam-a"));
         assert_eq!(rig.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn send_failures_below_limit_do_not_reset() {
+        let mut tracker = SendFailTracker::new();
+        let id = Uuid::new_v4();
+        let now = Instant::now();
+        for n in 1..PTZ_SEND_FAIL_LIMIT {
+            let action = tracker.observe(id, true, now);
+            assert!(!action.reset, "failure {n} is below {PTZ_SEND_FAIL_LIMIT}");
+        }
+    }
+
+    #[test]
+    fn limit_consecutive_failures_requests_reset_once() {
+        let mut tracker = SendFailTracker::new();
+        let id = Uuid::new_v4();
+        let now = Instant::now();
+        let mut resets = 0;
+        for _ in 0..PTZ_SEND_FAIL_LIMIT {
+            if tracker.observe(id, true, now).reset {
+                resets += 1;
+            }
+        }
+        assert_eq!(resets, 1, "the limit crossing requests reset once");
+        assert!(
+            !tracker.observe(id, true, now).reset,
+            "the streak restarts, so the next failure does not reset again"
+        );
+    }
+
+    #[test]
+    fn a_successful_tick_clears_the_failure_count() {
+        let mut tracker = SendFailTracker::new();
+        let id = Uuid::new_v4();
+        let now = Instant::now();
+        for _ in 1..PTZ_SEND_FAIL_LIMIT {
+            assert!(!tracker.observe(id, true, now).reset);
+        }
+        let success = tracker.observe(id, false, now);
+        assert!(!success.reset);
+        assert!(!success.warn);
+        for n in 1..PTZ_SEND_FAIL_LIMIT {
+            assert!(
+                !tracker.observe(id, true, now).reset,
+                "failure {n} after a success is a new streak"
+            );
+        }
+        assert!(tracker.observe(id, true, now).reset);
+    }
+
+    #[test]
+    fn failure_warn_is_rate_limited_per_camera() {
+        let mut tracker = SendFailTracker::new();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let t0 = Instant::now();
+
+        let first = tracker.observe(a, true, t0);
+        assert!(first.warn, "the first failure for a camera is logged");
+        assert!(!first.reset);
+
+        let again = tracker.observe(a, true, t0 + Duration::from_secs(1));
+        assert!(!again.warn, "the same camera stays quiet inside 5 s");
+
+        let later = tracker.observe(a, true, t0 + SEND_FAIL_WARN_INTERVAL);
+        assert!(
+            later.warn,
+            "the same camera logs again once 5 s have passed"
+        );
+
+        let other = tracker.observe(b, true, t0 + SEND_FAIL_WARN_INTERVAL);
+        assert!(other.warn, "a different camera logs immediately");
+    }
+
+    #[tokio::test]
+    async fn reset_clears_cached_transport_so_sync_recreates_it() {
+        let mut rig = SwitchRig::new();
+        let camera = SwitchRig::camera("cam-a", CameraProtocol::ViscaSerial);
+
+        let created = rig.apply(TickTarget::Camera(&camera)).await;
+        assert!(matches!(created, CacheSync::Ready { created: true }));
+        rig.move_cached().await;
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.counts("cam-a").moves.load(Ordering::SeqCst), 1);
+
+        let mut tracker = SendFailTracker::new();
+        let now = Instant::now();
+        let mut reset = false;
+        for _ in 0..PTZ_SEND_FAIL_LIMIT {
+            reset = tracker.observe(camera.id, true, now).reset;
+        }
+        assert!(reset, "the limit asks the loop to drop the dead transport");
+
+        drop_dead_transport(&mut rig.cached);
+        assert!(rig.cached.is_none());
+        assert_no_stop(&rig.counts("cam-a"));
+
+        let recreated = rig.apply(TickTarget::Camera(&camera)).await;
+        assert!(matches!(recreated, CacheSync::Ready { created: true }));
+        assert_eq!(rig.cached.as_ref().map(|(id, _)| *id), Some(camera.id));
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 2);
+        assert_no_stop(&rig.counts("cam-a"));
+    }
+
+    #[test]
+    fn a_new_transport_clears_the_failure_streak() {
+        let mut tracker = SendFailTracker::new();
+        let id = Uuid::new_v4();
+        let now = Instant::now();
+        for _ in 1..PTZ_SEND_FAIL_LIMIT {
+            assert!(!tracker.observe(id, true, now).reset);
+        }
+        tracker.clear_streak();
+        for n in 1..PTZ_SEND_FAIL_LIMIT {
+            assert!(
+                !tracker.observe(id, true, now).reset,
+                "failure {n} on the new transport is a new streak"
+            );
+        }
+        assert!(tracker.observe(id, true, now).reset);
+    }
+
+    #[test]
+    fn dead_link_marks_only_live_cameras_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+        let camera = SwitchRig::camera("cam-a", CameraProtocol::ViscaSerial);
+        let id = camera.id;
+        mgr.add_camera(camera).unwrap();
+
+        for (before, changed) in [
+            (CameraConnectionStatus::Connected, true),
+            (CameraConnectionStatus::Streaming, true),
+            (CameraConnectionStatus::Disconnected, false),
+            (CameraConnectionStatus::Error, false),
+        ] {
+            mgr.update_camera_status(&id, before.clone());
+            assert_eq!(mark_error_if_live(&mut mgr, &id), changed, "{before:?}");
+            let after = mgr.get_camera(&id).unwrap().status.clone();
+            let want = if changed {
+                CameraConnectionStatus::Error
+            } else {
+                before
+            };
+            assert_eq!(format!("{after:?}"), format!("{want:?}"));
+        }
+        assert!(!mark_error_if_live(&mut mgr, &Uuid::new_v4()));
     }
 }
