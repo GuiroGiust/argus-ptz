@@ -746,8 +746,8 @@ export function ControllerRemapDialog() {
 
       <div
         className={[
-          "relative z-10 bg-surface-primary border border-border shadow-2xl flex flex-col overflow-hidden min-h-0 min-w-0 max-h-screen max-w-full rounded-xl",
-          showByteMapper || showWizard ? "w-max" : "w-[820px]",
+          "relative z-10 bg-surface-primary border border-border shadow-2xl flex flex-col overflow-hidden min-h-0 min-w-0 max-w-full rounded-xl",
+          showByteMapper || showWizard ? "w-max max-h-[calc(100vh-1rem)]" : "w-[820px] max-h-[85vh]",
         ].join(" ")}
         onClick={(e) => e.stopPropagation()}
       >

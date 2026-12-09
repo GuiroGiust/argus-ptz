@@ -193,7 +193,7 @@ function WizardChrome({ children }: { children: ReactNode }) {
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center overflow-hidden px-2">
       <div className="fixed inset-0 bg-black/50" />
-      <div className="relative z-10 bg-surface-primary border border-border shadow-2xl flex flex-col overflow-hidden min-h-0 min-w-0 max-h-screen max-w-full rounded-xl w-max">
+      <div className="relative z-10 bg-surface-primary border border-border shadow-2xl flex flex-col overflow-hidden min-h-0 min-w-0 max-h-[calc(100vh-1rem)] max-w-full rounded-xl w-max">
         <div className="flex items-center justify-between px-4 py-3 border-b border-border shrink-0">
           <h2 className="text-base font-semibold text-content-primary">Setup</h2>
           <button type="button" className="rounded-md px-3 py-1.5 text-xs font-medium bg-surface-secondary text-content-secondary border border-border">
