@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../../lib/error-message";
 import { useControllerStore } from "../../stores/controller-store";
 import type { WizardAxisMapping, WizardDpadMapping, WizardButtonMapping, VendorProfile, ControllerInfo } from "../../lib/constants";
+import { WizardStepFrame } from "./wizard-step-frame";
 
 interface WizardStepReviewProps {
   controllerId: string;
@@ -163,7 +164,47 @@ export function WizardStepReview({
   const totalMapped = mappedAxes.length + (mappedDpad ? 1 : 0) + mappedButtons.length;
 
   return (
-    <div className="space-y-6">
+    <WizardStepFrame
+      footer={
+        <div className="space-y-6">
+          {nameConflicts.length > 0 ? (
+            <div className="text-xs text-red-400 text-center space-y-1">
+              {nameConflicts.map((conflict) => (
+                <p key={conflict.name}>{formatNameConflict(conflict)}</p>
+              ))}
+            </div>
+          ) : saveError ? (
+            <p className="text-xs text-red-400 text-center">{saveError}</p>
+          ) : null}
+          <div className="flex justify-center gap-3 flex-wrap">
+            <button
+              type="button"
+              onClick={onBack}
+              disabled={saving}
+              className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors disabled:opacity-40"
+            >
+              Back
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSave(true)}
+              disabled={saving || nameConflicts.length > 0}
+              className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors disabled:opacity-40"
+            >
+              Edit in Byte Mapper
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSave(false)}
+              disabled={saving || nameConflicts.length > 0}
+              className="rounded-md px-6 py-2 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all disabled:opacity-40"
+            >
+              {saving ? "Saving..." : "Save & Close"}
+            </button>
+          </div>
+        </div>
+      }
+    >
       <div className="text-center space-y-2">
         <p className="text-sm text-content-primary">Review & Save</p>
         <p className="text-xs text-content-secondary">
@@ -250,43 +291,6 @@ export function WizardStepReview({
           {totalMapped} total mapping{totalMapped !== 1 ? "s" : ""}
         </div>
       </div>
-
-      {nameConflicts.length > 0 ? (
-        <div className="text-xs text-red-400 text-center space-y-1">
-          {nameConflicts.map((conflict) => (
-            <p key={conflict.name}>{formatNameConflict(conflict)}</p>
-          ))}
-        </div>
-      ) : saveError ? (
-        <p className="text-xs text-red-400 text-center">{saveError}</p>
-      ) : null}
-
-      <div className="flex justify-center gap-3">
-        <button
-          type="button"
-          onClick={onBack}
-          disabled={saving}
-          className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors disabled:opacity-40"
-        >
-          Back
-        </button>
-        <button
-          type="button"
-          onClick={() => handleSave(true)}
-          disabled={saving || nameConflicts.length > 0}
-          className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors disabled:opacity-40"
-        >
-          Edit in Byte Mapper
-        </button>
-        <button
-          type="button"
-          onClick={() => handleSave(false)}
-          disabled={saving || nameConflicts.length > 0}
-          className="rounded-md px-6 py-2 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all disabled:opacity-40"
-        >
-          {saving ? "Saving..." : "Save & Close"}
-        </button>
-      </div>
-    </div>
+    </WizardStepFrame>
   );
 }

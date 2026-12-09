@@ -91,7 +91,7 @@ export function OverviewTable({ namedAxes, namedBits, bytes, deltas, onRemove, o
   }
 
   return (
-    <div className="bg-surface-secondary rounded-lg border border-border overflow-hidden">
+    <div className="bg-surface-secondary rounded-lg border border-border overflow-x-auto">
       <table className="w-full text-xs">
         <thead>
           <tr className="bg-surface-secondary text-content-secondary uppercase tracking-wider">

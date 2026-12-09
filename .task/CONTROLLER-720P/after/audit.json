@@ -1,0 +1,290 @@
+[
+  {
+    "screen": "remap-collapsed",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-open",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-load",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "byte-map",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "byte-map-popover",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle-live",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis-verify",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad-verify",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button-confirm",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-review",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "popover-low",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "popover-corner",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-collapsed",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-open",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-load",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "byte-map",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "byte-map-popover",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle-live",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis-verify",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad-verify",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button-confirm",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-review",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "popover-low",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "popover-corner",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-collapsed",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-open",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-load",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "byte-map",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "byte-map-popover",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle-live",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis-verify",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad-verify",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button-confirm",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-review",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "popover-low",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "popover-corner",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  }
+]

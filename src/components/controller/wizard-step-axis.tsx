@@ -3,6 +3,7 @@ import { useControllerRawReport } from "../../hooks/use-controller-raw-report";
 import { HAT_NAMES } from "../../lib/constants";
 import { findAxisByRange } from "../../lib/detection-utils";
 import type { RawReportPayload, WizardAxisMapping } from "../../lib/constants";
+import { WizardStepFrame } from "./wizard-step-frame";
 
 const COMMON_AXIS_NAMES = [
   "left_x", "left_y", "right_x", "right_y",
@@ -156,8 +157,50 @@ export function WizardStepAxis({
   const displayVal = inverted ? maxVal - liveValue : liveValue;
   const barPct = Math.min(100, (displayVal / maxVal) * 100);
 
+  const actionRow = "flex justify-center gap-3";
+  const quietButton = "rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors";
+
   return (
-    <div className="space-y-6">
+    <WizardStepFrame
+      footer={
+        mode === "sampling" ? undefined : (
+          <div className={actionRow}>
+            <button type="button" onClick={handleBackInternal} className={quietButton}>
+              Back
+            </button>
+            <button
+              type="button"
+              onClick={onSkip}
+              className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary/60 border border-border hover:bg-surface-tertiary transition-colors"
+            >
+              Skip
+            </button>
+            {mode === "idle" ? (
+              <button
+                type="button"
+                onClick={startDetection}
+                className="rounded-md px-6 py-2 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
+              >
+                Start Detection
+              </button>
+            ) : (
+              <>
+                <button type="button" onClick={startDetection} className={quietButton}>
+                  Redetect
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirm}
+                  className="rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
+                >
+                  Confirm
+                </button>
+              </>
+            )}
+          </div>
+        )
+      }
+    >
       <div className="text-center space-y-2">
         <p className="text-sm text-content-primary">
           Axis {axisIndex + 1} of {totalAxes}: <span className="text-accent font-mono font-semibold">{suggestedName}</span>
@@ -171,32 +214,6 @@ export function WizardStepAxis({
           {mode === "verifying" && `Move ${suggestedName} to verify`}
         </p>
       </div>
-
-      {mode === "idle" && (
-        <div className="flex justify-center gap-3">
-          <button
-            type="button"
-            onClick={handleBackInternal}
-            className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-          >
-            Back
-          </button>
-          <button
-            type="button"
-            onClick={onSkip}
-            className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary/60 border border-border hover:bg-surface-tertiary transition-colors"
-          >
-            Skip
-          </button>
-          <button
-            type="button"
-            onClick={startDetection}
-            className="rounded-md px-6 py-2 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
-          >
-            Start Detection
-          </button>
-        </div>
-      )}
 
       {mode === "sampling" && (
         <div className="space-y-2">
@@ -293,38 +310,8 @@ export function WizardStepAxis({
             </button>
           </div>
 
-          <div className="flex justify-center gap-3">
-            <button
-              type="button"
-              onClick={handleBackInternal}
-              className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-            >
-              Back
-            </button>
-            <button
-              type="button"
-              onClick={onSkip}
-              className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary/60 border border-border hover:bg-surface-tertiary transition-colors"
-            >
-              Skip
-            </button>
-            <button
-              type="button"
-              onClick={startDetection}
-              className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-            >
-              Redetect
-            </button>
-            <button
-              type="button"
-              onClick={handleConfirm}
-              className="rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
-            >
-              Confirm
-            </button>
-          </div>
         </>
       )}
-    </div>
+    </WizardStepFrame>
   );
 }

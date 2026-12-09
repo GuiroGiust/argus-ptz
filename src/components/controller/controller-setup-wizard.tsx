@@ -297,10 +297,10 @@ export function ControllerSetupWizard({ controllerId, onComplete, onBack, existi
   }
 
   return (
-    <div className="flex flex-col h-full">
-      <div className="flex items-center gap-2 px-4 py-3 border-b border-border shrink-0">
+    <div className="flex flex-col min-h-0">
+      <div className="flex items-center gap-2 px-4 py-3 border-b border-border shrink-0 overflow-x-auto">
         {STEP_ORDER.map((step, i) => (
-          <div key={step} className="flex items-center gap-1">
+          <div key={step} className="flex items-center gap-1 shrink-0">
             <span
               className={[
                 "text-xs font-medium",
@@ -332,7 +332,7 @@ export function ControllerSetupWizard({ controllerId, onComplete, onBack, existi
         ))}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-6">
+      <div className="min-h-0 flex flex-col">
         {currentStep === "idle" && (
           <WizardStepIdle
             controllerId={controllerId}

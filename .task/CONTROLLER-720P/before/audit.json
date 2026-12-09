@@ -1,0 +1,656 @@
+[
+  {
+    "screen": "remap-collapsed",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-open",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-load",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "byte-map",
+    "viewport": "1264x681",
+    "unreachable": [
+      {
+        "label": "button \"Back\"",
+        "top": -110,
+        "left": 1144,
+        "bottom": -80,
+        "right": 1197
+      },
+      {
+        "label": "button \"Close dialog\"",
+        "top": -111,
+        "left": 1205,
+        "bottom": -79,
+        "right": 1237
+      },
+      {
+        "label": "input",
+        "top": -13,
+        "left": 676,
+        "bottom": 21,
+        "right": 994
+      },
+      {
+        "label": "button \"Leave sticks and triggers released, then capture idle rest for speed axes\"",
+        "top": -17,
+        "left": 1010,
+        "bottom": 21,
+        "right": 1125
+      },
+      {
+        "label": "button \"Save\"",
+        "top": -15,
+        "left": 1141,
+        "bottom": 21,
+        "right": 1220
+      },
+      {
+        "label": "input \"Invert button state\"",
+        "top": 675,
+        "left": 1170,
+        "bottom": 688,
+        "right": 1183
+      },
+      {
+        "label": "button \"Remove mapping\"",
+        "top": 674,
+        "left": 1208,
+        "bottom": 688,
+        "right": 1222
+      },
+      {
+        "label": "input \"Invert button state\"",
+        "top": 712,
+        "left": 1170,
+        "bottom": 725,
+        "right": 1183
+      },
+      {
+        "label": "button \"Remove mapping\"",
+        "top": 711,
+        "left": 1208,
+        "bottom": 725,
+        "right": 1222
+      },
+      {
+        "label": "input \"Invert button state\"",
+        "top": 749,
+        "left": 1170,
+        "bottom": 762,
+        "right": 1183
+      },
+      {
+        "label": "button \"Remove mapping\"",
+        "top": 748,
+        "left": 1208,
+        "bottom": 762,
+        "right": 1222
+      }
+    ],
+    "errors": []
+  },
+  {
+    "screen": "byte-map-popover",
+    "viewport": "1264x681",
+    "unreachable": [
+      {
+        "label": "button \"Back\"",
+        "top": -110,
+        "left": 1144,
+        "bottom": -80,
+        "right": 1197
+      },
+      {
+        "label": "button \"Close dialog\"",
+        "top": -111,
+        "left": 1205,
+        "bottom": -79,
+        "right": 1237
+      },
+      {
+        "label": "input",
+        "top": -13,
+        "left": 676,
+        "bottom": 21,
+        "right": 994
+      },
+      {
+        "label": "button \"Leave sticks and triggers released, then capture idle rest for speed axes\"",
+        "top": -17,
+        "left": 1010,
+        "bottom": 21,
+        "right": 1125
+      },
+      {
+        "label": "button \"Save\"",
+        "top": -15,
+        "left": 1141,
+        "bottom": 21,
+        "right": 1220
+      },
+      {
+        "label": "input \"Invert button state\"",
+        "top": 675,
+        "left": 1170,
+        "bottom": 688,
+        "right": 1183
+      },
+      {
+        "label": "button \"Remove mapping\"",
+        "top": 674,
+        "left": 1208,
+        "bottom": 688,
+        "right": 1222
+      },
+      {
+        "label": "input \"Invert button state\"",
+        "top": 712,
+        "left": 1170,
+        "bottom": 725,
+        "right": 1183
+      },
+      {
+        "label": "button \"Remove mapping\"",
+        "top": 711,
+        "left": 1208,
+        "bottom": 725,
+        "right": 1222
+      },
+      {
+        "label": "input \"Invert button state\"",
+        "top": 749,
+        "left": 1170,
+        "bottom": 762,
+        "right": 1183
+      },
+      {
+        "label": "button \"Remove mapping\"",
+        "top": 748,
+        "left": 1208,
+        "bottom": 762,
+        "right": 1222
+      }
+    ],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle-live",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis-verify",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad-verify",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button-confirm",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-review",
+    "viewport": "1264x681",
+    "unreachable": [
+      {
+        "label": "button \"Back\"",
+        "top": -180,
+        "left": 922,
+        "bottom": -150,
+        "right": 974
+      },
+      {
+        "label": "button \"Back\"",
+        "top": 814,
+        "left": 460,
+        "bottom": 850,
+        "right": 520
+      },
+      {
+        "label": "button \"Edit in Byte Mapper\"",
+        "top": 814,
+        "left": 532,
+        "bottom": 850,
+        "right": 677
+      },
+      {
+        "label": "button \"Save & Close\"",
+        "top": 814,
+        "left": 689,
+        "bottom": 850,
+        "right": 820
+      }
+    ],
+    "errors": []
+  },
+  {
+    "screen": "popover-low",
+    "viewport": "1264x681",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "popover-corner",
+    "viewport": "1264x681",
+    "unreachable": [
+      {
+        "label": "button \"Save\"",
+        "top": 691,
+        "left": 1011,
+        "bottom": 719,
+        "right": 1119
+      },
+      {
+        "label": "button \"Cancel\"",
+        "top": 690,
+        "left": 1127,
+        "bottom": 720,
+        "right": 1237
+      },
+      {
+        "label": "div \"Byte 0x07 · bit 0 = 0 · nibble 0x2Observed range: [0, 7]Encoding:HatBitfieldOffs\"",
+        "top": 257,
+        "left": 994,
+        "bottom": 737,
+        "right": 1254
+      }
+    ],
+    "errors": []
+  },
+  {
+    "screen": "remap-collapsed",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-open",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-load",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "byte-map",
+    "viewport": "1280x720",
+    "unreachable": [
+      {
+        "label": "button \"Back\"",
+        "top": -90,
+        "left": 1152,
+        "bottom": -60,
+        "right": 1205
+      },
+      {
+        "label": "button \"Close dialog\"",
+        "top": -91,
+        "left": 1213,
+        "bottom": -59,
+        "right": 1245
+      },
+      {
+        "label": "input \"Invert button state\"",
+        "top": 731,
+        "left": 1178,
+        "bottom": 744,
+        "right": 1191
+      },
+      {
+        "label": "button \"Remove mapping\"",
+        "top": 731,
+        "left": 1216,
+        "bottom": 745,
+        "right": 1230
+      },
+      {
+        "label": "input \"Invert button state\"",
+        "top": 768,
+        "left": 1178,
+        "bottom": 781,
+        "right": 1191
+      },
+      {
+        "label": "button \"Remove mapping\"",
+        "top": 768,
+        "left": 1216,
+        "bottom": 782,
+        "right": 1230
+      }
+    ],
+    "errors": []
+  },
+  {
+    "screen": "byte-map-popover",
+    "viewport": "1280x720",
+    "unreachable": [
+      {
+        "label": "button \"Back\"",
+        "top": -90,
+        "left": 1152,
+        "bottom": -60,
+        "right": 1205
+      },
+      {
+        "label": "button \"Close dialog\"",
+        "top": -91,
+        "left": 1213,
+        "bottom": -59,
+        "right": 1245
+      },
+      {
+        "label": "input \"Invert button state\"",
+        "top": 731,
+        "left": 1178,
+        "bottom": 744,
+        "right": 1191
+      },
+      {
+        "label": "button \"Remove mapping\"",
+        "top": 731,
+        "left": 1216,
+        "bottom": 745,
+        "right": 1230
+      },
+      {
+        "label": "input \"Invert button state\"",
+        "top": 768,
+        "left": 1178,
+        "bottom": 781,
+        "right": 1191
+      },
+      {
+        "label": "button \"Remove mapping\"",
+        "top": 768,
+        "left": 1216,
+        "bottom": 782,
+        "right": 1230
+      }
+    ],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle-live",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis-verify",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad-verify",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button-confirm",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-review",
+    "viewport": "1280x720",
+    "unreachable": [
+      {
+        "label": "button \"Back\"",
+        "top": -161,
+        "left": 930,
+        "bottom": -131,
+        "right": 982
+      },
+      {
+        "label": "button \"Back\"",
+        "top": 833,
+        "left": 468,
+        "bottom": 869,
+        "right": 528
+      },
+      {
+        "label": "button \"Edit in Byte Mapper\"",
+        "top": 833,
+        "left": 540,
+        "bottom": 869,
+        "right": 685
+      },
+      {
+        "label": "button \"Save & Close\"",
+        "top": 833,
+        "left": 697,
+        "bottom": 869,
+        "right": 828
+      }
+    ],
+    "errors": []
+  },
+  {
+    "screen": "popover-low",
+    "viewport": "1280x720",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "popover-corner",
+    "viewport": "1280x720",
+    "unreachable": [
+      {
+        "label": "button \"Save\"",
+        "top": 730,
+        "left": 1027,
+        "bottom": 758,
+        "right": 1135
+      },
+      {
+        "label": "button \"Cancel\"",
+        "top": 729,
+        "left": 1143,
+        "bottom": 759,
+        "right": 1253
+      },
+      {
+        "label": "div \"Byte 0x07 · bit 0 = 0 · nibble 0x2Observed range: [0, 7]Encoding:HatBitfieldOffs\"",
+        "top": 296,
+        "left": 1010,
+        "bottom": 776,
+        "right": 1270
+      }
+    ],
+    "errors": []
+  },
+  {
+    "screen": "remap-collapsed",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-open",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "remap-load",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "byte-map",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "byte-map-popover",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle-live",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-idle",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-axis-verify",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-dpad-verify",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-button-confirm",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "wizard-review",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "popover-low",
+    "viewport": "1920x1080",
+    "unreachable": [],
+    "errors": []
+  },
+  {
+    "screen": "popover-corner",
+    "viewport": "1920x1080",
+    "unreachable": [
+      {
+        "label": "button \"Save\"",
+        "top": 1090,
+        "left": 1667,
+        "bottom": 1118,
+        "right": 1775
+      },
+      {
+        "label": "button \"Cancel\"",
+        "top": 1089,
+        "left": 1783,
+        "bottom": 1119,
+        "right": 1893
+      },
+      {
+        "label": "div \"Byte 0x07 · bit 0 = 0 · nibble 0x2Observed range: [0, 7]Encoding:HatBitfieldOffs\"",
+        "top": 656,
+        "left": 1650,
+        "bottom": 1136,
+        "right": 1910
+      }
+    ],
+    "errors": []
+  }
+]

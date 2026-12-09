@@ -652,9 +652,9 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
   }
 
   return (
-    <div className="flex gap-4 h-full">
+    <div className="flex gap-4 min-h-0 min-w-0 max-w-full">
       {/* Left pane: full raw bytes grid (perf: backend noise-mask + rAF; full table is fine) */}
-      <div className="w-[600px] shrink-0 overflow-auto space-y-3">
+      <div className="w-[600px] max-w-full shrink min-w-0 min-h-0 overflow-auto space-y-3">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-sm font-semibold text-content-primary">HID Byte Mapper</h3>
           <div className="text-xs text-content-secondary/60 font-mono shrink-0">
@@ -691,9 +691,9 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
       </div>
 
       {/* Right pane: save + overview — scrollable independently */}
-      <div className="flex-1 flex flex-col h-full min-h-0">
+      <div className="flex-auto min-w-0 min-h-0 flex flex-col overflow-hidden">
         {/* Save section — always visible */}
-        <div className="shrink-0 bg-surface-secondary rounded-lg border border-border p-4 mb-4">
+        <div data-dialog-footer className="shrink-0 bg-surface-secondary rounded-lg border border-border p-4 mb-4">
           <div className="flex items-end gap-4 flex-wrap">
             <div className="flex-1 min-w-[10rem]">
               <label className="block text-xs text-content-secondary mb-1">Profile Name</label>
@@ -747,7 +747,7 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
         </div>
 
         {/* Overview table — scrollable when entries overflow */}
-        <div className="flex-1 overflow-y-auto min-h-0">
+        <div data-dialog-body className="min-h-0 overflow-auto">
           <OverviewTable
             namedAxes={namedAxes as Record<number, { name: string; logicalMin: number; logicalMax: number; mappingType: MappingType; inverted: boolean; bitIndex?: number; bitSize?: number; encoding?: DpadEncoding; directionBits?: Record<string, number> }>}
             namedBits={namedBits as Record<string, { name: string; inverted: boolean }>}

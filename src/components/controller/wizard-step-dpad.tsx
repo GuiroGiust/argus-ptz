@@ -3,6 +3,7 @@ import { useControllerRawReport } from "../../hooks/use-controller-raw-report";
 import { findDpadByNibbleVariation } from "../../lib/detection-utils";
 import type { RawReportPayload, WizardDpadMapping } from "../../lib/constants";
 import { DpadArrows } from "./dpad-arrows";
+import { WizardStepFrame } from "./wizard-step-frame";
 
 interface DpadInfo {
   byteOffset: number;
@@ -152,8 +153,56 @@ export function WizardStepDpad({
     onBack();
   }
 
+  const quietButton = "rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors";
+
   return (
-    <div className="space-y-6">
+    <WizardStepFrame
+      footer={
+        mode === "sampling" ? (
+          statusText ? <p className="text-xs text-content-secondary/60 text-center">{statusText}</p> : undefined
+        ) : (
+          <div className="space-y-6">
+            <div className="flex justify-center gap-3">
+              <button type="button" onClick={handleBackInternal} className={quietButton}>
+                Back
+              </button>
+              <button
+                type="button"
+                onClick={onSkip}
+                className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary/60 border border-border hover:bg-surface-tertiary transition-colors"
+              >
+                Skip
+              </button>
+              {mode === "idle" ? (
+                <button
+                  type="button"
+                  onClick={startDetection}
+                  className="rounded-md px-6 py-2 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
+                >
+                  Start Detection
+                </button>
+              ) : (
+                <>
+                  <button type="button" onClick={startDetection} className={quietButton}>
+                    Redetect
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirm}
+                    className="rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
+                  >
+                    Confirm
+                  </button>
+                </>
+              )}
+            </div>
+            {statusText && (
+              <p className="text-xs text-content-secondary/60 text-center">{statusText}</p>
+            )}
+          </div>
+        )
+      }
+    >
       <div className="text-center space-y-2">
         <p className="text-sm text-content-primary">
           D-pad: <span className="text-accent font-mono font-semibold">{name || "dpad"}</span>
@@ -164,32 +213,6 @@ export function WizardStepDpad({
           {mode === "verifying" && "D-pad detected — move the d-pad to verify below."}
         </p>
       </div>
-
-      {mode === "idle" && (
-        <div className="flex justify-center gap-3">
-          <button
-            type="button"
-            onClick={handleBackInternal}
-            className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-          >
-            Back
-          </button>
-          <button
-            type="button"
-            onClick={onSkip}
-            className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary/60 border border-border hover:bg-surface-tertiary transition-colors"
-          >
-            Skip
-          </button>
-          <button
-            type="button"
-            onClick={startDetection}
-            className="rounded-md px-6 py-2 text-sm font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
-          >
-            Start Detection
-          </button>
-        </div>
-      )}
 
       {mode === "sampling" && (
         <div className="space-y-2">
@@ -268,42 +291,8 @@ export function WizardStepDpad({
             <span className="text-[10px] text-content-secondary/50">logical_min (default: {defaultLo})</span>
           </div>
 
-          <div className="flex justify-center gap-3">
-            <button
-              type="button"
-              onClick={handleBackInternal}
-              className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-            >
-              Back
-            </button>
-            <button
-              type="button"
-              onClick={onSkip}
-              className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary/60 border border-border hover:bg-surface-tertiary transition-colors"
-            >
-              Skip
-            </button>
-            <button
-              type="button"
-              onClick={startDetection}
-              className="rounded-md px-4 py-2 text-xs font-medium bg-surface-secondary text-content-primary border border-border hover:bg-surface-tertiary transition-colors"
-            >
-              Redetect
-            </button>
-            <button
-              type="button"
-              onClick={handleConfirm}
-              className="rounded-md px-4 py-2 text-xs font-medium bg-accent text-white hover:brightness-110 active:brightness-90 transition-all"
-            >
-              Confirm
-            </button>
-          </div>
         </>
       )}
-
-      {statusText && (
-        <p className="text-xs text-content-secondary/60 text-center">{statusText}</p>
-      )}
-    </div>
+    </WizardStepFrame>
   );
 }

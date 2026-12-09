@@ -1,6 +1,7 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useLayoutEffect } from "react";
 import { HAT_NAMES } from "../../lib/constants";
 import type { MappingType, DpadEncoding } from "../../lib/constants";
+import { clampPopoverPosition } from "./popover-clamp";
 
 interface ByteCellPopoverProps {
   offset: number;
@@ -87,25 +88,37 @@ export function ByteCellPopover({
 
   const [position, setPosition] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
 
-  useEffect(() => {
-    if (anchorRef) {
-      const rect = anchorRef.getBoundingClientRect();
-      let left = rect.left;
-      let top = rect.bottom + 4;
-      if (left + 260 > window.innerWidth) {
-        left = window.innerWidth - 270;
-      }
-      if (top + 400 > window.innerHeight) {
-        top = rect.top - 380;
-      }
-      setPosition({ top, left });
+  useLayoutEffect(() => {
+    const el = popoverRef.current;
+    if (!anchorRef || !el) return;
+
+    function place() {
+      const node = popoverRef.current;
+      if (!anchorRef || !node) return;
+      const anchor = anchorRef.getBoundingClientRect();
+      const box = node.getBoundingClientRect();
+      const next = clampPopoverPosition(
+        anchor,
+        { width: box.width || 260, height: box.height || 0 },
+        { width: window.innerWidth, height: window.innerHeight },
+      );
+      setPosition((prev) => (prev.top === next.top && prev.left === next.left ? prev : next));
     }
-  }, [anchorRef]);
+
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(el);
+    window.addEventListener("resize", place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+    };
+  }, [anchorRef, mappingType, encoding, showSuggestions, isBit, bitSize, name]);
 
   return (
     <div
       ref={popoverRef}
-      className="fixed z-[200] bg-surface-primary border border-border rounded-xl shadow-2xl p-4 w-[260px]"
+      className="fixed z-[200] bg-surface-primary border border-border rounded-xl shadow-2xl p-4 w-[260px] max-w-[calc(100vw-1rem)] max-h-[calc(100vh-1rem)] overflow-y-auto"
       style={{ top: position.top, left: position.left }}
       onKeyDown={handleKeyDown}
     >
