@@ -86,4 +86,43 @@ describe("pop-out button", () => {
 
     expect(h.invoke).not.toHaveBeenCalled();
   });
+
+  it("opens one window for a double click and allows another click once it settles", async () => {
+    useCameraStore.setState({ activeCameraId: "cam-1" });
+    let release: () => void = () => {};
+    h.invoke.mockImplementation(
+      () => new Promise<undefined>((resolve) => { release = () => resolve(undefined); }),
+    );
+    render(<TitleBar />);
+
+    await act(async () => {
+      fireEvent.click(popoutButton());
+      fireEvent.click(popoutButton());
+    });
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      release();
+    });
+    await act(async () => {
+      fireEvent.click(popoutButton());
+    });
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows a retry after a rejected open", async () => {
+    useCameraStore.setState({ activeCameraId: "cam-1" });
+    h.invoke.mockRejectedValueOnce(new Error("boom")).mockResolvedValue(undefined);
+    render(<TitleBar />);
+
+    await act(async () => {
+      fireEvent.click(popoutButton());
+    });
+    await act(async () => {
+      fireEvent.click(popoutButton());
+    });
+
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+    expect(useToastStore.getState().toasts).toHaveLength(1);
+  });
 });

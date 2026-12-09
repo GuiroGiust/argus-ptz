@@ -21,14 +21,15 @@ const h = vi.hoisted(() => {
 vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: h.listen }));
 vi.mock("../camera/camera-feed", () => ({
-  CameraFeed: (props: { cameraId: string; lowResPreview?: boolean }) => (
-    <div data-testid="camera-feed" data-low={String(props.lowResPreview)}>
+  CameraFeed: (props: { cameraId: string; status: string; lowResPreview?: boolean }) => (
+    <div data-testid="camera-feed" data-low={String(props.lowResPreview)} data-status={props.status}>
       {props.cameraId}
     </div>
   ),
 }));
 
 import { PopoutApp } from "./popout-app";
+import { useUiStore } from "../../stores/ui-store";
 
 function camera(id: string, active: boolean): CameraSource {
   return {
@@ -106,5 +107,41 @@ describe("PopoutApp", () => {
     render(<PopoutApp />);
     expect(await screen.findByText("No active camera")).toBeTruthy();
     expect(screen.queryByTestId("camera-feed")).toBeNull();
+  });
+
+  it("keeps the live status when camera-updated echoes a stale one", async () => {
+    h.invoke.mockResolvedValue([camera("cam-1", true)]);
+    render(<PopoutApp />);
+    expect(await screen.findByTestId("camera-feed")).toBeTruthy();
+
+    await emit("camera-status-changed", { id: "cam-1", status: "Error" });
+    await emit("camera-updated", { ...camera("cam-1", true), status: "Disconnected" });
+
+    expect(screen.getByTestId("camera-feed").getAttribute("data-status")).toBe("Error");
+  });
+
+  it("falls back to No active camera when the active camera is removed", async () => {
+    h.invoke.mockResolvedValue([camera("cam-1", true)]);
+    render(<PopoutApp />);
+    expect(await screen.findByTestId("camera-feed")).toBeTruthy();
+
+    await emit("camera-removed", "cam-1");
+
+    expect(screen.queryByTestId("camera-feed")).toBeNull();
+    expect(screen.getByText("No active camera")).toBeTruthy();
+  });
+
+  it("hydrates the saved ui store and stops listening on unmount", async () => {
+    const rehydrate = vi.spyOn(useUiStore.persist, "rehydrate");
+    h.invoke.mockResolvedValue([camera("cam-1", true)]);
+    const { unmount } = render(<PopoutApp />);
+    expect(await screen.findByTestId("camera-feed")).toBeTruthy();
+    expect(rehydrate).toHaveBeenCalledTimes(1);
+    expect([...h.handlers.values()].some((set) => set.size > 0)).toBe(true);
+
+    unmount();
+
+    expect([...h.handlers.values()].every((set) => set.size === 0)).toBe(true);
+    rehydrate.mockRestore();
   });
 });

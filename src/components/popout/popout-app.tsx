@@ -5,17 +5,19 @@ import { ToastContainer } from "../ui/toast-container";
 import { useTauriEvent } from "../../hooks/use-tauri-event";
 import { COMMANDS, EVENTS, type CameraConnectionStatus, type CameraSource } from "../../lib/constants";
 import { useThemeSync } from "../../styles/theme";
+import { useUiStore } from "../../stores/ui-store";
 
 interface CameraStatusPayload {
   id: string;
   status: CameraConnectionStatus;
 }
 
+/** Status is owned by camera-status-changed / video-error; a camera-updated echo keeps the one we have. */
 function upsert(list: CameraSource[], source: CameraSource): CameraSource[] {
   const index = list.findIndex((camera) => camera.id === source.id);
   if (index === -1) return [...list, source];
   const next = list.slice();
-  next[index] = source;
+  next[index] = { ...source, status: list[index].status };
   return next;
 }
 
@@ -32,6 +34,8 @@ export function PopoutApp() {
 
   useEffect(() => {
     document.getElementById("boot-splash")?.remove();
+    // The store skips hydration; without this the pop-out ignores the saved theme.
+    void useUiStore.persist.rehydrate();
     let cancelled = false;
     invoke<CameraSource[]>(COMMANDS.GET_CAMERAS)
       .then((list) => {

@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { nextLayoutMode, useUiStore, type LayoutMode } from "../../stores/ui-store";
 import { useCameraStore } from "../../stores/camera-store";
@@ -131,12 +131,20 @@ export function TitleBar() {
   const activeNav = useUiStore((s) => s.activeNav);
   const activeCameraId = useCameraStore((s) => s.activeCameraId);
 
+  // Single-flight: a second click while the window is being built would race the same label.
+  const openingPopoutRef = useRef(false);
   const openPopout = useCallback(() => {
-    invoke("open_popout_window").catch((err: unknown) => {
-      useToastStore
-        .getState()
-        .push(`Couldn't open the pop-out window: ${getErrorMessage(err)}`, "error");
-    });
+    if (openingPopoutRef.current) return;
+    openingPopoutRef.current = true;
+    invoke("open_popout_window")
+      .catch((err: unknown) => {
+        useToastStore
+          .getState()
+          .push(`Couldn't open the pop-out window: ${getErrorMessage(err)}`, "error");
+      })
+      .finally(() => {
+        openingPopoutRef.current = false;
+      });
   }, []);
 
   useEffect(() => {
