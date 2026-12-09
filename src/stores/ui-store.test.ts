@@ -60,16 +60,62 @@ describe("ui store", () => {
     expect(useUiStore.getState().remapDialogOpen).toBe(false);
   });
 
-  it("toggles layout between pip and grid and sets an explicit mode", () => {
-    expect(useUiStore.getState().layoutMode).toBe("pip");
-    useUiStore.getState().toggleLayoutMode();
+  it("toggles layout through grid, pip, and list", () => {
+    useUiStore.getState().setLayoutMode("grid");
     expect(useUiStore.getState().layoutMode).toBe("grid");
     useUiStore.getState().toggleLayoutMode();
     expect(useUiStore.getState().layoutMode).toBe("pip");
-    useUiStore.getState().setLayoutMode("list");
+    useUiStore.getState().toggleLayoutMode();
     expect(useUiStore.getState().layoutMode).toBe("list");
     useUiStore.getState().toggleLayoutMode();
+    expect(useUiStore.getState().layoutMode).toBe("grid");
+  });
+
+  it("rehydrates a persisted single layout as pip", async () => {
+    localStorage.setItem(
+      "argus-ui-store",
+      JSON.stringify({
+        state: {
+          theme: "light",
+          sidebarOpen: true,
+          layoutMode: "single",
+          activeNav: "hotkeys",
+          ptzPanelSplitPct: 40,
+          ptzSpeedScale: 0.4,
+          heroGridOverlay: "thirds",
+          heroMarginOverlay: "5",
+        },
+        version: 0,
+      }),
+    );
+
+    await useUiStore.persist.rehydrate();
+
     expect(useUiStore.getState().layoutMode).toBe("pip");
+    expect(useUiStore.getState().theme).toBe("light");
+    expect(useUiStore.getState().activeNav).toBe("hotkeys");
+    expect(useUiStore.getState().heroGridOverlay).toBe("thirds");
+
+    const stored = JSON.parse(localStorage.getItem("argus-ui-store") ?? "{}") as {
+      state?: { layoutMode?: string };
+      version?: number;
+    };
+    expect(stored.state?.layoutMode).toBe("pip");
+    expect(stored.version).toBe(1);
+  });
+
+  it("keeps a persisted grid layout on rehydrate", async () => {
+    localStorage.setItem(
+      "argus-ui-store",
+      JSON.stringify({
+        state: { layoutMode: "grid", theme: "dark" },
+        version: 0,
+      }),
+    );
+
+    await useUiStore.persist.rehydrate();
+
+    expect(useUiStore.getState().layoutMode).toBe("grid");
   });
 
   it("clamps the PTZ split and speed scale", () => {

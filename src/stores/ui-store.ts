@@ -3,7 +3,21 @@ import { immer } from "zustand/middleware/immer";
 import { persist } from "zustand/middleware";
 
 export type Theme = "dark" | "light";
-export type LayoutMode = "single" | "grid" | "pip" | "list";
+export type LayoutMode = "grid" | "pip" | "list";
+
+/** Title-bar order. A stored "single" is not a mode; it migrates to pip. */
+export const LAYOUT_CYCLE: readonly LayoutMode[] = ["grid", "pip", "list"];
+
+export function nextLayoutMode(mode: LayoutMode): LayoutMode {
+  const index = LAYOUT_CYCLE.indexOf(mode);
+  return LAYOUT_CYCLE[(index + 1) % LAYOUT_CYCLE.length] ?? "grid";
+}
+
+/** grid / pip / list stay; "single" and anything else become pip. */
+export function normalizeLayoutMode(mode: unknown): LayoutMode {
+  if (mode === "grid" || mode === "pip" || mode === "list") return mode;
+  return "pip";
+}
 export type NavSection = "cameras" | "settings" | "controller" | "hotkeys" | "advanced";
 export type GridOverlay = "none" | "thirds" | "phi" | "triangle";
 export type MarginOverlay = "none" | "5" | "10" | "15";
@@ -41,6 +55,12 @@ interface UiActions {
 
 type UiStore = UiState & UiActions;
 
+function normalizePersistedLayout(persisted: unknown): object {
+  if (!persisted || typeof persisted !== "object") return {};
+  const state = persisted as { layoutMode?: unknown };
+  return { ...state, layoutMode: normalizeLayoutMode(state.layoutMode) };
+}
+
 export const useUiStore = create<UiStore>()(
   persist(
     immer((set) => ({
@@ -76,7 +96,7 @@ export const useUiStore = create<UiStore>()(
 
       toggleLayoutMode: () =>
         set((state) => {
-          state.layoutMode = state.layoutMode === "pip" ? "grid" : "pip";
+          state.layoutMode = nextLayoutMode(state.layoutMode);
         }),
 
       setActiveNav: (section) =>
@@ -118,6 +138,13 @@ export const useUiStore = create<UiStore>()(
       name: "argus-ui-store",
       // Avoid blocking first paint on localStorage read; App rehydrates after mount.
       skipHydration: true,
+      // v1 drops "single". Older saves are version 0, so migrate rewrites them.
+      version: 1,
+      migrate: (persisted) => normalizePersistedLayout(persisted),
+      merge: (persisted, current) => ({
+        ...current,
+        ...normalizePersistedLayout(persisted),
+      }),
       partialize: (state) => ({
         theme: state.theme,
         sidebarOpen: state.sidebarOpen,
