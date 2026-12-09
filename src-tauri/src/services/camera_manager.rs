@@ -14,6 +14,21 @@ use crate::models::{
 };
 use crate::state::ReconnectGate;
 
+#[cfg(test)]
+type SaveWriter = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
+
+/// Outcome of writing `CameraSources.json`. Validation errors are not this type:
+/// those still return `Err` from the mutation and do not touch disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistReport {
+    /// The write succeeded, and no earlier failure was waiting.
+    Saved,
+    /// The write failed. The in-memory change stands. The manager stays dirty.
+    Failed { message: String },
+    /// This write succeeded after one or more failures. Dirty is clear. Emit once.
+    Recovered,
+}
+
 pub struct CameraManager {
     cameras: HashMap<Uuid, CameraSource>,
     active_camera_id: Option<Uuid>,
@@ -22,6 +37,12 @@ pub struct CameraManager {
     /// Bumped only by a user Disconnect. A start in flight compares it to the value it
     /// captured; `status` is not a signal (it starts Disconnected and is clobbered).
     user_disconnects: HashMap<Uuid, u64>,
+    /// Spec §8.4: a failed write is retried on the next save. Memory is not rolled back.
+    persist_dirty: bool,
+    last_persist: PersistReport,
+    /// Test double for the atomic write. Production always uses `write_atomic`.
+    #[cfg(test)]
+    save_writer: Option<SaveWriter>,
 }
 
 impl Default for CameraManager {
@@ -40,6 +61,10 @@ impl CameraManager {
             data_dir,
             persist_path,
             user_disconnects: HashMap::new(),
+            persist_dirty: false,
+            last_persist: PersistReport::Saved,
+            #[cfg(test)]
+            save_writer: None,
         }
     }
 
@@ -91,7 +116,38 @@ impl CameraManager {
         Ok(manager)
     }
 
-    pub fn save(&self) -> Result<(), AppError> {
+    /// Write cameras to disk. A failure is logged, remembered, and returned as
+    /// [`PersistReport::Failed`]. Callers keep the in-memory change (spec §8.4).
+    /// The next successful save after a failure is [`PersistReport::Recovered`] once.
+    pub fn save(&mut self) -> PersistReport {
+        let report = match self.write_sources() {
+            Ok(()) => {
+                if self.persist_dirty {
+                    self.persist_dirty = false;
+                    PersistReport::Recovered
+                } else {
+                    PersistReport::Saved
+                }
+            }
+            Err(e) => {
+                let message = match &e {
+                    AppError::Internal(inner) => inner.clone(),
+                    other => other.to_string(),
+                };
+                warn!(
+                    error = %message,
+                    path = %self.persist_path.display(),
+                    "Failed to save camera sources; keeping in-memory state"
+                );
+                self.persist_dirty = true;
+                PersistReport::Failed { message }
+            }
+        };
+        self.last_persist = report.clone();
+        report
+    }
+
+    fn write_sources(&self) -> Result<(), AppError> {
         std::fs::create_dir_all(&self.data_dir)
             .map_err(|e| AppError::Internal(format!("Failed to create data directory: {e}")))?;
 
@@ -102,12 +158,39 @@ impl CameraManager {
         // Temp file, fsync, then rename via the shared helper. A crash or power loss
         // mid-write cannot truncate the previous JSON. The helper keeps the
         // Windows/OneDrive fallback: if rename fails, write in place and drop the temp.
-        write_atomic(&self.persist_path, &content)
-            .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}")))?;
+        self.write_payload(&content)?;
 
         info!(path = %self.persist_path.display(), count = %sources.len(), "Camera sources saved");
 
         Ok(())
+    }
+
+    fn write_payload(&self, content: &str) -> Result<(), AppError> {
+        #[cfg(test)]
+        if let Some(writer) = &self.save_writer {
+            return writer(self.persist_path.as_path(), content)
+                .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}")));
+        }
+        write_atomic(&self.persist_path, content)
+            .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}")))
+    }
+
+    /// Outcome of the most recent [`Self::save`]. `Saved` until the first attempt.
+    pub fn persist_report(&self) -> PersistReport {
+        self.last_persist.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_save_writer(
+        &mut self,
+        writer: impl Fn(&Path, &str) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        self.save_writer = Some(Arc::new(writer));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_save_writer(&mut self) {
+        self.save_writer = None;
     }
 
     /// Replace in-memory state with another manager (used after loading from app data dir).
@@ -116,6 +199,12 @@ impl CameraManager {
         self.active_camera_id = other.active_camera_id;
         self.data_dir = other.data_dir;
         self.persist_path = other.persist_path;
+        self.persist_dirty = other.persist_dirty;
+        self.last_persist = other.last_persist;
+        #[cfg(test)]
+        {
+            self.save_writer = other.save_writer;
+        }
     }
 
     pub fn get_cameras(&self) -> Vec<CameraSource> {
@@ -145,7 +234,7 @@ impl CameraManager {
             )));
         }
         self.cameras.insert(source.id, source.clone());
-        self.save()?;
+        self.save();
         info!(id = %source.id, "Camera added");
         Ok(())
     }
@@ -156,7 +245,7 @@ impl CameraManager {
             return Err(AppError::CameraNotFound(id.to_string()));
         }
         self.cameras.insert(id, source);
-        self.save()?;
+        self.save();
         info!(id = %id, "Camera updated");
         Ok(())
     }
@@ -171,7 +260,7 @@ impl CameraManager {
             self.active_camera_id = None;
         }
 
-        self.save()?;
+        self.save();
         info!(id = %id, "Camera removed");
         Ok(source)
     }
@@ -202,7 +291,7 @@ impl CameraManager {
             cam.is_active = true;
         }
 
-        self.save()?;
+        self.save();
         info!(id = %id, "Active camera set");
         Ok(())
     }
@@ -246,7 +335,6 @@ impl CameraManager {
     pub fn camera_count(&self) -> usize {
         self.cameras.len()
     }
-
 
     /// Spec §8.4: spawn the 5s auto-reconnect loop on the tauri runtime.
     /// Abort the returned handle on shutdown.
@@ -538,7 +626,10 @@ async fn reconnect_pass<P, Fut, V, VFut, C>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{CameraConnectionStatus, CameraSource, ControlConnectionSettings, UvcSettings, VideoConnectionSettings};
+    use crate::models::{
+        CameraConnectionStatus, CameraSource, ControlConnectionSettings, UvcSettings,
+        VideoConnectionSettings,
+    };
     use uuid::Uuid;
 
     fn create_test_source(name: &str) -> CameraSource {
@@ -561,7 +652,8 @@ mod tests {
 
     fn create_manager() -> (CameraManager, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let manager = CameraManager::load(dir.path().to_path_buf()).expect("Failed to load manager");
+        let manager =
+            CameraManager::load(dir.path().to_path_buf()).expect("Failed to load manager");
         (manager, dir)
     }
 
@@ -591,7 +683,10 @@ mod tests {
         let id = source.id;
 
         manager.add_camera(source).unwrap();
-        let mut dup = CameraSource { id, ..create_test_source("Camera 1 dup") };
+        let mut dup = CameraSource {
+            id,
+            ..create_test_source("Camera 1 dup")
+        };
         dup.id = id;
 
         let result = manager.add_camera(dup);
@@ -690,7 +785,9 @@ mod tests {
             let manager = CameraManager::load(data_dir.clone()).unwrap();
             assert_eq!(manager.camera_count(), 1);
             assert!(manager.get_active_camera_id().is_some());
-            let cam = manager.get_camera(&manager.get_active_camera_id().unwrap()).unwrap();
+            let cam = manager
+                .get_camera(&manager.get_active_camera_id().unwrap())
+                .unwrap();
             assert_eq!(cam.source_name, "Persist Test");
             assert!(cam.is_active);
         }
@@ -770,8 +867,8 @@ mod tests {
         let data_dir = dir.path().to_path_buf();
 
         {
-            let manager = CameraManager::load(data_dir.clone()).unwrap();
-            manager.save().unwrap();
+            let mut manager = CameraManager::load(data_dir.clone()).unwrap();
+            assert_eq!(manager.save(), PersistReport::Saved);
         }
 
         {
@@ -803,6 +900,125 @@ mod tests {
         }
     }
 
+    fn assert_failed_read_only(report: &PersistReport) {
+        match report {
+            PersistReport::Failed { message } => {
+                assert!(message.contains("read-only"), "{message}");
+            }
+            other => panic!("expected persist failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_with_failed_save_keeps_state_and_reports_persist_failure() {
+        let (mut manager, _dir) = create_manager();
+        manager.set_save_writer(|_, _| Err("read-only".into()));
+        let source = create_test_source("Kept");
+        let id = source.id;
+
+        assert!(manager.add_camera(source).is_ok());
+        assert_eq!(manager.camera_count(), 1);
+        assert_eq!(manager.get_camera(&id).unwrap().source_name, "Kept");
+        assert!(manager.persist_dirty);
+        assert_failed_read_only(&manager.persist_report());
+        assert!(
+            !manager.persist_path.exists(),
+            "a failed save must not create CameraSources.json"
+        );
+
+        let mut dup = create_test_source("Dup");
+        dup.id = id;
+        assert!(
+            manager.add_camera(dup).is_err(),
+            "duplicate id is still a validation error"
+        );
+        assert_eq!(manager.camera_count(), 1);
+        assert!(manager.persist_dirty);
+        assert_failed_read_only(&manager.persist_report());
+    }
+
+    #[test]
+    fn next_successful_save_clears_dirty_and_reports_recovered_once() {
+        let (mut manager, dir) = create_manager();
+        manager.set_save_writer(|_, _| Err("read-only".into()));
+        let source = create_test_source("Retry");
+        let id = source.id;
+        manager.add_camera(source).unwrap();
+        assert!(manager.persist_dirty);
+        assert_failed_read_only(&manager.persist_report());
+
+        manager.clear_save_writer();
+        assert_eq!(manager.save(), PersistReport::Recovered);
+        assert!(!manager.persist_dirty);
+        let on_disk = std::fs::read_to_string(dir.path().join("CameraSources.json")).unwrap();
+        assert!(on_disk.contains("Retry"));
+
+        assert_eq!(manager.save(), PersistReport::Saved);
+        assert!(!manager.persist_dirty);
+
+        let mut updated = create_test_source("Retry Saved");
+        updated.id = id;
+        manager.update_camera(updated).unwrap();
+        assert_eq!(manager.persist_report(), PersistReport::Saved);
+        assert!(!manager.persist_dirty);
+    }
+
+    #[test]
+    fn update_and_remove_same() {
+        let (mut manager, _dir) = create_manager();
+        let source = create_test_source("Stable");
+        let id = source.id;
+        manager.add_camera(source).unwrap();
+        manager.set_active_camera(id).unwrap();
+        let before = std::fs::read_to_string(&manager.persist_path).unwrap();
+
+        manager.set_save_writer(|_, _| Err("read-only".into()));
+
+        let mut updated = create_test_source("Renamed");
+        updated.id = id;
+        assert!(manager.update_camera(updated).is_ok());
+        assert_eq!(manager.get_camera(&id).unwrap().source_name, "Renamed");
+        assert!(manager.persist_dirty);
+        assert_failed_read_only(&manager.persist_report());
+        assert_eq!(
+            std::fs::read_to_string(&manager.persist_path).unwrap(),
+            before
+        );
+
+        assert!(manager
+            .update_camera(create_test_source("Missing"))
+            .is_err());
+        assert!(manager.persist_dirty);
+        assert_failed_read_only(&manager.persist_report());
+        assert_eq!(
+            std::fs::read_to_string(&manager.persist_path).unwrap(),
+            before
+        );
+
+        assert!(manager.remove_camera(&id).is_ok());
+        assert_eq!(manager.camera_count(), 0);
+        assert!(manager.get_active_camera_id().is_none());
+        assert!(manager.persist_dirty);
+        assert_failed_read_only(&manager.persist_report());
+        assert_eq!(
+            std::fs::read_to_string(&manager.persist_path).unwrap(),
+            before
+        );
+
+        assert!(manager.remove_camera(&id).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&manager.persist_path).unwrap(),
+            before
+        );
+
+        manager.clear_save_writer();
+        assert_eq!(manager.save(), PersistReport::Recovered);
+        assert!(!manager.persist_dirty);
+        let after = std::fs::read_to_string(&manager.persist_path).unwrap();
+        assert!(!after.contains("Stable"));
+        assert!(!after.contains("Renamed"));
+    }
+
     fn corrupt_backups(dir: &std::path::Path) -> Vec<PathBuf> {
         let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
             .expect("read data dir")
@@ -827,7 +1043,10 @@ mod tests {
         std::fs::write(data_dir.join("CameraSources.json"), original).unwrap();
 
         let loaded = CameraManager::load(data_dir.clone());
-        assert!(loaded.is_err(), "truncated CameraSources.json must not load");
+        assert!(
+            loaded.is_err(),
+            "truncated CameraSources.json must not load"
+        );
 
         assert!(
             !data_dir.join("CameraSources.json").exists(),
@@ -868,7 +1087,9 @@ mod tests {
 
         // lib.rs swaps in CameraManager::new on the same path, then a later save runs.
         let mut manager = CameraManager::new(data_dir.clone());
-        manager.add_camera(create_test_source("Replacement")).unwrap();
+        manager
+            .add_camera(create_test_source("Replacement"))
+            .unwrap();
 
         assert_eq!(std::fs::read(&backups[0]).unwrap(), backup_bytes);
         let rewritten = std::fs::read_to_string(data_dir.join("CameraSources.json")).unwrap();
@@ -899,7 +1120,10 @@ mod tests {
         assert_eq!(manager.camera_count(), 2);
         assert_eq!(manager.get_camera(&id_a).unwrap().source_name, "Alpha");
         assert_eq!(manager.get_camera(&id_b).unwrap().source_name, "Beta");
-        assert!(manager.get_cameras().iter().all(|cam| cam.source_name != "Broken"));
+        assert!(manager
+            .get_cameras()
+            .iter()
+            .all(|cam| cam.source_name != "Broken"));
 
         let backups = corrupt_backups(dir.path());
         assert_eq!(backups.len(), 1, "skipped entry must leave a backup");
@@ -944,7 +1168,12 @@ mod tests {
 
     fn shared_with(
         cams: Vec<(CameraProtocol, CameraConnectionStatus)>,
-    ) -> (Arc<RwLock<CameraManager>>, Vec<Uuid>, Arc<ReconnectGate>, tempfile::TempDir) {
+    ) -> (
+        Arc<RwLock<CameraManager>>,
+        Vec<Uuid>,
+        Arc<ReconnectGate>,
+        tempfile::TempDir,
+    ) {
         let (mut manager, dir) = create_manager();
         let gate = Arc::new(ReconnectGate::default());
         let mut ids = Vec::new();
@@ -1000,16 +1229,31 @@ mod tests {
         let (handle, calls, changes) = spawn_loop(&mgr, &gate, true);
 
         tokio::time::sleep(Duration::from_millis(4_900)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "no probe before first 5s tick");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no probe before first 5s tick"
+        );
 
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "only the Error cam is probed");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "only the Error cam is probed"
+        );
         assert_eq!(status_of(&mgr, &ids[0]), "Connected");
         assert_eq!(status_of(&mgr, &ids[1]), "Streaming");
-        assert_eq!(*changes.lock().unwrap(), vec![(ids[0], "Connected".to_string())]);
+        assert_eq!(
+            *changes.lock().unwrap(),
+            vec![(ids[0], "Connected".to_string())]
+        );
 
         tokio::time::sleep(RECONNECT_INTERVAL).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "Connected cam is not re-probed");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "Connected cam is not re-probed"
+        );
         handle.abort();
     }
 
@@ -1026,10 +1270,17 @@ mod tests {
         assert_eq!(status_of(&mgr, &ids[0]), "Error");
 
         tokio::time::sleep(RECONNECT_INTERVAL).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "Error cam re-probed on next tick");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "Error cam re-probed on next tick"
+        );
         assert_eq!(status_of(&mgr, &ids[0]), "Error");
         // Error -> Error is not re-emitted.
-        assert_eq!(*changes.lock().unwrap(), vec![(ids[0], "Error".to_string())]);
+        assert_eq!(
+            *changes.lock().unwrap(),
+            vec![(ids[0], "Error".to_string())]
+        );
         handle.abort();
     }
 
@@ -1042,9 +1293,16 @@ mod tests {
         let (handle, calls, changes) = spawn_loop(&mgr, &gate, false);
 
         tokio::time::sleep(Duration::from_millis(5_100)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "protocol None is never probed");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "protocol None is never probed"
+        );
         assert_eq!(status_of(&mgr, &ids[0]), "Connected");
-        assert_eq!(*changes.lock().unwrap(), vec![(ids[0], "Connected".to_string())]);
+        assert_eq!(
+            *changes.lock().unwrap(),
+            vec![(ids[0], "Connected".to_string())]
+        );
         handle.abort();
     }
 
@@ -1063,7 +1321,11 @@ mod tests {
         let (handle, calls, changes) = spawn_loop(&mgr, &gate, true);
 
         tokio::time::sleep(Duration::from_millis(15_100)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "user-disconnected cam is never probed");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "user-disconnected cam is never probed"
+        );
         assert_eq!(status_of(&mgr, &ids[0]), "Disconnected");
         assert!(changes.lock().unwrap().is_empty());
         handle.abort();
@@ -1072,7 +1334,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reconnect_launch_disconnected_never_probed() {
         let (mgr, ids, gate, _dir) = shared_with(vec![
-            (CameraProtocol::ObsbotOsc, CameraConnectionStatus::Disconnected),
+            (
+                CameraProtocol::ObsbotOsc,
+                CameraConnectionStatus::Disconnected,
+            ),
             (CameraProtocol::Uvc, CameraConnectionStatus::Disconnected),
         ]);
         // Loaded at launch: never seen Connected this session -> flag defaults off.
@@ -1082,7 +1347,11 @@ mod tests {
         let (handle, calls, _changes) = spawn_loop(&mgr, &gate_fresh, true);
 
         tokio::time::sleep(Duration::from_millis(15_100)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "no launch probe (no +5s recenter)");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no launch probe (no +5s recenter)"
+        );
         assert_eq!(status_of(&mgr, &ids[0]), "Disconnected");
         assert_eq!(status_of(&mgr, &ids[1]), "Disconnected");
         handle.abort();
@@ -1096,12 +1365,17 @@ mod tests {
         )]);
         let (handle, calls, changes) = spawn_loop(&mgr, &gate, true);
         // Drops by itself (video/ptz failure path) -> Error; flag stays on.
-        mgr.write().unwrap().update_camera_status(&ids[0], CameraConnectionStatus::Error);
+        mgr.write()
+            .unwrap()
+            .update_camera_status(&ids[0], CameraConnectionStatus::Error);
 
         tokio::time::sleep(Duration::from_millis(5_100)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(status_of(&mgr, &ids[0]), "Connected");
-        assert_eq!(*changes.lock().unwrap(), vec![(ids[0], "Connected".to_string())]);
+        assert_eq!(
+            *changes.lock().unwrap(),
+            vec![(ids[0], "Connected".to_string())]
+        );
         handle.abort();
     }
 
@@ -1117,12 +1391,20 @@ mod tests {
         let (handle, calls, _changes) = spawn_loop(&mgr, &gate, true);
 
         tokio::time::sleep(Duration::from_millis(5_100)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "loop skips while in flight");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "loop skips while in flight"
+        );
         assert_eq!(status_of(&mgr, &ids[0]), "Error");
 
         drop(held);
         tokio::time::sleep(RECONNECT_INTERVAL).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "probed once the slot is free");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "probed once the slot is free"
+        );
         assert_eq!(status_of(&mgr, &ids[0]), "Connected");
         assert!(gate.try_begin(ids[0]).is_some(), "loop released its slot");
         handle.abort();
@@ -1138,7 +1420,11 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(15_100)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 0, "Unknown is not probed");
-        assert_eq!(status_of(&mgr, &ids[0]), "Disconnected", "not flipped to Error");
+        assert_eq!(
+            status_of(&mgr, &ids[0]),
+            "Disconnected",
+            "not flipped to Error"
+        );
         assert!(changes.lock().unwrap().is_empty());
         handle.abort();
     }

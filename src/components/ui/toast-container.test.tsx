@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TOAST_DISMISS_MS, useToastStore } from "../../stores/toast-store";
+import { TOAST_DISMISS_MS, TOAST_ERROR_DISMISS_MS, useToastStore } from "../../stores/toast-store";
 import { ToastContainer } from "./toast-container";
 
 function dismissAll() {
@@ -52,7 +52,7 @@ describe("ToastContainer", () => {
   });
 
   it("unmount clears auto-dismiss timers and remount rearms them", () => {
-    useToastStore.getState().push("No active camera selected", "error");
+    useToastStore.getState().push("No active camera selected", "info");
     const { unmount } = render(<ToastContainer />);
     expect(screen.getByText("No active camera selected")).not.toBeNull();
 
@@ -77,5 +77,22 @@ describe("ToastContainer", () => {
     expect(useToastStore.getState().toasts).toHaveLength(0);
     expect(screen.queryByText("No active camera selected")).toBeNull();
     again.unmount();
+  });
+
+  it("clicking close removes an error toast early and clears its timer", () => {
+    useToastStore.getState().push("Couldn't save camera settings", "error");
+    render(<ToastContainer />);
+    expect(vi.getTimerCount()).toBe(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+
+    expect(screen.queryByText("Couldn't save camera settings")).toBeNull();
+    expect(useToastStore.getState().toasts).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    act(() => {
+      vi.advanceTimersByTime(TOAST_ERROR_DISMISS_MS);
+    });
+    expect(useToastStore.getState().toasts).toHaveLength(0);
   });
 });

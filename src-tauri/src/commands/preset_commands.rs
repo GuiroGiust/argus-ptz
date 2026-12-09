@@ -108,15 +108,23 @@ async fn write_preset_offset(
     camera_id: String,
     offset: (f64, f64, f64),
 ) -> CmdResult<()> {
-    let camera = {
+    let (camera, report) = {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        set_offset_only(&mut mgr, &uuid, &camera_id, offset).map_err(AppErrorDto::from)?
+        let camera =
+            set_offset_only(&mut mgr, &uuid, &camera_id, offset).map_err(AppErrorDto::from)?;
+        let report = mgr.persist_report();
+        (camera, report)
     };
 
-    let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
+    crate::commands::camera_commands::emit_camera_mutation(
+        app,
+        crate::events::CAMERA_UPDATED,
+        &camera,
+        &report,
+    );
     Ok(())
 }
 
@@ -243,8 +251,13 @@ pub async fn save_preset_v2(
     camera_id: String,
     preset: CameraPreset,
 ) -> CmdResult<CameraPreset> {
-    let (camera, preset) = save_preset_core(&state, &camera_id, preset).await?;
-    let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
+    let (camera, preset, report) = save_preset_core(&state, &camera_id, preset).await?;
+    crate::commands::camera_commands::emit_camera_mutation(
+        &app,
+        crate::events::CAMERA_UPDATED,
+        &camera,
+        &report,
+    );
     let _ = app.emit(
         "preset-saved",
         &serde_json::json!({
@@ -262,7 +275,11 @@ pub(crate) async fn save_preset_core(
     state: &AppState,
     camera_id: &str,
     mut preset: CameraPreset,
-) -> CmdResult<(crate::models::CameraSource, CameraPreset)> {
+) -> CmdResult<(
+    crate::models::CameraSource,
+    CameraPreset,
+    crate::services::PersistReport,
+)> {
     let uuid = Uuid::parse_str(camera_id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
 
@@ -314,7 +331,9 @@ pub(crate) async fn save_preset_core(
 
     mgr.update_camera(camera.clone())
         .map_err(AppErrorDto::from)?;
-    Ok((camera, preset))
+    // Same lock hold as the save, so a concurrent save cannot swap in its report.
+    let report = mgr.persist_report();
+    Ok((camera, preset, report))
 }
 
 #[cfg(test)]
@@ -436,12 +455,40 @@ mod tests {
             .collect()
     }
 
+    /// The report belongs to this save: a later save on another thread must not swap it.
+    #[tokio::test]
+    async fn save_preset_core_report_is_for_its_own_save() {
+        use crate::services::PersistReport;
+        let (state, _tmp, id) = state_with_camera(vec![], (0.0, 0.0, 0.0));
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .set_save_writer(|_, _| Err("read-only".into()));
+
+        let (_, _, report) = save_preset_core(&state, &id.to_string(), preset_at(1, "A"))
+            .await
+            .unwrap();
+        assert!(matches!(report, PersistReport::Failed { .. }), "{report:?}");
+
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.clear_save_writer();
+            assert_eq!(mgr.save(), PersistReport::Recovered);
+        }
+
+        let (_, _, report) = save_preset_core(&state, &id.to_string(), preset_at(2, "B"))
+            .await
+            .unwrap();
+        assert_eq!(report, PersistReport::Saved);
+    }
+
     #[tokio::test]
     async fn save_preset_core_nil_id_gets_a_new_uuid() {
         let (state, _tmp, id) = state_with_camera(vec![], (0.0, 0.0, 0.0));
         state.set_last_pose(id, pose(0.1, 0.0, 0.0));
 
-        let (_, saved) = save_preset_core(
+        let (_, saved, _) = save_preset_core(
             &state,
             &id.to_string(),
             CameraPreset {
@@ -485,7 +532,7 @@ mod tests {
         );
         state.set_last_pose(id, pose(0.4, -0.5, 0.6));
 
-        let (_, saved) = save_preset_core(
+        let (_, saved, _) = save_preset_core(
             &state,
             &id.to_string(),
             CameraPreset {
@@ -555,7 +602,7 @@ mod tests {
         assert!(state.get_last_pose(&id).is_none());
 
         let client = (0.33, -0.44, 0.55);
-        let (_, created) = save_preset_core(
+        let (_, created, _) = save_preset_core(
             &state,
             &id.to_string(),
             CameraPreset {
@@ -577,7 +624,7 @@ mod tests {
         assert!(!created.id.is_nil());
 
         let overwrite = (0.11, 0.22, 0.33);
-        let (_, replaced) = save_preset_core(
+        let (_, replaced, _) = save_preset_core(
             &state,
             &id.to_string(),
             CameraPreset {
@@ -621,7 +668,7 @@ mod tests {
         let (state, _tmp, id) = state_with_camera(vec![], (0.0, 0.0, 0.0));
         state.set_last_pose(id, pose(0.1, 0.0, 0.0));
 
-        let (_, saved) = save_preset_core(
+        let (_, saved, _) = save_preset_core(
             &state,
             &id.to_string(),
             CameraPreset {
@@ -646,7 +693,7 @@ mod tests {
         );
         state.set_last_pose(id, pose(0.1, 0.0, 0.0));
 
-        let (_, saved) = save_preset_core(
+        let (_, saved, _) = save_preset_core(
             &state,
             &id.to_string(),
             CameraPreset {
@@ -685,7 +732,7 @@ mod tests {
         state.set_last_pose(id, pose(0.15, -0.25, 0.35));
         let new_id = Uuid::new_v4();
 
-        let (_, saved) = save_preset_core(
+        let (_, saved, _) = save_preset_core(
             &state,
             &id.to_string(),
             CameraPreset {
@@ -762,7 +809,7 @@ mod tests {
         state.set_last_pose(id, live);
         let expected = preset_from_pose(live.pan, live.tilt, live.zoom, offset);
 
-        let (_, saved) = save_preset_core(
+        let (_, saved, _) = save_preset_core(
             &state,
             &id.to_string(),
             CameraPreset {

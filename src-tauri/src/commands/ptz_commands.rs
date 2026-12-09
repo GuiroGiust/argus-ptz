@@ -363,12 +363,26 @@ pub async fn stop_ptz_control(state: State<'_, AppState>) -> CmdResult<()> {
 }
 
 #[tauri::command]
-pub async fn import_cameras(state: State<'_, AppState>, json: String) -> CmdResult<usize> {
+pub async fn import_cameras(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    json: String,
+) -> CmdResult<usize> {
     let mut mgr = state
         .camera_manager
         .write()
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-    import_cameras_json(&mut mgr, &json)
+    let added = import_cameras_json(&mut mgr, &json)?;
+    let report = if added > 0 {
+        Some(mgr.persist_report())
+    } else {
+        None
+    };
+    drop(mgr);
+    if let Some(report) = report {
+        crate::commands::camera_commands::emit_persist_report(&app, &report);
+    }
+    Ok(added)
 }
 
 fn import_cameras_json(mgr: &mut CameraManager, json: &str) -> CmdResult<usize> {

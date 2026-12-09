@@ -16,6 +16,10 @@ pub const CAMERA_ADDED: &str = "camera-added";
 pub const CAMERA_REMOVED: &str = "camera-removed";
 pub const CAMERA_UPDATED: &str = "camera-updated";
 pub const CAMERA_SELECTED: &str = "camera-selected";
+/// Disk write of camera settings failed. Payload: [`CameraPersistFailedPayload`].
+pub const CAMERA_PERSIST_FAILED: &str = "camera-persist-failed";
+/// A later save succeeded after [`CAMERA_PERSIST_FAILED`]. Emitted once per failure streak.
+pub const CAMERA_PERSIST_RECOVERED: &str = "camera-persist-recovered";
 pub const VIDEO_ERROR: &str = "video-error";
 pub const LATENCY_SAMPLE: &str = "latency-sample";
 pub const DEVICE_DISCOVERED: &str = "device-discovered";
@@ -38,5 +42,11 @@ pub struct CameraStatusPayload {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct VideoErrorPayload {
     pub camera_id: String,
+    pub message: String,
+}
+
+/// Emitted as `camera-persist-failed` payload.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CameraPersistFailedPayload {
     pub message: String,
 }

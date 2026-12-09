@@ -6,6 +6,7 @@ use crate::models::{
     AppError, AppErrorDto, CameraConnectionStatus, CameraPreset, CameraProtocol, CameraSource,
     ControlConnectionSettings, UvcSettings,
 };
+use crate::services::PersistReport;
 use crate::state::AppState;
 use crate::transports::traits::CameraTransport;
 
@@ -194,15 +195,16 @@ pub async fn add_camera(
         "add_camera: inserting"
     );
 
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    let report = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        mgr.add_camera(source.clone()).map_err(AppErrorDto::from)?;
+        mgr.persist_report()
+    };
 
-    mgr.add_camera(source.clone()).map_err(AppErrorDto::from)?;
-    drop(mgr);
-
-    let _ = app.emit(crate::events::CAMERA_ADDED, &source);
+    emit_camera_mutation(&app, crate::events::CAMERA_ADDED, &source, &report);
     tracing::info!(id = %source.id, "add_camera: ok");
     Ok(source)
 }
@@ -234,12 +236,16 @@ pub async fn update_camera(
     state: State<'_, AppState>,
     source: CameraSource,
 ) -> CmdResult<()> {
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-    let saved = apply_dialog_update(&mut mgr, source).map_err(AppErrorDto::from)?;
-    let _ = app.emit(crate::events::CAMERA_UPDATED, &saved);
+    let (saved, report) = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        let saved = apply_dialog_update(&mut mgr, source).map_err(AppErrorDto::from)?;
+        let report = mgr.persist_report();
+        (saved, report)
+    };
+    emit_camera_mutation(&app, crate::events::CAMERA_UPDATED, &saved, &report);
     Ok(())
 }
 
@@ -252,14 +258,16 @@ pub async fn remove_camera(
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    let report = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        mgr.remove_camera(&uuid).map_err(AppErrorDto::from)?;
+        mgr.persist_report()
+    };
 
-    mgr.remove_camera(&uuid).map_err(AppErrorDto::from)?;
-
-    let _ = app.emit(crate::events::CAMERA_REMOVED, &id);
+    emit_camera_mutation(&app, crate::events::CAMERA_REMOVED, &id, &report);
     Ok(())
 }
 
@@ -272,18 +280,20 @@ pub async fn select_active_camera(
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
-    let camera_name = {
+    let (camera_name, report) = {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         mgr.set_active_camera(uuid).map_err(AppErrorDto::from)?;
-        mgr.get_camera(&uuid)
+        let name = mgr
+            .get_camera(&uuid)
             .map(|c| c.source_name.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (name, mgr.persist_report())
     };
 
-    let _ = app.emit(crate::events::CAMERA_SELECTED, &id);
+    emit_camera_mutation(&app, crate::events::CAMERA_SELECTED, &id, &report);
 
     // Fire-and-forget OBS scene switch when enabled + mapped.
     let obs = state.obs_service.clone();
@@ -314,6 +324,66 @@ fn emit_camera_status(app: &AppHandle, id: &str, status: &str) {
             "status": status,
         }),
     );
+}
+
+/// Event names a camera mutation emits. The camera event is always first so the UI
+/// matches memory even when the disk write failed. Persist events follow.
+pub(crate) fn mutation_event_names(
+    camera_event: &'static str,
+    report: &PersistReport,
+) -> Vec<&'static str> {
+    let mut names = vec![camera_event];
+    match report {
+        PersistReport::Failed { .. } => names.push(crate::events::CAMERA_PERSIST_FAILED),
+        PersistReport::Recovered => names.push(crate::events::CAMERA_PERSIST_RECOVERED),
+        PersistReport::Saved => {}
+    }
+    names
+}
+
+pub(crate) fn emit_persist_report<R: tauri::Runtime>(app: &AppHandle<R>, report: &PersistReport) {
+    match report {
+        PersistReport::Failed { message } => {
+            let _ = app.emit(
+                crate::events::CAMERA_PERSIST_FAILED,
+                &crate::events::CameraPersistFailedPayload {
+                    message: message.clone(),
+                },
+            );
+        }
+        PersistReport::Recovered => {
+            let _ = app.emit(crate::events::CAMERA_PERSIST_RECOVERED, ());
+        }
+        PersistReport::Saved => {}
+    }
+}
+
+/// Camera event, then the persist notice from [`mutation_event_names`].
+pub(crate) fn emit_camera_mutation<R, S>(
+    app: &AppHandle<R>,
+    camera_event: &'static str,
+    payload: &S,
+    report: &PersistReport,
+) where
+    R: tauri::Runtime,
+    S: serde::Serialize + Clone,
+{
+    for event in mutation_event_names(camera_event, report) {
+        if event == crate::events::CAMERA_PERSIST_FAILED {
+            if let PersistReport::Failed { message } = report {
+                let _ = app.emit(
+                    event,
+                    &crate::events::CameraPersistFailedPayload {
+                        message: message.clone(),
+                    },
+                );
+            }
+        } else if event == crate::events::CAMERA_PERSIST_RECOVERED {
+            let _ = app.emit(event, ());
+        } else {
+            let _ = app.emit(event, payload);
+        }
+    }
 }
 
 const DEFAULT_VISCA_UDP_PORT: u16 = 52381;
@@ -715,9 +785,9 @@ pub async fn save_preset(
     camera_id: String,
     preset: CameraPreset,
 ) -> CmdResult<()> {
-    let (camera, preset) =
+    let (camera, preset, report) =
         crate::commands::preset_commands::save_preset_core(&state, &camera_id, preset).await?;
-    let _ = app.emit(crate::events::CAMERA_UPDATED, &camera);
+    emit_camera_mutation(&app, crate::events::CAMERA_UPDATED, &camera, &report);
     let _ = app.emit(
         "preset-saved",
         &serde_json::json!({
@@ -750,6 +820,9 @@ pub async fn delete_preset(
 
     camera.presets.retain(|p| p.number != preset_number);
     mgr.update_camera(camera).map_err(AppErrorDto::from)?;
+    let report = mgr.persist_report();
+    drop(mgr);
+    emit_persist_report(&app, &report);
 
     let _ = app.emit(
         "preset-deleted",
@@ -1460,5 +1533,48 @@ mod dialog_update_tests {
         };
         let err = apply_dialog_update(&mut mgr, cam).unwrap_err();
         assert!(matches!(err, AppError::CameraNotFound(_)));
+    }
+}
+
+#[cfg(test)]
+mod persist_emit_tests {
+    use super::{mutation_event_names, PersistReport};
+    use crate::models::CameraSource;
+    use crate::services::CameraManager;
+    use uuid::Uuid;
+
+    #[test]
+    fn camera_event_still_emitted_on_persist_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+        mgr.set_save_writer(|_, _| Err("read-only".into()));
+        let id = Uuid::new_v4();
+        mgr.add_camera(CameraSource {
+            id,
+            source_name: "Kept".into(),
+            ..Default::default()
+        })
+        .expect("persist failure must not fail the add");
+
+        assert!(mgr.get_camera(&id).is_some());
+        assert!(matches!(mgr.persist_report(), PersistReport::Failed { .. }));
+        assert_eq!(
+            mutation_event_names(crate::events::CAMERA_ADDED, &mgr.persist_report()),
+            vec![
+                crate::events::CAMERA_ADDED,
+                crate::events::CAMERA_PERSIST_FAILED,
+            ]
+        );
+        assert_eq!(
+            mutation_event_names(crate::events::CAMERA_UPDATED, &PersistReport::Saved),
+            vec![crate::events::CAMERA_UPDATED]
+        );
+        assert_eq!(
+            mutation_event_names(crate::events::CAMERA_REMOVED, &PersistReport::Recovered),
+            vec![
+                crate::events::CAMERA_REMOVED,
+                crate::events::CAMERA_PERSIST_RECOVERED,
+            ]
+        );
     }
 }

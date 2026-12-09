@@ -15,7 +15,7 @@ pub mod preset_math;
 mod ptz_controller;
 
 pub use button_action_service::ButtonActionService;
-pub use camera_manager::CameraManager;
+pub use camera_manager::{CameraManager, PersistReport};
 // Used by curve_commands / tests; keep crate-visible without wildcard.
 #[allow(unused_imports)]
 pub use curve_engine::{apply_curve, evaluate_bezier};

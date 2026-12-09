@@ -1,0 +1,9 @@
+{
+  "id": "task_camera_save_fail",
+  "epic": "reliability",
+  "title": "Camera persist failure keeps memory and toasts the user",
+  "status": "done",
+  "created": "2026-12-09",
+  "updated": "2026-12-09",
+  "notes": "Spec §8.4. Dirty flag, camera-persist-failed / camera-persist-recovered. Do not touch ptz_controller.rs."
+}
