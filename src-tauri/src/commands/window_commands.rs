@@ -31,8 +31,10 @@ fn popout_title(state: &AppState) -> String {
 }
 
 /// Open the active-camera pop-out, or focus it when it is already open.
+/// Async on purpose: building a webview window from a sync command deadlocks on
+/// Windows (WebView2 runs sync commands on the main thread).
 #[tauri::command]
-pub fn open_popout_window(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+pub async fn open_popout_window(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     let title = popout_title(&state);
     if let Some(window) = app.get_webview_window(POPOUT_LABEL) {
         let _ = window.set_title(&title);

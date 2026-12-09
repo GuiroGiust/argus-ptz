@@ -33,6 +33,8 @@ pub struct FrameSubscriber {
     pub lease: VideoLease,
     pub cancel: Arc<AtomicBool>,
     pub channel: Channel<Vec<u8>>,
+    /// Label of the window whose webview owns the channel ("main", "popout").
+    pub owner: String,
 }
 
 /// A single camera's capture session: its source, the size-1 ring, and N subscribers
@@ -71,7 +73,7 @@ impl VideoSession {
     /// when no pump is running yet, so the caller spawns exactly one pump per session.
     /// A new subscriber also clears a pending soft-stop lease (the grace must not
     /// tear the session down once someone is watching again).
-    pub fn subscribe(&mut self, channel: Channel<Vec<u8>>) -> (VideoLease, bool) {
+    pub fn subscribe(&mut self, channel: Channel<Vec<u8>>, owner: &str) -> (VideoLease, bool) {
         self.closing_lease = None;
         let lease = VideoLease::mint();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -79,6 +81,7 @@ impl VideoSession {
             lease: lease.clone(),
             cancel,
             channel,
+            owner: owner.to_string(),
         });
         let start_pump = !self.pump_started;
         if start_pump {
@@ -95,6 +98,22 @@ impl VideoSession {
         let removed = subs.remove(idx);
         removed.cancel.store(true, Ordering::SeqCst);
         Some(subs.len())
+    }
+
+    /// Remove every viewer owned by window OWNER (its webview is gone, so its
+    /// React cleanup never calls stop_video). Returns one released lease, if any.
+    pub fn unsubscribe_owner(&mut self, owner: &str) -> Option<VideoLease> {
+        let mut subs = self.subs();
+        let mut released = None;
+        subs.retain(|s| {
+            if s.owner != owner {
+                return true;
+            }
+            s.cancel.store(true, Ordering::SeqCst);
+            released = Some(s.lease.clone());
+            false
+        });
+        released
     }
 
     pub fn subscriber_count(&self) -> usize {
@@ -156,6 +175,10 @@ impl VideoManager {
 
     pub fn get_mut(&mut self, camera_id: &str) -> Option<&mut VideoSession> {
         self.sessions.get_mut(camera_id)
+    }
+
+    pub fn sessions_mut(&mut self) -> impl Iterator<Item = (&String, &mut VideoSession)> {
+        self.sessions.iter_mut()
     }
 
     pub fn contains(&self, camera_id: &str) -> bool {

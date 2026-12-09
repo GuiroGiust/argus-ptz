@@ -213,9 +213,19 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                // A closed webview never runs CameraFeed cleanup: release its leases.
+                if !commands::window_commands::window_close_runs_shutdown(window.label()) {
+                    commands::video_commands::release_window_subscribers(
+                        window.app_handle(),
+                        window.label(),
+                    );
+                }
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { .. } = event {
-                // A pop-out close only drops that window's video lease (CameraFeed
-                // cleanup). Shutting down input and PTZ is the main window's job,
+                // A pop-out close only drops that window's video leases (Destroyed
+                // above). Shutting down input and PTZ is the main window's job,
                 // and closing main also closes the pop-out.
                 if !commands::window_commands::window_close_runs_shutdown(window.label()) {
                     return;

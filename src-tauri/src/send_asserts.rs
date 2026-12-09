@@ -231,10 +231,11 @@ fn uvc_image_command_futures_are_send() {
 #[test]
 fn video_command_futures_are_send() {
     prove!(|app: AppHandle,
+            webview: tauri::Webview,
             state: State<'_, AppState>,
             camera_id: String,
             on_frame: Channel<Vec<u8>>| {
-        crate::commands::video_commands::start_video(app, state, camera_id, on_frame)
+        crate::commands::video_commands::start_video(app, webview, state, camera_id, on_frame)
     });
     prove!(|| crate::commands::video_commands::list_ndi_sources_cmd());
     prove!(
