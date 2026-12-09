@@ -73,13 +73,11 @@ export function AppShell() {
         <main
           className="flex-1 min-h-0 overflow-hidden p-3 grid gap-3"
           style={{
-            // col1 = tiles, col2 = hero + controls. List rows span both rows so 8+ scroll in view.
+            // col1 = tiles, col2 = hero + controls. List rows span both rows so 8+ scroll in view; dock row is auto so the hero keeps its height.
             gridTemplateColumns: isList
               ? "minmax(200px, 260px) minmax(0, 1fr)"
               : "minmax(160px, 220px) minmax(0, 1fr)",
-            gridTemplateRows: isList
-              ? "minmax(0, 1fr) minmax(8rem, min(70vh, 520px))"
-              : "minmax(0, 1fr) auto",
+            gridTemplateRows: "minmax(0, 1fr) auto",
           }}
         >
           {/*
@@ -94,7 +92,7 @@ export function AppShell() {
           {isList ? (
             <section
               data-testid="list-ptz-dock"
-              className="min-h-0 min-w-0 flex h-full w-full flex-col overflow-y-auto overflow-x-hidden rounded-lg border border-border bg-surface-secondary/80 max-h-[min(70vh,520px)]"
+              className="min-h-0 min-w-0 flex h-full w-full flex-col overflow-y-auto overflow-x-hidden rounded-lg border border-border bg-surface-secondary/80 max-h-[min(50vh,420px)]"
               style={{ gridColumn: 2, gridRow: 2 }}
             >
               <Suspense fallback={null}>

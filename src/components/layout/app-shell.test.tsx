@@ -133,14 +133,14 @@ describe("AppShell grid PTZ dock", () => {
     const dock = screen.getByTestId("list-ptz-dock");
     expect(dock.className).toContain("overflow-y-auto");
     expect(dock.className).not.toContain("overflow-hidden");
-    expect(dock.className).toContain("max-h-[min(70vh,520px)]");
+    expect(dock.className).toContain("max-h-[min(50vh,420px)]");
     expect(dock.className).not.toContain("fixed");
     expect(dock.className).not.toContain("bottom-4");
     expect(screen.queryByTestId("grid-ptz-dock")).toBeNull();
     expect(screen.queryByTestId("ptz-compact")).toBeNull();
 
     const main = dock.parentElement;
-    expect(main?.style.gridTemplateRows).toContain("minmax(8rem, min(70vh, 520px))");
+    expect(main?.style.gridTemplateRows).toContain("minmax(0, 1fr) auto");
 
     for (const name of ["New Center", "Reset", "Go", "Save", "Spd+"]) {
       expect(dock.contains(screen.getByRole("button", { name }))).toBe(true);
