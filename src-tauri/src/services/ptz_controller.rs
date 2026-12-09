@@ -13,6 +13,7 @@ use crate::models::{
     BezierParams, CameraConnectionStatus, CameraProtocol, CameraSource, ControllerProfile,
     CurveType, JoystickValues, VendorProfile,
 };
+use crate::services::camera_manager::CameraManager;
 use crate::services::latency_window::LatencyWindow;
 use crate::state::AppState;
 use crate::transports::{CameraTransport, TransportFactory, TransportResult};
@@ -536,6 +537,11 @@ impl SendFailTracker {
         }
     }
 
+    /// A new transport is a new link: drop the streak, keep the warn window.
+    fn clear_streak(&mut self) {
+        self.consecutive = 0;
+    }
+
     /// `failed` is true when any send in the tick returned `Err`.
     fn observe(&mut self, camera: Uuid, failed: bool, now: Instant) -> SendFailAction {
         if self.camera_id != Some(camera) {
@@ -598,25 +604,44 @@ fn classify_sends(pan_tilt: TransportResult<()>, zoom: Option<TransportResult<()
     }
 }
 
+/// Flip a live camera (Connected or Streaming) to Error. Any other status stays:
+/// a user Disconnect must not become Error, and an Error camera is already
+/// being probed, so it needs no second write or event. True when it changed.
+fn mark_error_if_live(mgr: &mut CameraManager, id: &Uuid) -> bool {
+    let live = mgr.get_camera(id).is_some_and(|c| {
+        matches!(
+            c.status,
+            CameraConnectionStatus::Connected | CameraConnectionStatus::Streaming
+        )
+    });
+    if live {
+        mgr.update_camera_status(id, CameraConnectionStatus::Error);
+    }
+    live
+}
+
 /// Spec §8.4: transport failure → mark Error, drop the cached pose, tell the UI.
-/// The 5 s reconnect loop probes cameras already in Error.
+/// The 5 s reconnect loop probes cameras already in Error. State is written
+/// before the event; the manager lock is not held across the emit.
 fn mark_control_link_dead(app: &AppHandle, id: Uuid) {
-    {
+    let changed = {
         let state = app.state::<AppState>();
         let mut mgr = state
             .camera_manager
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        mgr.update_camera_status(&id, CameraConnectionStatus::Error);
-    }
+        mark_error_if_live(&mut mgr, &id)
+    };
     app.state::<AppState>().clear_last_pose(&id);
-    let _ = app.emit(
-        crate::events::CAMERA_STATUS_CHANGED,
-        serde_json::json!({
-            "id": id.to_string(),
-            "status": "Error",
-        }),
-    );
+    if changed {
+        let _ = app.emit(
+            crate::events::CAMERA_STATUS_CHANGED,
+            serde_json::json!({
+                "id": id.to_string(),
+                "status": "Error",
+            }),
+        );
+    }
 }
 
 async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
@@ -718,6 +743,7 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
                 if created {
                     // Seed OBSBOT software pose so relative steps continue across recreates.
                     last_create_fail_log = None;
+                    send_fails.clear_streak();
                     if let Some((_, ref transport)) = cached_transport {
                         let state = app_handle.state::<AppState>();
                         state.seed_transport_pose(&camera.id, transport.as_ref());
@@ -1910,5 +1936,50 @@ mod tests {
         assert_eq!(rig.cached.as_ref().map(|(id, _)| *id), Some(camera.id));
         assert_eq!(rig.calls.load(Ordering::SeqCst), 2);
         assert_no_stop(&rig.counts("cam-a"));
+    }
+
+    #[test]
+    fn a_new_transport_clears_the_failure_streak() {
+        let mut tracker = SendFailTracker::new();
+        let id = Uuid::new_v4();
+        let now = Instant::now();
+        for _ in 1..PTZ_SEND_FAIL_LIMIT {
+            assert!(!tracker.observe(id, true, now).reset);
+        }
+        tracker.clear_streak();
+        for n in 1..PTZ_SEND_FAIL_LIMIT {
+            assert!(
+                !tracker.observe(id, true, now).reset,
+                "failure {n} on the new transport is a new streak"
+            );
+        }
+        assert!(tracker.observe(id, true, now).reset);
+    }
+
+    #[test]
+    fn dead_link_marks_only_live_cameras_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CameraManager::new(dir.path().to_path_buf());
+        let camera = SwitchRig::camera("cam-a", CameraProtocol::ViscaSerial);
+        let id = camera.id;
+        mgr.add_camera(camera).unwrap();
+
+        for (before, changed) in [
+            (CameraConnectionStatus::Connected, true),
+            (CameraConnectionStatus::Streaming, true),
+            (CameraConnectionStatus::Disconnected, false),
+            (CameraConnectionStatus::Error, false),
+        ] {
+            mgr.update_camera_status(&id, before.clone());
+            assert_eq!(mark_error_if_live(&mut mgr, &id), changed, "{before:?}");
+            let after = mgr.get_camera(&id).unwrap().status.clone();
+            let want = if changed {
+                CameraConnectionStatus::Error
+            } else {
+                before
+            };
+            assert_eq!(format!("{after:?}"), format!("{want:?}"));
+        }
+        assert!(!mark_error_if_live(&mut mgr, &Uuid::new_v4()));
     }
 }
