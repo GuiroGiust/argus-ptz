@@ -358,14 +358,6 @@ pub(crate) fn emit_persist_report<R: tauri::Runtime>(app: &AppHandle<R>, report:
     }
 }
 
-fn persist_report_of(state: &AppState) -> PersistReport {
-    state
-        .camera_manager
-        .read()
-        .map(|mgr| mgr.persist_report())
-        .unwrap_or(PersistReport::Saved)
-}
-
 /// Camera event, then the persist notice from [`mutation_event_names`].
 pub(crate) fn emit_camera_mutation<R, S>(
     app: &AppHandle<R>,
@@ -793,9 +785,8 @@ pub async fn save_preset(
     camera_id: String,
     preset: CameraPreset,
 ) -> CmdResult<()> {
-    let (camera, preset) =
+    let (camera, preset, report) =
         crate::commands::preset_commands::save_preset_core(&state, &camera_id, preset).await?;
-    let report = persist_report_of(&state);
     emit_camera_mutation(&app, crate::events::CAMERA_UPDATED, &camera, &report);
     let _ = app.emit(
         "preset-saved",

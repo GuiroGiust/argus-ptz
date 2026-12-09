@@ -319,11 +319,9 @@ pub(crate) async fn preset_save_action(
         .trim_start_matches("Preset Save ")
         .parse()
         .map_err(|_| AppError::Internal(format!("Invalid preset number in action: {action}")))?;
-    if let Some(camera) = save_preset_for_active(state, num).await? {
+    if let Some((camera, report)) = save_preset_for_active(state, num).await? {
         sink.camera_updated(&camera);
-        if let Ok(mgr) = state.camera_manager.read() {
-            sink.persist_notice(&mgr.persist_report());
-        }
+        sink.persist_notice(&report);
     }
     Ok(())
 }
@@ -502,11 +500,11 @@ async fn dispatch_camera_control_action(state: &AppState, action: &str) -> Resul
 }
 
 /// Controller "Preset Save N" on the active camera (B-032: stored in the New Center frame).
-/// Returns the saved camera, or `None` when there is no active camera.
+/// Returns the saved camera and the persist outcome of that save, or None when there is no active camera.
 pub(crate) async fn save_preset_for_active(
     state: &AppState,
     num: u32,
-) -> Result<Option<CameraSource>, AppError> {
+) -> Result<Option<(CameraSource, PersistReport)>, AppError> {
     let active = {
         let mgr = state
             .camera_manager
@@ -560,7 +558,9 @@ pub(crate) async fn save_preset_for_active(
         camera.presets.sort_by_key(|p| p.number);
     }
     mgr.update_camera(camera.clone())?;
-    Ok(Some(camera))
+    // Same lock hold as the save, so a concurrent save cannot swap in its report.
+    let report = mgr.persist_report();
+    Ok(Some((camera, report)))
 }
 
 async fn load_preset_for_active(state: &AppState, preset_number: u32) -> Result<(), AppError> {

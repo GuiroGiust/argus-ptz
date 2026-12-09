@@ -498,8 +498,10 @@ pub async fn start_video(
     camera.uvc.device_index = resolved_index;
     camera.uvc.device_name = resolved_name.clone();
     let persist = if let Ok(mut cm) = state.camera_manager.write() {
-        let _ = cm.update_camera(camera.clone());
-        Some(cm.persist_report())
+        // Err means the camera is gone and nothing was saved: no report to emit.
+        cm.update_camera(camera.clone())
+            .ok()
+            .map(|()| cm.persist_report())
     } else {
         None
     };
