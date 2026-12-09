@@ -12,6 +12,8 @@ export interface Toast {
 
 /** Spec §7.3 auto-dismiss. Long enough to read a command error. */
 export const TOAST_DISMISS_MS = 4000;
+/** Error toasts stay up long enough to read (Guiro hands-on, #142). */
+export const TOAST_ERROR_DISMISS_MS = 30_000;
 /**
  * Identical messages inside this window share one toast.
  * A sliding window, so a failing hotkey mashed faster than once a second does not stack.
@@ -37,11 +39,16 @@ function clearTimer(id: string): void {
   timers.delete(id);
 }
 
+function dismissDelayMs(id: string): number {
+  const toast = useToastStore.getState().toasts.find((t) => t.id === id);
+  return toast?.kind === "error" ? TOAST_ERROR_DISMISS_MS : TOAST_DISMISS_MS;
+}
+
 function scheduleDismiss(id: string): void {
   clearTimer(id);
   const handle = setTimeout(() => {
     useToastStore.getState().dismiss(id);
-  }, TOAST_DISMISS_MS);
+  }, dismissDelayMs(id));
   timers.set(id, handle);
 }
 
