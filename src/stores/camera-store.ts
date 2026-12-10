@@ -17,7 +17,7 @@ interface CameraActions {
   updateCamera: (source: CameraSource) => Promise<void>;
   removeCamera: (id: string) => Promise<void>;
   selectActiveCamera: (id: string) => Promise<void>;
-  /** Clear the backend active camera. Rejects on IPC failure so callers can toast. */
+  /** Rejects on IPC failure; the caller reports it (store.error is not touched). */
   clearActiveCamera: () => Promise<void>;
   /** Apply `camera-deselected` locally (idempotent). */
   applyActiveCameraCleared: () => void;
@@ -190,17 +190,7 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     clearActiveCamera: async () => {
-      set((state) => {
-        state.error = null;
-      });
-      try {
-        await api.clearActiveCamera();
-      } catch (err) {
-        set((state) => {
-          state.error = api.getErrorMessage(err);
-        });
-        throw err;
-      }
+      await api.clearActiveCamera();
       get().applyActiveCameraCleared();
     },
 

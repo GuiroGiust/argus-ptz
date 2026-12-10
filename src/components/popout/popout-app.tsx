@@ -26,6 +26,34 @@ function withActive(list: CameraSource[], activeId: string | null): CameraSource
   return list.map((camera) => ({ ...camera, is_active: camera.id === activeId }));
 }
 
+/** What happened to the camera list while the first get_cameras reply was still in flight. */
+interface EarlyEvents {
+  active: { changed: boolean; id: string | null };
+  removed: Set<string>;
+}
+
+/**
+ * Overlay the events seen during the first load on the (possibly stale) snapshot:
+ * cameras the events know about win, removed ones are dropped, and an
+ * active-changing event decides the active camera over the snapshot's flag.
+ */
+function mergeSnapshot(
+  current: CameraSource[],
+  snapshot: CameraSource[],
+  early: EarlyEvents,
+): CameraSource[] {
+  const seen = new Map(current.map((camera) => [camera.id, camera]));
+  const merged = snapshot
+    .filter((camera) => !early.removed.has(camera.id))
+    .map((camera) => seen.get(camera.id) ?? camera);
+  const known = new Set(merged.map((camera) => camera.id));
+  for (const camera of current) if (!known.has(camera.id)) merged.push(camera);
+  const activeId = early.active.changed
+    ? early.active.id
+    : (merged.find((camera) => camera.is_active)?.id ?? null);
+  return withActive(merged, activeId);
+}
+
 /**
  * Video-only window for the active camera. It does not start input, PTZ, or a
  * control probe: the main window owns those. Closing this window unmounts
@@ -35,12 +63,7 @@ export function PopoutApp() {
   useThemeSync();
   const [cameras, setCameras] = useState<CameraSource[]>([]);
   const [ready, setReady] = useState(false);
-  // An active-changing event that arrived while the initial snapshot was in flight.
-  // Its active id wins over whatever the (possibly stale) get_cameras reply says.
-  const activeBeforeReady = useRef<{ changed: boolean; id: string | null }>({
-    changed: false,
-    id: null,
-  });
+  const early = useRef<EarlyEvents>({ active: { changed: false, id: null }, removed: new Set() });
   const readyRef = useRef(false);
 
   useEffect(() => {
@@ -51,57 +74,54 @@ export function PopoutApp() {
     invoke<CameraSource[]>(COMMANDS.GET_CAMERAS)
       .then((list) => {
         if (cancelled) return;
-        // Close the in-flight window before reading the override: an event handled
-        // after this point goes straight to setCameras via applyActive.
+        // Close the in-flight window first: events handled after this point only
+        // touch state, and the merge reads `early` once when React runs it.
         readyRef.current = true;
-        const override = activeBeforeReady.current;
-        if (override.changed) {
-          setCameras(withActive(list, override.id));
-        } else {
-          setCameras(withActive(list, list.find((camera) => camera.is_active)?.id ?? null));
-        }
+        setCameras((current) => mergeSnapshot(current, list, early.current));
       })
       .catch((err: unknown) => {
         if (!cancelled) readyRef.current = true;
         console.error("[popout] get_cameras failed", err);
       })
       .finally(() => {
-        if (!cancelled) {
-          setReady(true);
-        }
+        if (!cancelled) setReady(true);
       });
     return () => {
       cancelled = true;
     };
   }, []);
 
+  function noteActive(id: string | null) {
+    if (!readyRef.current) early.current.active = { changed: true, id };
+  }
+
   function applyActive(id: string | null) {
-    if (!readyRef.current) {
-      activeBeforeReady.current = { changed: true, id };
-    }
+    noteActive(id);
     setCameras((list) => withActive(list, id));
   }
 
-  useTauriEvent<CameraSource>(EVENTS.CAMERA_ADDED, (source) => {
-    if (!source?.id) return;
+  function applySource(source: CameraSource) {
+    if (!readyRef.current) early.current.removed.delete(source.id);
+    if (source.is_active) noteActive(source.id);
     setCameras((list) => {
       const next = upsert(list, source);
       return source.is_active ? withActive(next, source.id) : next;
     });
+  }
+
+  useTauriEvent<CameraSource>(EVENTS.CAMERA_ADDED, (source) => {
+    if (source?.id) applySource(source);
   });
 
   useTauriEvent<CameraSource>(EVENTS.CAMERA_UPDATED, (source) => {
-    if (!source?.id) return;
-    setCameras((list) => {
-      const next = upsert(list, source);
-      return source.is_active ? withActive(next, source.id) : next;
-    });
+    if (source?.id) applySource(source);
   });
 
   useTauriEvent<string>(EVENTS.CAMERA_REMOVED, (id) => {
     if (!id) return;
-    if (!readyRef.current && activeBeforeReady.current.id === id) {
-      activeBeforeReady.current = { changed: true, id: null };
+    if (!readyRef.current) {
+      early.current.removed.add(id);
+      if (early.current.active.id === id) early.current.active = { changed: true, id: null };
     }
     setCameras((list) => list.filter((camera) => camera.id !== id));
   });

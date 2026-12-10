@@ -168,6 +168,72 @@ describe("PopoutApp", () => {
     expect((await screen.findByTestId("camera-feed")).textContent).toBe("cam-2");
   });
 
+  function holdFirstLoad() {
+    let resolveList: (list: CameraSource[]) => void = () => {};
+    h.invoke.mockImplementation(
+      () =>
+        new Promise<CameraSource[]>((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+    return (list: CameraSource[]) => act(async () => resolveList(list));
+  }
+
+  it("applies an active camera-updated that arrives before a stale get_cameras reply", async () => {
+    const resolve = holdFirstLoad();
+    render(<PopoutApp />);
+
+    await emit("camera-updated", camera("cam-2", true));
+    await resolve([camera("cam-1", true), camera("cam-2", false)]);
+
+    expect((await screen.findByTestId("camera-feed")).textContent).toBe("cam-2");
+  });
+
+  it("applies an active camera-added that arrives before the get_cameras reply", async () => {
+    const resolve = holdFirstLoad();
+    render(<PopoutApp />);
+
+    await emit("camera-added", camera("cam-3", true));
+    await resolve([camera("cam-1", true)]);
+
+    expect((await screen.findByTestId("camera-feed")).textContent).toBe("cam-3");
+  });
+
+  it("drops a camera removed while the first load was in flight", async () => {
+    const resolve = holdFirstLoad();
+    render(<PopoutApp />);
+
+    await emit("camera-removed", "cam-1");
+    await resolve([camera("cam-1", true)]);
+
+    expect(await screen.findByText("No active camera")).toBeTruthy();
+    expect(screen.queryByTestId("camera-feed")).toBeNull();
+  });
+
+  it("keeps a camera added while the first load was in flight even if the reply predates it", async () => {
+    const resolve = holdFirstLoad();
+    render(<PopoutApp />);
+
+    await emit("camera-added", camera("cam-2", false));
+    await resolve([camera("cam-1", false)]);
+    await emit("camera-selected", "cam-2");
+
+    expect((await screen.findByTestId("camera-feed")).textContent).toBe("cam-2");
+  });
+
+  it("does not warn about state updates after unmount when the reply lands late", async () => {
+    const resolve = holdFirstLoad();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { unmount } = render(<PopoutApp />);
+    await emit("camera-selected", "cam-1");
+    unmount();
+    await resolve([camera("cam-1", true)]);
+    await emit("camera-deselected", "cam-1");
+
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
+  });
+
   it("keeps the live status when camera-updated echoes a stale one", async () => {
     h.invoke.mockResolvedValue([camera("cam-1", true)]);
     render(<PopoutApp />);
