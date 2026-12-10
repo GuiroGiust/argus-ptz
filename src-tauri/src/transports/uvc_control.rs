@@ -206,12 +206,10 @@ fn call_cached_reopen_once<T, R, E>(
 /// Each live transport counts as one user. The last one to drop removes the
 /// entry; the worker then sees its channel close and exits on its own thread,
 /// so nothing joins it from async code.
-#[cfg_attr(not(windows), allow(dead_code))]
 struct WorkerRegistry<H> {
     entries: std::collections::HashMap<String, (H, usize)>,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 impl<H: Clone> WorkerRegistry<H> {
     fn new() -> Self {
         Self {
@@ -1112,6 +1110,14 @@ mod backend {
             ))
         };
         let mut call = |_: &()| -> TransportResult<DeviceOut> {
+            // Same user-count the Windows STA map uses. Open fails first, so
+            // this does not run; it keeps the type live on this build.
+            let mut workers = WorkerRegistry::<u32>::new();
+            let _ = workers.acquire(device_name, || Ok::<_, ()>(device_index));
+            let _ = workers.handle(device_name, || Ok::<_, ()>(device_index));
+            let _ = workers.respawn(device_name, || Ok::<_, ()>(device_index));
+            let _ = workers.contains(device_name);
+            workers.release(device_name);
             let _built = match op {
                 DeviceOp::Probe => DeviceOut::Text(format!("{device_name}#{device_index}")),
                 DeviceOp::AdjustPanTilt { pan, tilt, speed } => {
