@@ -201,19 +201,87 @@ fn call_cached_reopen_once<T, R, E>(
     }
 }
 
+/// Per-device worker handles shared by every transport for that device.
+///
+/// Each live transport counts as one user. The last one to drop removes the
+/// entry; the worker then sees its channel close and exits on its own thread,
+/// so nothing joins it from async code.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct WorkerRegistry<H> {
+    entries: std::collections::HashMap<String, (H, usize)>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<H: Clone> WorkerRegistry<H> {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Count one user, starting the worker on first use.
+    fn acquire<E>(&mut self, key: &str, spawn: impl FnOnce() -> Result<H, E>) -> Result<(), E> {
+        if let Some((_, users)) = self.entries.get_mut(key) {
+            *users += 1;
+            return Ok(());
+        }
+        let handle = spawn()?;
+        self.entries.insert(key.to_string(), (handle, 1));
+        Ok(())
+    }
+
+    fn release(&mut self, key: &str) {
+        if let Some((_, users)) = self.entries.get_mut(key) {
+            *users = users.saturating_sub(1);
+            if *users == 0 {
+                self.entries.remove(key);
+            }
+        }
+    }
+
+    /// Handle for one call. With no registered user the new worker is not
+    /// stored, so it exits once the caller drops the handle.
+    fn handle<E>(&mut self, key: &str, spawn: impl FnOnce() -> Result<H, E>) -> Result<H, E> {
+        match self.entries.get(key) {
+            Some((handle, _)) => Ok(handle.clone()),
+            None => spawn(),
+        }
+    }
+
+    /// Swap a dead worker for a new one, keeping its users.
+    fn respawn<E>(&mut self, key: &str, spawn: impl FnOnce() -> Result<H, E>) -> Result<(), E> {
+        if let Some((handle, _)) = self.entries.get_mut(key) {
+            *handle = spawn()?;
+        }
+        Ok(())
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+}
+
 
 /// UVC Camera Terminal control transport.
 #[derive(Debug)]
 pub struct UvcControlTransport {
     device_name: String,
     device_index: u32,
+    /// Counted as a user of the per-device STA worker (released on drop).
+    #[cfg(windows)]
+    registered: bool,
 }
 
 impl UvcControlTransport {
     pub fn new(device_name: impl Into<String>, device_index: u32) -> Self {
+        let device_name = device_name.into();
+        #[cfg(windows)]
+        let registered = backend::acquire(&device_name, device_index);
         Self {
-            device_name: device_name.into(),
+            device_name,
             device_index,
+            #[cfg(windows)]
+            registered,
         }
     }
 
@@ -268,6 +336,17 @@ impl UvcControlTransport {
                     "UVC control worker join error: {e}"
                 ))),
             }
+        }
+    }
+}
+
+/// The last transport for a device stops its STA worker: the worker drops the
+/// COM session and uninitializes COM on its own thread. Non-blocking.
+#[cfg(windows)]
+impl Drop for UvcControlTransport {
+    fn drop(&mut self) {
+        if self.registered {
+            backend::release(&self.device_name, self.device_index);
         }
     }
 }
@@ -391,7 +470,6 @@ enum DeviceOut {
 mod backend {
     use super::*;
     use std::cell::RefCell;
-    use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use windows::core::{Interface, GUID};
     use windows::Win32::Media::DirectShow::{
@@ -906,21 +984,14 @@ mod backend {
         )
     }
 
-    fn workers() -> &'static Mutex<HashMap<String, std::sync::mpsc::Sender<WorkerReq>>> {
-        static WORKERS: OnceLock<Mutex<HashMap<String, std::sync::mpsc::Sender<WorkerReq>>>> =
-            OnceLock::new();
-        WORKERS.get_or_init(|| Mutex::new(HashMap::new()))
+    type WorkerTx = std::sync::mpsc::Sender<WorkerReq>;
+
+    fn workers() -> &'static Mutex<WorkerRegistry<WorkerTx>> {
+        static WORKERS: OnceLock<Mutex<WorkerRegistry<WorkerTx>>> = OnceLock::new();
+        WORKERS.get_or_init(|| Mutex::new(WorkerRegistry::new()))
     }
 
-    fn sender_for(
-        device_name: &str,
-        device_index: u32,
-    ) -> TransportResult<std::sync::mpsc::Sender<WorkerReq>> {
-        let key = device_key(device_name, device_index);
-        let mut guard = workers().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = guard.get(&key) {
-            return Ok(tx.clone());
-        }
+    fn spawn_worker(device_index: u32) -> TransportResult<WorkerTx> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name(format!("uvc-sta-{device_index}"))
@@ -928,15 +999,49 @@ mod backend {
             .map_err(|err| {
                 AppError::Internal(format!("UVC control thread failed to start: {err}"))
             })?;
-        let cloned = tx.clone();
-        guard.insert(key, tx);
-        Ok(cloned)
+        Ok(tx)
     }
 
+    /// Register a transport as a user of the device worker. False when the
+    /// thread could not start; calls then use a one-shot worker each.
+    pub fn acquire(device_name: &str, device_index: u32) -> bool {
+        let key = device_key(device_name, device_index);
+        let mut guard = workers().lock().unwrap_or_else(|e| e.into_inner());
+        match guard.acquire(&key, || spawn_worker(device_index)) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(device = device_name, index = device_index, "{err}");
+                false
+            }
+        }
+    }
+
+    pub fn release(device_name: &str, device_index: u32) {
+        let key = device_key(device_name, device_index);
+        let mut guard = workers().lock().unwrap_or_else(|e| e.into_inner());
+        guard.release(&key);
+        if !guard.contains(&key) {
+            tracing::debug!(
+                device = device_name,
+                index = device_index,
+                "UVC STA worker released"
+            );
+        }
+    }
+
+    fn sender_for(device_name: &str, device_index: u32) -> TransportResult<WorkerTx> {
+        let key = device_key(device_name, device_index);
+        let mut guard = workers().lock().unwrap_or_else(|e| e.into_inner());
+        guard.handle(&key, || spawn_worker(device_index))
+    }
+
+    /// The worker thread died (panic). Start a fresh one for the next call.
     fn retire(device_name: &str, device_index: u32) {
         let key = device_key(device_name, device_index);
         let mut guard = workers().lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&key);
+        if let Err(err) = guard.respawn(&key, || spawn_worker(device_index)) {
+            tracing::warn!(device = device_name, index = device_index, "{err}");
+        }
     }
 
     /// One STA thread per device. `IBaseFilter` / `IAMCameraControl` are created
@@ -1239,6 +1344,48 @@ mod tests {
         let merged = settings.with_uvc_identity(&uvc);
         assert_eq!(merged.uvc_device_name, "My Cam");
         assert_eq!(merged.uvc_device_index, 2);
+    }
+
+    #[test]
+    fn worker_registry_starts_once_and_stops_after_last_user() {
+        let mut reg = WorkerRegistry::<u32>::new();
+        let spawned = std::cell::Cell::new(0u32);
+        let spawn = || -> Result<u32, ()> {
+            spawned.set(spawned.get() + 1);
+            Ok(spawned.get())
+        };
+        reg.acquire("cam", spawn).unwrap();
+        reg.acquire("cam", spawn).unwrap();
+        assert_eq!(spawned.get(), 1);
+        assert_eq!(reg.handle("cam", spawn), Ok(1));
+        reg.release("cam");
+        assert!(reg.contains("cam"));
+        reg.release("cam");
+        assert!(!reg.contains("cam"));
+        reg.release("cam");
+        assert!(!reg.contains("cam"));
+    }
+
+    #[test]
+    fn worker_registry_unregistered_call_is_not_stored() {
+        let mut reg = WorkerRegistry::<u32>::new();
+        assert_eq!(reg.handle("cam", || Ok::<_, ()>(7)), Ok(7));
+        assert!(!reg.contains("cam"));
+        assert_eq!(reg.respawn("cam", || Ok::<_, ()>(8)), Ok(()));
+        assert!(!reg.contains("cam"));
+    }
+
+    #[test]
+    fn worker_registry_respawn_keeps_users() {
+        let mut reg = WorkerRegistry::<u32>::new();
+        reg.acquire("cam", || Ok::<_, ()>(1)).unwrap();
+        reg.acquire("cam", || Ok::<_, ()>(99)).unwrap();
+        reg.respawn("cam", || Ok::<_, ()>(2)).unwrap();
+        assert_eq!(reg.handle("cam", || Ok::<_, ()>(99)), Ok(2));
+        reg.release("cam");
+        assert!(reg.contains("cam"));
+        reg.release("cam");
+        assert!(!reg.contains("cam"));
     }
 
     #[test]
