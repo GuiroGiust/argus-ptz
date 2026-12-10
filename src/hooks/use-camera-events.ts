@@ -45,6 +45,10 @@ export function useCameraEvents() {
     void store.connectCamera(id);
   });
 
+  useTauriEvent<string>(EVENTS.CAMERA_DESELECTED, () => {
+    useCameraStore.getState().applyActiveCameraCleared();
+  });
+
   useTauriEvent<CameraSource>(EVENTS.CAMERA_ADDED, (source) => {
     if (!source?.id) return;
     useCameraStore.getState().upsertCamera(source);

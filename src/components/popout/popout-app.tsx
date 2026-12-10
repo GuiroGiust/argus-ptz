@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { CameraFeed } from "../camera/camera-feed";
 import { ToastContainer } from "../ui/toast-container";
@@ -21,6 +21,11 @@ function upsert(list: CameraSource[], source: CameraSource): CameraSource[] {
   return next;
 }
 
+/** Backend `is_active` is the single source of truth; only one camera may be active. */
+function withActive(list: CameraSource[], activeId: string | null): CameraSource[] {
+  return list.map((camera) => ({ ...camera, is_active: camera.id === activeId }));
+}
+
 /**
  * Video-only window for the active camera. It does not start input, PTZ, or a
  * control probe: the main window owns those. Closing this window unmounts
@@ -29,8 +34,14 @@ function upsert(list: CameraSource[], source: CameraSource): CameraSource[] {
 export function PopoutApp() {
   useThemeSync();
   const [cameras, setCameras] = useState<CameraSource[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  // An active-changing event that arrived while the initial snapshot was in flight.
+  // Its active id wins over whatever the (possibly stale) get_cameras reply says.
+  const activeBeforeReady = useRef<{ changed: boolean; id: string | null }>({
+    changed: false,
+    id: null,
+  });
+  const readyRef = useRef(false);
 
   useEffect(() => {
     document.getElementById("boot-splash")?.remove();
@@ -40,36 +51,59 @@ export function PopoutApp() {
     invoke<CameraSource[]>(COMMANDS.GET_CAMERAS)
       .then((list) => {
         if (cancelled) return;
-        setCameras(list);
-        setActiveId((current) => current ?? list.find((camera) => camera.is_active)?.id ?? null);
+        // Close the in-flight window before reading the override: an event handled
+        // after this point goes straight to setCameras via applyActive.
+        readyRef.current = true;
+        const override = activeBeforeReady.current;
+        if (override.changed) {
+          setCameras(withActive(list, override.id));
+        } else {
+          setCameras(withActive(list, list.find((camera) => camera.is_active)?.id ?? null));
+        }
       })
       .catch((err: unknown) => {
+        if (!cancelled) readyRef.current = true;
         console.error("[popout] get_cameras failed", err);
       })
       .finally(() => {
-        if (!cancelled) setReady(true);
+        if (!cancelled) {
+          setReady(true);
+        }
       });
     return () => {
       cancelled = true;
     };
   }, []);
 
+  function applyActive(id: string | null) {
+    if (!readyRef.current) {
+      activeBeforeReady.current = { changed: true, id };
+    }
+    setCameras((list) => withActive(list, id));
+  }
+
   useTauriEvent<CameraSource>(EVENTS.CAMERA_ADDED, (source) => {
     if (!source?.id) return;
-    setCameras((list) => upsert(list, source));
-    if (source.is_active) setActiveId(source.id);
+    setCameras((list) => {
+      const next = upsert(list, source);
+      return source.is_active ? withActive(next, source.id) : next;
+    });
   });
 
   useTauriEvent<CameraSource>(EVENTS.CAMERA_UPDATED, (source) => {
     if (!source?.id) return;
-    setCameras((list) => upsert(list, source));
-    if (source.is_active) setActiveId(source.id);
+    setCameras((list) => {
+      const next = upsert(list, source);
+      return source.is_active ? withActive(next, source.id) : next;
+    });
   });
 
   useTauriEvent<string>(EVENTS.CAMERA_REMOVED, (id) => {
     if (!id) return;
+    if (!readyRef.current && activeBeforeReady.current.id === id) {
+      activeBeforeReady.current = { changed: true, id: null };
+    }
     setCameras((list) => list.filter((camera) => camera.id !== id));
-    setActiveId((current) => (current === id ? null : current));
   });
 
   useTauriEvent<CameraStatusPayload>(EVENTS.CAMERA_STATUS_CHANGED, (payload) => {
@@ -93,10 +127,14 @@ export function PopoutApp() {
   // Follow the active camera. Do not connectCamera: that probe belongs to the main window.
   useTauriEvent<string>(EVENTS.CAMERA_SELECTED, (id) => {
     if (!id) return;
-    setActiveId(id);
+    applyActive(id);
   });
 
-  const active = cameras.find((camera) => camera.id === activeId) ?? null;
+  useTauriEvent<string>(EVENTS.CAMERA_DESELECTED, () => {
+    applyActive(null);
+  });
+
+  const active = cameras.find((camera) => camera.is_active) ?? null;
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-black text-content-primary">

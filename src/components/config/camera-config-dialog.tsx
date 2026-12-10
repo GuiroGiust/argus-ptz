@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { useCameraStore } from "../../stores/camera-store";
+import { useToastStore } from "../../stores/toast-store";
 import { useDiscoveryStore } from "../../stores/discovery-store";
 import { useDiscoveryEvents } from "../../hooks/use-discovery-events";
 import { useTauri } from "../../hooks/use-tauri";
@@ -109,6 +110,8 @@ export function CameraConfigPanel() {
   const addCamera = useCameraStore((s) => s.addCamera);
   const updateCamera = useCameraStore((s) => s.updateCamera);
   const removeCamera = useCameraStore((s) => s.removeCamera);
+  const activeCameraId = useCameraStore((s) => s.activeCameraId);
+  const clearActiveCamera = useCameraStore((s) => s.clearActiveCamera);
   const discoveryDevices = useDiscoveryStore((s) => s.devices);
   const storeError = useCameraStore((s) => s.error);
   const clearStoreError = useCameraStore((s) => s.clearError);
@@ -299,8 +302,19 @@ export function CameraConfigPanel() {
     } else {
       setVideoPreviewActive(true);
       setVideoTestResult("Opening preview…");
+      // Starting Test Video on the live active camera deactivates it (Guiro: deactivate, not block).
+      if (!isNew && selectedId && selectedId === activeCameraId) {
+        clearActiveCamera().catch((err: unknown) => {
+          useToastStore
+            .getState()
+            .push(
+              `Couldn't deactivate the active camera: ${api.getErrorMessage(err)}`,
+              "error",
+            );
+        });
+      }
     }
-  }, [editSource.video.protocol, videoPreviewActive, api]);
+  }, [editSource.video.protocol, videoPreviewActive, api, isNew, selectedId, activeCameraId, clearActiveCamera]);
 
   const handlePreviewStatus = useCallback(
     (message: string | null, kind: "ok" | "err" | "info") => {

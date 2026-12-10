@@ -109,6 +109,65 @@ describe("PopoutApp", () => {
     expect(screen.queryByTestId("camera-feed")).toBeNull();
   });
 
+  it("does not activate a camera just because an inactive one is added", async () => {
+    h.invoke.mockResolvedValue([]);
+    render(<PopoutApp />);
+    expect(await screen.findByText("No active camera")).toBeTruthy();
+
+    await emit("camera-added", camera("cam-1", false));
+
+    expect(screen.getByText("No active camera")).toBeTruthy();
+    expect(screen.queryByTestId("camera-feed")).toBeNull();
+  });
+
+  it("clears to No active camera on the deselect event", async () => {
+    h.invoke.mockResolvedValue([camera("cam-1", true)]);
+    render(<PopoutApp />);
+    expect(await screen.findByTestId("camera-feed")).toBeTruthy();
+
+    await emit("camera-deselected", "cam-1");
+
+    expect(screen.queryByTestId("camera-feed")).toBeNull();
+    expect(screen.getByText("No active camera")).toBeTruthy();
+  });
+
+  it("ignores a stale get_cameras active id when a deselect arrived first", async () => {
+    let resolveList: (list: CameraSource[]) => void = () => {};
+    h.invoke.mockImplementation(
+      () =>
+        new Promise<CameraSource[]>((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+    render(<PopoutApp />);
+
+    await emit("camera-deselected", "cam-1");
+    await act(async () => {
+      resolveList([camera("cam-1", true)]);
+    });
+
+    expect(await screen.findByText("No active camera")).toBeTruthy();
+    expect(screen.queryByTestId("camera-feed")).toBeNull();
+  });
+
+  it("applies a camera-selected event that arrives before the get_cameras reply", async () => {
+    let resolveList: (list: CameraSource[]) => void = () => {};
+    h.invoke.mockImplementation(
+      () =>
+        new Promise<CameraSource[]>((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+    render(<PopoutApp />);
+
+    await emit("camera-selected", "cam-2");
+    await act(async () => {
+      resolveList([camera("cam-1", true), camera("cam-2", false)]);
+    });
+
+    expect((await screen.findByTestId("camera-feed")).textContent).toBe("cam-2");
+  });
+
   it("keeps the live status when camera-updated echoes a stale one", async () => {
     h.invoke.mockResolvedValue([camera("cam-1", true)]);
     render(<PopoutApp />);

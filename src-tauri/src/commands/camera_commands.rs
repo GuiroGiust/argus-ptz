@@ -308,6 +308,29 @@ pub async fn select_active_camera(
 }
 
 #[tauri::command]
+pub async fn clear_active_camera(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let (former, report) = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        let former = mgr.clear_active_camera();
+        (former, mgr.persist_report())
+    };
+
+    if let Some(id) = former {
+        emit_camera_mutation(
+            &app,
+            crate::events::CAMERA_DESELECTED,
+            &id.to_string(),
+            &report,
+        );
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn get_active_camera(state: State<'_, AppState>) -> CmdResult<Option<CameraSource>> {
     let mgr = state
         .camera_manager

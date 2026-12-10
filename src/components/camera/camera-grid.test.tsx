@@ -296,3 +296,29 @@ describe("CameraGrid list layout", () => {
     expect(screen.queryByTestId("feed-cam-a")).toBeNull();
   });
 });
+
+describe("CameraGrid no active camera", () => {
+  it("pip shows the empty hero and marks no tile active", () => {
+    setCameras([camera("cam-a", "Streaming"), camera("cam-b", "Connected")], null);
+
+    render(<CameraGrid mode="pip" />);
+
+    expect(screen.getByText("Select a camera to control")).toBeTruthy();
+    expect(screen.queryByText("Active camera")).toBeNull();
+    expect(document.querySelector('[aria-current="true"]')).toBeNull();
+    // Sidebar thumbnails still render; the hero does not pretend one is active.
+    expect(screen.getByTestId("feed-cam-a")).toBeTruthy();
+    expect(screen.getByTestId("feed-cam-b")).toBeTruthy();
+  });
+
+  it("list shows the empty hero and marks no row active", () => {
+    setCameras([camera("cam-a", "Connected"), camera("cam-b", "Disconnected")], null);
+
+    render(<CameraGrid mode="list" />);
+
+    expect(screen.getByText("Select a camera to control")).toBeTruthy();
+    expect(screen.getByTestId("camera-list-row-cam-a").getAttribute("aria-current")).toBeNull();
+    expect(screen.getByTestId("camera-list-row-cam-b").getAttribute("aria-current")).toBeNull();
+    expect(screen.queryByTestId(/^feed-/)).toBeNull();
+  });
+});

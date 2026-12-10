@@ -270,6 +270,7 @@ pub fn run() {
             commands::camera_commands::update_camera,
             commands::camera_commands::remove_camera,
             commands::camera_commands::select_active_camera,
+            commands::camera_commands::clear_active_camera,
             commands::camera_commands::get_active_camera,
             commands::camera_commands::connect_camera,
             commands::camera_commands::disconnect_camera,
