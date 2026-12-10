@@ -130,6 +130,67 @@ fn flip_pan_tilt(pan: f64, tilt: f64) -> (f64, f64) {
     (pan * PAN_SIGN, tilt * TILT_SIGN)
 }
 
+
+/// Open control session kept across PTZ ticks.
+///
+/// A failed call drops it. The next call re-opens, so a replug or a removed
+/// camera does not keep using a dead `IAMCameraControl`.
+struct CachedSession<T> {
+    inner: Option<T>,
+}
+
+impl<T> CachedSession<T> {
+    fn new() -> Self {
+        Self { inner: None }
+    }
+
+    fn is_open(&self) -> bool {
+        self.inner.is_some()
+    }
+}
+
+/// Run `call` on the cached handle, opening when the session is empty.
+/// `Err` drops the session. A failed open is returned as-is (no second try).
+fn call_cached<T, R, E>(
+    session: &mut CachedSession<T>,
+    open: &mut impl FnMut() -> Result<T, E>,
+    call: &mut impl FnMut(&T) -> Result<R, E>,
+) -> Result<R, E> {
+    if session.inner.is_none() {
+        session.inner = Some(open()?);
+    }
+    let result = call(
+        session
+            .inner
+            .as_ref()
+            .expect("session stored before the call"),
+    );
+    if result.is_err() {
+        session.inner = None;
+    }
+    result
+}
+
+/// [`call_cached`], plus one re-open when a handle that was already cached fails.
+///
+/// The re-open exists for replug and a removed device. If that second call also
+/// fails, the error is returned so PTZ-SEND-FAIL still counts the tick. A failed
+/// first open (nothing was cached) is not retried here; the device gate does the
+/// busy-yield retry around this function.
+fn call_cached_reopen_once<T, R, E>(
+    session: &mut CachedSession<T>,
+    open: &mut impl FnMut() -> Result<T, E>,
+    call: &mut impl FnMut(&T) -> Result<R, E>,
+) -> Result<R, E> {
+    let had_session = session.is_open();
+    match call_cached(session, open, call) {
+        Ok(value) => Ok(value),
+        Err(_) if had_session => call_cached(session, open, call),
+        Err(err) => Err(err),
+    }
+}
+
+
 /// UVC Camera Terminal control transport.
 #[derive(Debug)]
 pub struct UvcControlTransport {
@@ -159,33 +220,44 @@ impl UvcControlTransport {
     }
 
 
-    /// Capability probe without retaining a long-lived exclusive open.
+    /// Capability probe. On Windows this shares the per-device STA session with PTZ.
     pub async fn probe(&self) -> TransportResult<String> {
-        let name = self.device_name.clone();
-        let index = self.device_index;
-        tokio::task::spawn_blocking(move || backend::probe_device(&name, index))
-            .await
-            .map_err(|e| AppError::Internal(format!("UVC control probe join error: {e}")))?
+        match self.perform(DeviceOp::Probe).await? {
+            DeviceOut::Text(text) => Ok(text),
+            DeviceOut::Unit | DeviceOut::Pose(_) => Err(AppError::Internal(
+                "UVC control returned an unexpected result".into(),
+            )),
+        }
     }
 
-    async fn run_blocking<F, T>(&self, f: F) -> TransportResult<T>
-    where
-        F: Fn(&str, u32) -> TransportResult<T> + Send + Sync + 'static,
-        T: Send + 'static,
-    {
+    async fn perform(&self, op: DeviceOp) -> TransportResult<DeviceOut> {
         let name = self.device_name.clone();
         let index = self.device_index;
-        // Yield UVC video capture if dual-open bind fails (see uvc_device_gate).
-        tokio::task::spawn_blocking(move || {
-            crate::video::uvc_device_gate::with_control_access(
-                &name,
-                index,
-                || f(&name, index),
-                || f(&name, index),
-            )
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("UVC control worker join error: {e}")))?
+        // COM objects are STA: one dedicated thread per device, not the
+        // spawn_blocking pool. Other builds run the stub on a blocking thread
+        // and still take the device gate.
+        #[cfg(windows)]
+        {
+            backend::submit(&name, index, op).await
+        }
+        #[cfg(not(windows))]
+        {
+            match tokio::task::spawn_blocking(move || {
+                crate::video::uvc_device_gate::with_control_access(
+                    &name,
+                    index,
+                    || backend::exec(&name, index, &op),
+                    || backend::exec(&name, index, &op),
+                )
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(e) => Err(AppError::Internal(format!(
+                    "UVC control worker join error: {e}"
+                ))),
+            }
+        }
     }
 }
 
@@ -209,10 +281,10 @@ impl CameraTransport for UvcControlTransport {
         }
         let (pan, tilt) = flip_pan_tilt(pan.clamp(-1.0, 1.0), tilt.clamp(-1.0, 1.0));
         let speed = speed.clamp(0.0, 1.0).max(0.05);
-        self.run_blocking(move |name, index| {
-            backend::adjust_pan_tilt(name, index, pan, tilt, speed)
-        })
-        .await
+        expect_unit(
+            self.perform(DeviceOp::AdjustPanTilt { pan, tilt, speed })
+                .await?,
+        )
     }
 
     async fn send_zoom_relative(&self, zoom: f64, speed: f64) -> TransportResult<()> {
@@ -221,8 +293,7 @@ impl CameraTransport for UvcControlTransport {
         }
         let zoom = zoom.clamp(-1.0, 1.0);
         let speed = speed.clamp(0.0, 1.0).max(0.05);
-        self.run_blocking(move |name, index| backend::adjust_zoom(name, index, zoom, speed))
-            .await
+        expect_unit(self.perform(DeviceOp::AdjustZoom { zoom, speed }).await?)
     }
 
     async fn send_pan_tilt_absolute(
@@ -232,14 +303,12 @@ impl CameraTransport for UvcControlTransport {
         _speed: f64,
     ) -> TransportResult<()> {
         let (pan, tilt) = flip_pan_tilt(pan.clamp(-1.0, 1.0), tilt.clamp(-1.0, 1.0));
-        self.run_blocking(move |name, index| backend::set_pan_tilt_absolute(name, index, pan, tilt))
-            .await
+        expect_unit(self.perform(DeviceOp::SetPanTilt { pan, tilt }).await?)
     }
 
     async fn send_zoom_absolute(&self, zoom: f64, _speed: f64) -> TransportResult<()> {
         let zoom = zoom.clamp(-1.0, 1.0);
-        self.run_blocking(move |name, index| backend::set_zoom_absolute(name, index, zoom))
-            .await
+        expect_unit(self.perform(DeviceOp::SetZoom { zoom }).await?)
     }
 
     async fn recall_preset(
@@ -263,11 +332,25 @@ impl CameraTransport for UvcControlTransport {
     /// Hardware readback via `IAMCameraControl::Get`, normalized like the absolute set path.
     /// Axes the device does not expose read as 0.
     async fn query_pose(&self) -> TransportResult<Option<(f64, f64, f64)>> {
-        let (pan, tilt, zoom) = self
-            .run_blocking(backend::get_pose)
-            .await?;
+        let (pan, tilt, zoom) = match self.perform(DeviceOp::GetPose).await? {
+            DeviceOut::Pose(pose) => pose,
+            DeviceOut::Unit | DeviceOut::Text(_) => {
+                return Err(AppError::Internal(
+                    "UVC control returned an unexpected result".into(),
+                ));
+            }
+        };
         let (pan, tilt) = flip_pan_tilt(pan.unwrap_or(0.0), tilt.unwrap_or(0.0));
         Ok(Some((pan, tilt, zoom.unwrap_or(0.0))))
+    }
+}
+
+fn expect_unit(out: DeviceOut) -> TransportResult<()> {
+    match out {
+        DeviceOut::Unit => Ok(()),
+        DeviceOut::Text(_) | DeviceOut::Pose(_) => Err(AppError::Internal(
+            "UVC control returned an unexpected result".into(),
+        )),
     }
 }
 
@@ -276,9 +359,29 @@ impl CameraTransport for UvcControlTransport {
 /// Normalized `(pan, tilt, zoom)` readback; `None` for axes the device lacks.
 type NormPose = (Option<f64>, Option<f64>, Option<f64>);
 
+/// One control call for the platform backend. Relative pan/tilt keeps the sign
+/// already applied by [`flip_pan_tilt`] at the transport boundary.
+enum DeviceOp {
+    Probe,
+    AdjustPanTilt { pan: f64, tilt: f64, speed: f64 },
+    AdjustZoom { zoom: f64, speed: f64 },
+    SetPanTilt { pan: f64, tilt: f64 },
+    SetZoom { zoom: f64 },
+    GetPose,
+}
+
+enum DeviceOut {
+    Unit,
+    Text(String),
+    Pose(NormPose),
+}
+
 #[cfg(windows)]
 mod backend {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
     use windows::core::{Interface, GUID};
     use windows::Win32::Media::DirectShow::{
         IBaseFilter, ICreateDevEnum, IAMCameraControl, CameraControl_Flags_Manual,
@@ -519,55 +622,6 @@ mod backend {
         }
     }
 
-    fn with_control<R>(
-        device_name: &str,
-        device_index: u32,
-        f: impl FnOnce(&IAMCameraControl, &DeviceCaps, &str) -> TransportResult<R>,
-    ) -> TransportResult<R> {
-        let _com = ComGuard::init()?;
-        let open_started = Instant::now();
-        let (_filter, ctrl, friendly) = open_camera_control(device_name, device_index)?;
-        tracing::debug!(
-            device = device_name,
-            index = device_index,
-            open_ms = elapsed_ms(open_started),
-            "UVC open_camera_control"
-        );
-        let caps_started = Instant::now();
-        let caps = unsafe { query_caps(&ctrl) };
-        tracing::debug!(
-            device = device_name,
-            index = device_index,
-            caps_ms = elapsed_ms(caps_started),
-            "UVC query_caps"
-        );
-        if caps.pan.is_none() && caps.tilt.is_none() && caps.zoom.is_none() {
-            return Err(AppError::Internal(format!(
-                "Device '{friendly}' exposes no pan/tilt/zoom camera controls"
-            )));
-        }
-        f(&ctrl, &caps, &friendly)
-    }
-
-    pub fn probe_device(device_name: &str, device_index: u32) -> TransportResult<String> {
-        with_control(device_name, device_index, |_ctrl, caps, friendly| {
-            let mut parts = Vec::new();
-            if caps.pan.is_some() {
-                parts.push("pan");
-            }
-            if caps.tilt.is_some() {
-                parts.push("tilt");
-            }
-            if caps.zoom.is_some() {
-                parts.push("zoom");
-            }
-            Ok(format!(
-                "OK — UVC PTZ controls on '{friendly}' ({})",
-                parts.join(", ")
-            ))
-        })
-    }
-
     /// One relative tick on one axis; see [`relative_target`](super::relative_target).
     unsafe fn step_axis(
         ctrl: &IAMCameraControl,
@@ -588,72 +642,6 @@ mod backend {
         Ok(())
     }
 
-    pub fn adjust_pan_tilt(
-        device_name: &str,
-        device_index: u32,
-        pan: f64,
-        tilt: f64,
-        speed: f64,
-    ) -> TransportResult<()> {
-        let started = Instant::now();
-        let result = with_control(device_name, device_index, |ctrl, caps, _| unsafe {
-            if pan.abs() >= 0.01 {
-                if let Some(r) = caps.pan {
-                    step_axis(ctrl, device_name, device_index, r, CameraControl_Pan.0, pan, speed)?;
-                } else {
-                    tracing::warn!("UVC pan not supported on this device");
-                }
-            }
-            if tilt.abs() >= 0.01 {
-                if let Some(r) = caps.tilt {
-                    // Screen-up is usually positive tilt stick; many UVC devices invert — leave raw.
-                    step_axis(ctrl, device_name, device_index, r, CameraControl_Tilt.0, tilt, speed)?;
-                } else {
-                    tracing::warn!("UVC tilt not supported on this device");
-                }
-            }
-            Ok(())
-        });
-        tracing::debug!(
-            device = device_name,
-            index = device_index,
-            total_ms = elapsed_ms(started),
-            ok = result.is_ok(),
-            "UVC adjust_pan_tilt"
-        );
-        result
-    }
-
-    pub fn adjust_zoom(
-        device_name: &str,
-        device_index: u32,
-        zoom: f64,
-        speed: f64,
-    ) -> TransportResult<()> {
-        with_control(device_name, device_index, |ctrl, caps, _| unsafe {
-            let r = caps.zoom.ok_or_else(|| {
-                AppError::Internal("UVC zoom not supported on this device".into())
-            })?;
-            step_axis(ctrl, device_name, device_index, r, CameraControl_Zoom.0, zoom, speed)
-        })
-    }
-
-    pub fn get_pose(device_name: &str, device_index: u32) -> TransportResult<NormPose> {
-        with_control(device_name, device_index, |ctrl, caps, _| unsafe {
-            let read = |r: Option<PropRange>, prop: i32| -> TransportResult<Option<f64>> {
-                match r {
-                    Some(r) => Ok(Some(r.norm(get_value(ctrl, prop)?))),
-                    None => Ok(None),
-                }
-            };
-            Ok((
-                read(caps.pan, CameraControl_Pan.0)?,
-                read(caps.tilt, CameraControl_Tilt.0)?,
-                read(caps.zoom, CameraControl_Zoom.0)?,
-            ))
-        })
-    }
-
     /// Absolute set that also becomes the base for the next relative tick.
     unsafe fn set_absolute(
         ctrl: &IAMCameraControl,
@@ -667,101 +655,364 @@ mod backend {
         Ok(())
     }
 
-    pub fn set_pan_tilt_absolute(
-        device_name: &str,
-        device_index: u32,
-        pan: f64,
-        tilt: f64,
-    ) -> TransportResult<()> {
-        with_control(device_name, device_index, |ctrl, caps, _| unsafe {
-            if let Some(r) = caps.pan {
-                set_absolute(ctrl, device_name, device_index, CameraControl_Pan.0, r.denorm(pan))?;
-            }
-            if let Some(r) = caps.tilt {
-                set_absolute(ctrl, device_name, device_index, CameraControl_Tilt.0, r.denorm(tilt))?;
-            }
-            if caps.pan.is_none() && caps.tilt.is_none() {
-                return Err(AppError::Internal(
-                    "UVC pan/tilt absolute not supported".into(),
-                ));
-            }
-            Ok(())
+    struct OpenDevice {
+        ctrl: IAMCameraControl,
+        // Held so the filter object stays alive with the control pointer.
+        _filter: IBaseFilter,
+        caps: DeviceCaps,
+        friendly: String,
+    }
+
+    fn open_session(device_name: &str, device_index: u32) -> TransportResult<OpenDevice> {
+        // COM is already initialized on this STA thread (see `worker_loop`).
+        let open_started = Instant::now();
+        let (filter, ctrl, friendly) = open_camera_control(device_name, device_index)?;
+        tracing::debug!(
+            device = device_name,
+            index = device_index,
+            open_ms = elapsed_ms(open_started),
+            "UVC open_camera_control"
+        );
+        let caps_started = Instant::now();
+        let caps = unsafe { query_caps(&ctrl) };
+        tracing::debug!(
+            device = device_name,
+            index = device_index,
+            caps_ms = elapsed_ms(caps_started),
+            "UVC query_caps"
+        );
+        if caps.pan.is_none() && caps.tilt.is_none() && caps.zoom.is_none() {
+            return Err(AppError::Internal(format!(
+                "Device '{friendly}' exposes no pan/tilt/zoom camera controls"
+            )));
+        }
+        Ok(OpenDevice {
+            ctrl,
+            _filter: filter,
+            caps,
+            friendly,
         })
     }
 
-    pub fn set_zoom_absolute(
+    fn exec_op(
+        dev: &OpenDevice,
         device_name: &str,
         device_index: u32,
-        zoom: f64,
-    ) -> TransportResult<()> {
-        with_control(device_name, device_index, |ctrl, caps, _| unsafe {
-            let r = caps.zoom.ok_or_else(|| {
-                AppError::Internal("UVC zoom absolute not supported".into())
+        op: &DeviceOp,
+    ) -> TransportResult<DeviceOut> {
+        match op {
+            DeviceOp::Probe => {
+                let mut parts = Vec::new();
+                if dev.caps.pan.is_some() {
+                    parts.push("pan");
+                }
+                if dev.caps.tilt.is_some() {
+                    parts.push("tilt");
+                }
+                if dev.caps.zoom.is_some() {
+                    parts.push("zoom");
+                }
+                Ok(DeviceOut::Text(format!(
+                    "OK — UVC PTZ controls on '{}' ({})",
+                    dev.friendly,
+                    parts.join(", ")
+                )))
+            }
+            DeviceOp::AdjustPanTilt { pan, tilt, speed } => {
+                unsafe {
+                    if pan.abs() >= 0.01 {
+                        if let Some(r) = dev.caps.pan {
+                            step_axis(
+                                &dev.ctrl,
+                                device_name,
+                                device_index,
+                                r,
+                                CameraControl_Pan.0,
+                                *pan,
+                                *speed,
+                            )?;
+                        } else {
+                            tracing::warn!("UVC pan not supported on this device");
+                        }
+                    }
+                    if tilt.abs() >= 0.01 {
+                        if let Some(r) = dev.caps.tilt {
+                            // Screen-up is usually positive tilt stick; many UVC devices invert — leave raw.
+                            step_axis(
+                                &dev.ctrl,
+                                device_name,
+                                device_index,
+                                r,
+                                CameraControl_Tilt.0,
+                                *tilt,
+                                *speed,
+                            )?;
+                        } else {
+                            tracing::warn!("UVC tilt not supported on this device");
+                        }
+                    }
+                }
+                Ok(DeviceOut::Unit)
+            }
+            DeviceOp::AdjustZoom { zoom, speed } => {
+                let r = dev.caps.zoom.ok_or_else(|| {
+                    AppError::Internal("UVC zoom not supported on this device".into())
+                })?;
+                unsafe {
+                    step_axis(
+                        &dev.ctrl,
+                        device_name,
+                        device_index,
+                        r,
+                        CameraControl_Zoom.0,
+                        *zoom,
+                        *speed,
+                    )?;
+                }
+                Ok(DeviceOut::Unit)
+            }
+            DeviceOp::SetPanTilt { pan, tilt } => {
+                unsafe {
+                    if let Some(r) = dev.caps.pan {
+                        set_absolute(
+                            &dev.ctrl,
+                            device_name,
+                            device_index,
+                            CameraControl_Pan.0,
+                            r.denorm(*pan),
+                        )?;
+                    }
+                    if let Some(r) = dev.caps.tilt {
+                        set_absolute(
+                            &dev.ctrl,
+                            device_name,
+                            device_index,
+                            CameraControl_Tilt.0,
+                            r.denorm(*tilt),
+                        )?;
+                    }
+                }
+                if dev.caps.pan.is_none() && dev.caps.tilt.is_none() {
+                    return Err(AppError::Internal(
+                        "UVC pan/tilt absolute not supported".into(),
+                    ));
+                }
+                Ok(DeviceOut::Unit)
+            }
+            DeviceOp::SetZoom { zoom } => {
+                let r = dev.caps.zoom.ok_or_else(|| {
+                    AppError::Internal("UVC zoom absolute not supported".into())
+                })?;
+                unsafe {
+                    set_absolute(
+                        &dev.ctrl,
+                        device_name,
+                        device_index,
+                        CameraControl_Zoom.0,
+                        r.denorm(*zoom),
+                    )?;
+                }
+                Ok(DeviceOut::Unit)
+            }
+            DeviceOp::GetPose => {
+                let read = |range: Option<PropRange>, prop: i32| -> TransportResult<Option<f64>> {
+                    match range {
+                        Some(range) => {
+                            Ok(Some(range.norm(unsafe { get_value(&dev.ctrl, prop) }?)))
+                        }
+                        None => Ok(None),
+                    }
+                };
+                Ok(DeviceOut::Pose((
+                    read(dev.caps.pan, CameraControl_Pan.0)?,
+                    read(dev.caps.tilt, CameraControl_Tilt.0)?,
+                    read(dev.caps.zoom, CameraControl_Zoom.0)?,
+                )))
+            }
+        }
+    }
+
+    fn run_once(
+        session: &RefCell<CachedSession<OpenDevice>>,
+        device_name: &str,
+        device_index: u32,
+        op: &DeviceOp,
+    ) -> TransportResult<DeviceOut> {
+        let mut session = session.borrow_mut();
+        let started = Instant::now();
+        let cached = session.is_open();
+        let mut open = || open_session(device_name, device_index);
+        let mut call = |dev: &OpenDevice| exec_op(dev, device_name, device_index, op);
+        let result = call_cached_reopen_once(&mut session, &mut open, &mut call);
+        if matches!(op, DeviceOp::AdjustPanTilt { .. }) {
+            tracing::debug!(
+                device = device_name,
+                index = device_index,
+                cached,
+                total_ms = elapsed_ms(started),
+                ok = result.is_ok(),
+                "UVC adjust_pan_tilt"
+            );
+        }
+        result
+    }
+
+    fn serve(
+        session: &RefCell<CachedSession<OpenDevice>>,
+        req: &WorkerReq,
+    ) -> TransportResult<DeviceOut> {
+        let name = req.device_name.as_str();
+        let index = req.device_index;
+        let op = &req.op;
+        // Same gate as before: fast path, then yield video and retry once on busy.
+        crate::video::uvc_device_gate::with_control_access(
+            name,
+            index,
+            || run_once(session, name, index, op),
+            || run_once(session, name, index, op),
+        )
+    }
+
+    struct WorkerReq {
+        device_name: String,
+        device_index: u32,
+        op: DeviceOp,
+        reply: tokio::sync::oneshot::Sender<TransportResult<DeviceOut>>,
+    }
+
+    fn device_key(device_name: &str, device_index: u32) -> String {
+        format!(
+            "{}#{device_index}",
+            crate::video::uvc_device_gate::normalize_device_key(device_name, device_index)
+        )
+    }
+
+    fn workers() -> &'static Mutex<HashMap<String, std::sync::mpsc::Sender<WorkerReq>>> {
+        static WORKERS: OnceLock<Mutex<HashMap<String, std::sync::mpsc::Sender<WorkerReq>>>> =
+            OnceLock::new();
+        WORKERS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn sender_for(
+        device_name: &str,
+        device_index: u32,
+    ) -> TransportResult<std::sync::mpsc::Sender<WorkerReq>> {
+        let key = device_key(device_name, device_index);
+        let mut guard = workers().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.get(&key) {
+            return Ok(tx.clone());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name(format!("uvc-sta-{device_index}"))
+            .spawn(move || worker_loop(rx))
+            .map_err(|err| {
+                AppError::Internal(format!("UVC control thread failed to start: {err}"))
             })?;
-            set_absolute(ctrl, device_name, device_index, CameraControl_Zoom.0, r.denorm(zoom))
-        })
+        let cloned = tx.clone();
+        guard.insert(key, tx);
+        Ok(cloned)
     }
 
+    fn retire(device_name: &str, device_index: u32) {
+        let key = device_key(device_name, device_index);
+        let mut guard = workers().lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&key);
+    }
+
+    /// One STA thread per device. `IBaseFilter` / `IAMCameraControl` are created
+    /// here and never leave the thread. Callers await the oneshot reply.
+    fn worker_loop(rx: std::sync::mpsc::Receiver<WorkerReq>) {
+        let com = match ComGuard::init() {
+            Ok(guard) => guard,
+            Err(err) => {
+                let message = err.to_string();
+                while let Ok(req) = rx.recv() {
+                    let _ = req.reply.send(Err(AppError::Internal(message.clone())));
+                }
+                return;
+            }
+        };
+        let session = RefCell::new(CachedSession::<OpenDevice>::new());
+        while let Ok(req) = rx.recv() {
+            let result = serve(&session, &req);
+            let _ = req.reply.send(result);
+        }
+        // Release the filter before CoUninitialize.
+        drop(session);
+        drop(com);
+    }
+
+    pub async fn submit(
+        device_name: &str,
+        device_index: u32,
+        op: DeviceOp,
+    ) -> TransportResult<DeviceOut> {
+        let tx = sender_for(device_name, device_index)?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let req = WorkerReq {
+            device_name: device_name.to_string(),
+            device_index,
+            op,
+            reply: reply_tx,
+        };
+        if tx.send(req).is_err() {
+            retire(device_name, device_index);
+            return Err(AppError::Internal("UVC control thread stopped".into()));
+        }
+        match reply_rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                retire(device_name, device_index);
+                Err(AppError::Internal(
+                    "UVC control thread dropped the reply".into(),
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod backend {
     use super::*;
 
-    pub fn probe_device(_device_name: &str, _device_index: u32) -> TransportResult<String> {
-        Err(AppError::Internal(
-            "UVC PTZ control is only supported on Windows in this build".into(),
-        ))
-    }
-
-    pub fn adjust_pan_tilt(
-        _device_name: &str,
-        _device_index: u32,
-        _pan: f64,
-        _tilt: f64,
-        _speed: f64,
-    ) -> TransportResult<()> {
-        Err(AppError::Internal(
-            "UVC PTZ control is only supported on Windows in this build".into(),
-        ))
-    }
-
-    pub fn adjust_zoom(
-        _device_name: &str,
-        _device_index: u32,
-        _zoom: f64,
-        _speed: f64,
-    ) -> TransportResult<()> {
-        Err(AppError::Internal(
-            "UVC PTZ control is only supported on Windows in this build".into(),
-        ))
-    }
-
-    pub fn get_pose(_device_name: &str, _device_index: u32) -> TransportResult<NormPose> {
-        Err(AppError::Internal(
-            "UVC PTZ control is only supported on Windows in this build".into(),
-        ))
-    }
-
-    pub fn set_pan_tilt_absolute(
-        _device_name: &str,
-        _device_index: u32,
-        _pan: f64,
-        _tilt: f64,
-    ) -> TransportResult<()> {
-        Err(AppError::Internal(
-            "UVC PTZ control is only supported on Windows in this build".into(),
-        ))
-    }
-
-    pub fn set_zoom_absolute(
-        _device_name: &str,
-        _device_index: u32,
-        _zoom: f64,
-    ) -> TransportResult<()> {
-        Err(AppError::Internal(
-            "UVC PTZ control is only supported on Windows in this build".into(),
-        ))
+    pub fn exec(device_name: &str, device_index: u32, op: &DeviceOp) -> TransportResult<DeviceOut> {
+        // Same drop-on-error session policy as Windows, with nothing to open.
+        // A failed first open is not retried, so this returns the stub error once.
+        // The `call` arm still names every op so this build type-checks the same
+        // command enum the STA thread executes on Windows.
+        let mut session = CachedSession::<()>::new();
+        let mut open = || -> Result<(), AppError> {
+            Err(AppError::Internal(
+                "UVC PTZ control is only supported on Windows in this build".into(),
+            ))
+        };
+        let mut call = |_: &()| -> TransportResult<DeviceOut> {
+            let _built = match op {
+                DeviceOp::Probe => DeviceOut::Text(format!("{device_name}#{device_index}")),
+                DeviceOp::AdjustPanTilt { pan, tilt, speed } => {
+                    let _ = (pan, tilt, speed);
+                    DeviceOut::Unit
+                }
+                DeviceOp::AdjustZoom { zoom, speed } => {
+                    let _ = (zoom, speed);
+                    DeviceOut::Unit
+                }
+                DeviceOp::SetPanTilt { pan, tilt } => {
+                    let _ = (pan, tilt);
+                    DeviceOut::Unit
+                }
+                DeviceOp::SetZoom { zoom } => {
+                    let _ = zoom;
+                    DeviceOut::Unit
+                }
+                DeviceOp::GetPose => DeviceOut::Pose((None, None, None)),
+            };
+            Err(AppError::Internal(
+                "UVC PTZ control is only supported on Windows in this build".into(),
+            ))
+        };
+        call_cached_reopen_once(&mut session, &mut open, &mut call)
     }
 }
 
@@ -964,5 +1215,81 @@ mod tests {
         let merged = settings.with_uvc_identity(&uvc);
         assert_eq!(merged.uvc_device_name, "My Cam");
         assert_eq!(merged.uvc_device_index, 2);
+    }
+
+    #[test]
+    fn cached_session_reuses_handle_until_error_then_reopens() {
+        let mut session = CachedSession::new();
+        let opens = std::cell::Cell::new(0);
+        let mut open = || {
+            opens.set(opens.get() + 1);
+            Ok::<i32, &'static str>(opens.get())
+        };
+        let mut call = |handle: &i32| Ok(*handle + 10);
+        assert_eq!(call_cached(&mut session, &mut open, &mut call), Ok(11));
+        assert_eq!(call_cached(&mut session, &mut open, &mut call), Ok(11));
+        assert_eq!(opens.get(), 1);
+        assert!(session.is_open());
+
+        let mut fail = |_handle: &i32| Err::<i32, _>("removed");
+        assert_eq!(
+            call_cached(&mut session, &mut open, &mut fail),
+            Err("removed")
+        );
+        assert!(!session.is_open());
+        assert_eq!(opens.get(), 1);
+
+        assert_eq!(call_cached(&mut session, &mut open, &mut call), Ok(12));
+        assert_eq!(opens.get(), 2);
+    }
+
+    #[test]
+    fn cached_handle_failure_reopens_once_and_surfaces_a_second_failure() {
+        let mut session = CachedSession { inner: Some(1i32) };
+        let opens = std::cell::Cell::new(0);
+        let mut open = || {
+            opens.set(opens.get() + 1);
+            Ok(20 + opens.get())
+        };
+        let mut calls = 0;
+        let mut call = |handle: &i32| {
+            calls += 1;
+            if calls == 1 {
+                Err("stale")
+            } else {
+                Ok(*handle)
+            }
+        };
+        assert_eq!(
+            call_cached_reopen_once(&mut session, &mut open, &mut call),
+            Ok(21)
+        );
+        assert_eq!(opens.get(), 1);
+        assert!(session.is_open());
+
+        let mut open_fail = || Err::<i32, _>("gone");
+        let mut call_fail = |_handle: &i32| Err::<i32, _>("stale");
+        assert_eq!(
+            call_cached_reopen_once(&mut session, &mut open_fail, &mut call_fail),
+            Err("gone")
+        );
+        assert!(!session.is_open());
+    }
+
+    #[test]
+    fn fresh_open_failure_is_not_retried() {
+        let mut session = CachedSession::<i32>::new();
+        let opens = std::cell::Cell::new(0);
+        let mut open = || {
+            opens.set(opens.get() + 1);
+            Err::<i32, _>("busy")
+        };
+        let mut call = |_handle: &i32| Ok(0);
+        assert_eq!(
+            call_cached_reopen_once(&mut session, &mut open, &mut call),
+            Err("busy")
+        );
+        assert_eq!(opens.get(), 1);
+        assert!(!session.is_open());
     }
 }
