@@ -90,6 +90,17 @@ fn relative_target(
     (next != base).then_some(next)
 }
 
+/// Last commanded value when it is still inside [`READBACK_SETTLE`].
+///
+/// `None` means the caller must read the device: this is the first tick, or the
+/// previous command has settled and an external move has to be trusted.
+fn settled_readback(last: Option<(i32, Duration)>) -> Option<i32> {
+    match last {
+        Some((value, age)) if age < READBACK_SETTLE => Some(value),
+        _ => None,
+    }
+}
+
 /// Last raw value commanded per (device name, device index, control property).
 /// Process-wide because UVC transports are short-lived (one per command or loop owner).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -632,12 +643,18 @@ mod backend {
         axis: f64,
         speed: f64,
     ) -> TransportResult<()> {
-        let cur = get_value(ctrl, prop)?;
         let last = last_commanded::get(device_name, device_index, prop);
+        // Skip the per-tick Get while our last command is still inside the settle
+        // window. relative_target ignores the device readback in that window.
+        let (cur, skipped_get) = if let Some(value) = settled_readback(last) {
+            (value, true)
+        } else {
+            (get_value(ctrl, prop)?, false)
+        };
         if let Some(next) = relative_target(&r, cur, last, axis, speed) {
             set_value(ctrl, prop, next)?;
             last_commanded::set(device_name, device_index, prop, next);
-            tracing::debug!(prop, cur, ?last, next, "UVC relative step");
+            tracing::debug!(prop, cur, ?last, next, skipped_get, "UVC relative step");
         }
         Ok(())
     }
@@ -991,7 +1008,12 @@ mod backend {
             let _built = match op {
                 DeviceOp::Probe => DeviceOut::Text(format!("{device_name}#{device_index}")),
                 DeviceOp::AdjustPanTilt { pan, tilt, speed } => {
-                    let _ = (pan, tilt, speed);
+                    let _ = (
+                        pan,
+                        tilt,
+                        speed,
+                        settled_readback(last_commanded::get(device_name, device_index, 0)),
+                    );
                     DeviceOut::Unit
                 }
                 DeviceOp::AdjustZoom { zoom, speed } => {
@@ -1291,5 +1313,28 @@ mod tests {
         );
         assert_eq!(opens.get(), 1);
         assert!(!session.is_open());
+    }
+
+    #[test]
+    fn readback_skipped_inside_settle_window() {
+        let last = Some((10, Duration::from_millis(50)));
+        let cur = settled_readback(last).expect("inside settle");
+        assert_eq!(cur, 10);
+        assert_eq!(relative_target(&R, cur, last, 1.0, 0.05), Some(11));
+        assert_eq!(
+            settled_readback(Some((10, Duration::from_millis(499)))),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn readback_required_on_first_tick_and_after_settle() {
+        assert_eq!(settled_readback(None), None);
+        assert_eq!(settled_readback(Some((10, READBACK_SETTLE))), None);
+        assert_eq!(
+            settled_readback(Some((10, Duration::from_millis(500)))),
+            None
+        );
+        assert_eq!(settled_readback(Some((10, SETTLED))), None);
     }
 }
