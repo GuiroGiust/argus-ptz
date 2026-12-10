@@ -213,7 +213,29 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                // A closed webview never runs CameraFeed cleanup: release its leases.
+                if !commands::window_commands::window_close_runs_shutdown(window.label()) {
+                    commands::video_commands::release_window_subscribers(
+                        window.app_handle(),
+                        window.label(),
+                    );
+                }
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { .. } = event {
+                // A pop-out close only drops that window's video leases (Destroyed
+                // above). Shutting down input and PTZ is the main window's job,
+                // and closing main also closes the pop-out.
+                if !commands::window_commands::window_close_runs_shutdown(window.label()) {
+                    return;
+                }
+                if let Some(popout) = window
+                    .app_handle()
+                    .get_webview_window(commands::window_commands::POPOUT_LABEL)
+                {
+                    let _ = popout.close();
+                }
                 let state = window.state::<AppState>();
                 state.input_service.read().expect("input service lock").stop();
                 state
@@ -313,6 +335,7 @@ pub fn run() {
             commands::video_commands::get_webcam_resolutions,
             commands::video_commands::set_camera_desired_resolution,
             commands::video_commands::set_camera_capture_mode,
+            commands::window_commands::open_popout_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
