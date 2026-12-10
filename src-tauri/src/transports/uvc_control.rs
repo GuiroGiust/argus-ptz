@@ -288,8 +288,14 @@ mod backend {
         CoCreateInstance, CoInitializeEx, CoUninitialize, CreateBindCtx, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED, IBindCtx, IEnumMoniker, IMoniker,
     };
+    use std::time::Instant;
+
     use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
     use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BSTR};
+
+    fn elapsed_ms(start: Instant) -> f64 {
+        start.elapsed().as_secs_f64() * 1000.0
+    }
 
     // Standard DirectShow CLSIDs (not always exported by the windows crate).
     const CLSID_SYSTEM_DEVICE_ENUM: GUID =
@@ -470,21 +476,38 @@ mod backend {
     }
 
     unsafe fn get_value(ctrl: &IAMCameraControl, prop: i32) -> TransportResult<i32> {
+        let started = Instant::now();
         let mut value = 0i32;
         let mut flags = 0i32;
-        ctrl.Get(prop, &mut value, &mut flags).map_err(|e| {
+        let result = ctrl.Get(prop, &mut value, &mut flags).map_err(|e| {
             AppError::Internal(format!("IAMCameraControl::Get failed: {e}"))
-        })?;
-        Ok(value)
+        });
+        tracing::debug!(
+            prop,
+            get_ms = elapsed_ms(started),
+            ok = result.is_ok(),
+            "UVC Get"
+        );
+        result
     }
 
     unsafe fn set_value(ctrl: &IAMCameraControl, prop: i32, value: i32) -> TransportResult<()> {
-        ctrl.Set(prop, value, CameraControl_Flags_Manual.0)
+        let started = Instant::now();
+        let result = ctrl
+            .Set(prop, value, CameraControl_Flags_Manual.0)
             .map_err(|e| {
                 AppError::Internal(format!(
                     "IAMCameraControl::Set failed (prop={prop}, value={value}): {e}"
                 ))
-            })
+            });
+        tracing::debug!(
+            prop,
+            value,
+            set_ms = elapsed_ms(started),
+            ok = result.is_ok(),
+            "UVC Set"
+        );
+        result
     }
 
     unsafe fn query_caps(ctrl: &IAMCameraControl) -> DeviceCaps {
@@ -502,8 +525,22 @@ mod backend {
         f: impl FnOnce(&IAMCameraControl, &DeviceCaps, &str) -> TransportResult<R>,
     ) -> TransportResult<R> {
         let _com = ComGuard::init()?;
+        let open_started = Instant::now();
         let (_filter, ctrl, friendly) = open_camera_control(device_name, device_index)?;
+        tracing::debug!(
+            device = device_name,
+            index = device_index,
+            open_ms = elapsed_ms(open_started),
+            "UVC open_camera_control"
+        );
+        let caps_started = Instant::now();
         let caps = unsafe { query_caps(&ctrl) };
+        tracing::debug!(
+            device = device_name,
+            index = device_index,
+            caps_ms = elapsed_ms(caps_started),
+            "UVC query_caps"
+        );
         if caps.pan.is_none() && caps.tilt.is_none() && caps.zoom.is_none() {
             return Err(AppError::Internal(format!(
                 "Device '{friendly}' exposes no pan/tilt/zoom camera controls"
@@ -558,7 +595,8 @@ mod backend {
         tilt: f64,
         speed: f64,
     ) -> TransportResult<()> {
-        with_control(device_name, device_index, |ctrl, caps, _| unsafe {
+        let started = Instant::now();
+        let result = with_control(device_name, device_index, |ctrl, caps, _| unsafe {
             if pan.abs() >= 0.01 {
                 if let Some(r) = caps.pan {
                     step_axis(ctrl, device_name, device_index, r, CameraControl_Pan.0, pan, speed)?;
@@ -575,7 +613,15 @@ mod backend {
                 }
             }
             Ok(())
-        })
+        });
+        tracing::debug!(
+            device = device_name,
+            index = device_index,
+            total_ms = elapsed_ms(started),
+            ok = result.is_ok(),
+            "UVC adjust_pan_tilt"
+        );
+        result
     }
 
     pub fn adjust_zoom(
