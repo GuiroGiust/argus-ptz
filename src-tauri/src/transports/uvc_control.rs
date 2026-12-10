@@ -602,7 +602,9 @@ mod backend {
             ok = result.is_ok(),
             "UVC Get"
         );
-        result
+        // Get writes the raw value through the pointer and returns Result<()>.
+        result?;
+        Ok(value)
     }
 
     unsafe fn set_value(ctrl: &IAMCameraControl, prop: i32, value: i32) -> TransportResult<()> {
