@@ -268,6 +268,9 @@ pub async fn remove_camera(
     };
 
     emit_camera_mutation(&app, crate::events::CAMERA_REMOVED, &id, &report);
+
+    crate::commands::window_commands::refresh_popout_title(&app, &state);
+
     Ok(())
 }
 
@@ -294,6 +297,8 @@ pub async fn select_active_camera(
     };
 
     emit_camera_mutation(&app, crate::events::CAMERA_SELECTED, &id, &report);
+
+    crate::commands::window_commands::refresh_popout_title(&app, &state);
 
     // Fire-and-forget OBS scene switch when enabled + mapped.
     let obs = state.obs_service.clone();
@@ -326,6 +331,8 @@ pub async fn clear_active_camera(app: AppHandle, state: State<'_, AppState>) -> 
             &report,
         );
     }
+
+    crate::commands::window_commands::refresh_popout_title(&app, &state);
 
     Ok(())
 }
