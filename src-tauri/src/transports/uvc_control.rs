@@ -127,6 +127,13 @@ mod last_commanded {
         let mut m = map().lock().unwrap_or_else(|e| e.into_inner());
         m.insert((device.to_string(), index, prop), (value, Instant::now()));
     }
+
+    /// Drop a remembered position so the next separate step reads the device.
+    /// Velocity control does not know the absolute position it left the gimbal in.
+    pub fn forget(device: &str, index: u32, prop: i32) {
+        let mut m = map().lock().unwrap_or_else(|e| e.into_inner());
+        m.remove(&(device.to_string(), index, prop));
+    }
 }
 
 /// App pan sign -> UVC device sign. On UVC CT the OBSBOT pans opposite to the app's
@@ -139,6 +146,163 @@ const TILT_SIGN: f64 = 1.0;
 
 fn flip_pan_tilt(pan: f64, tilt: f64) -> (f64, f64) {
     (pan * PAN_SIGN, tilt * TILT_SIGN)
+}
+
+/// How one tick sends pan and tilt. Chosen once per open, and again if a
+/// combined SET fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanTiltMode {
+    /// `KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE`: both speeds, one call.
+    CombinedRelative,
+    /// `KSPROPERTY_CAMERACONTROL_PANTILT`: both positions, one call.
+    CombinedAbsolute,
+    /// Today's path: `IAMCameraControl` Pan, then Tilt.
+    Separate,
+}
+
+impl PanTiltMode {
+    fn as_log(self) -> &'static str {
+        match self {
+            Self::CombinedRelative => "combined_relative",
+            Self::CombinedAbsolute => "combined_absolute",
+            Self::Separate => "separate",
+        }
+    }
+}
+
+/// Signed or unsigned speed limits reported by the camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpeedRange {
+    min: i32,
+    max: i32,
+}
+
+/// Joystick path. Relative wins. A failed combined SET forces the separate path
+/// even when the other combined property is still available for presets.
+fn select_move_mode(relative_ok: bool, absolute_ok: bool, force_separate: bool) -> PanTiltMode {
+    if force_separate {
+        PanTiltMode::Separate
+    } else if relative_ok {
+        PanTiltMode::CombinedRelative
+    } else if absolute_ok {
+        PanTiltMode::CombinedAbsolute
+    } else {
+        PanTiltMode::Separate
+    }
+}
+
+/// Map one stick axis onto the device speed range. A released axis is 0 so a
+/// combined relative stop is the pair `(0, 0)`.
+fn map_axis_speed(axis: f64, speed: f64, range: SpeedRange) -> i32 {
+    if axis.abs() < 0.01 || speed.abs() < 0.01 {
+        return 0;
+    }
+    let t = (axis.signum() * (axis.abs() * speed).min(1.0)).clamp(-1.0, 1.0);
+    if range.min < 0 && range.max > 0 {
+        let value = if t > 0.0 {
+            (t * range.max as f64).round() as i32
+        } else {
+            (t.abs() * range.min as f64).round() as i32
+        };
+        let value = if value == 0 {
+            if t > 0.0 { 1 } else { -1 }
+        } else {
+            value
+        };
+        return value.clamp(range.min, range.max);
+    }
+    let lo = range.min.max(0);
+    let hi = range.max.max(lo).max(1);
+    let mag = (lo as f64 + (hi - lo) as f64 * t.abs()).round() as i32;
+    let mag = mag.clamp(lo, hi).max(1);
+    if t < 0.0 { -mag } else { mag }
+}
+
+fn combined_relative_axes(
+    pan: f64,
+    tilt: f64,
+    speed: f64,
+    pan_range: SpeedRange,
+    tilt_range: SpeedRange,
+) -> (i32, i32) {
+    (
+        map_axis_speed(pan, speed, pan_range),
+        map_axis_speed(tilt, speed, tilt_range),
+    )
+}
+
+/// `KSPROPERTY_TYPE_SET` bit in a `KSPROPERTY_DESCRIPTION.AccessFlags`.
+const KS_SUPPORT_SET: u32 = 2;
+/// `KSPROPERTY_MEMBER_RANGES` / `KSPROPERTY_MEMBER_STEPPEDRANGES`.
+const KS_MEMBER_RANGES: u32 = 1;
+const KS_MEMBER_STEPPED: u32 = 2;
+
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_i32_le(buf: &[u8], off: usize) -> Option<i32> {
+    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+    Some(i32::from_le_bytes(bytes))
+}
+
+fn basic_support_can_set(buf: &[u8]) -> bool {
+    read_u32_le(buf, 0).is_some_and(|flags| flags & KS_SUPPORT_SET != 0)
+}
+
+/// Pan and tilt speed ranges from a `KSPROPERTY_TYPE_BASICSUPPORT` buffer.
+/// The header is the 40-byte `KSPROPERTY_DESCRIPTION` from the windows 0.61
+/// bindings (`KSIDENTIFIER` is 24 bytes). Member lists follow that header.
+/// `DescriptionSize` is the whole blob, so it bounds the read rather than
+/// locating the lists. The first list is pan, the second is tilt. One list
+/// is used for both axes.
+fn speed_ranges_from_basic_support(buf: &[u8]) -> Option<(SpeedRange, SpeedRange)> {
+    if buf.len() < 40 {
+        return None;
+    }
+    let desc_size = read_u32_le(buf, 4)? as usize;
+    // A size of exactly the header is often left at `sizeof` while the member
+    // bytes still follow. A larger size is the documented end of the blob.
+    let end = if desc_size > 40 {
+        desc_size.min(buf.len())
+    } else {
+        buf.len()
+    };
+    let members = read_u32_le(buf, 32)? as usize;
+    let mut off = 40;
+    let mut ranges = Vec::new();
+    for _ in 0..members.min(4) {
+        if off + 16 > end {
+            break;
+        }
+        let flags = read_u32_le(buf, off)?;
+        let members_size = read_u32_le(buf, off + 4)? as usize;
+        let count = read_u32_le(buf, off + 8)? as usize;
+        off += 16;
+        let stride = if members_size == 0 {
+            if flags == KS_MEMBER_RANGES { 8 } else { 16 }
+        } else {
+            members_size
+        };
+        if (flags == KS_MEMBER_RANGES || flags == KS_MEMBER_STEPPED) && count > 0 {
+            let base = if flags == KS_MEMBER_STEPPED { off + 8 } else { off };
+            if base + 8 <= end {
+                if let (Some(min), Some(max)) = (read_i32_le(buf, base), read_i32_le(buf, base + 4))
+                {
+                    if max >= min {
+                        ranges.push(SpeedRange { min, max });
+                    }
+                }
+            }
+        }
+        off = off.saturating_add(stride.saturating_mul(count.max(1)));
+    }
+    match ranges.as_slice() {
+        [pan, tilt, ..] => Some((*pan, *tilt)),
+        [only] => Some((*only, *only)),
+        [] => None,
+    }
 }
 
 
@@ -363,12 +527,16 @@ impl CameraTransport for UvcControlTransport {
         tilt: f64,
         speed: f64,
     ) -> TransportResult<()> {
-        if pan.abs() < 0.01 && tilt.abs() < 0.01 {
-            // Absolute UVC CT has no continuous "stop" — holding position is a no-op.
-            return Ok(());
-        }
         let (pan, tilt) = flip_pan_tilt(pan.clamp(-1.0, 1.0), tilt.clamp(-1.0, 1.0));
-        let speed = speed.clamp(0.0, 1.0).max(0.05);
+        // Near-zero is a stop. Combined relative must deliver (0, 0). The
+        // separate Pan/Tilt path treats that as a no-op inside the worker,
+        // because an absolute position has nothing to cancel.
+        let stopping = pan.abs() < 0.01 && tilt.abs() < 0.01;
+        let speed = if stopping {
+            0.0
+        } else {
+            speed.clamp(0.0, 1.0).max(0.05)
+        };
         expect_unit(
             self.perform(DeviceOp::AdjustPanTilt { pan, tilt, speed })
                 .await?,
@@ -467,12 +635,18 @@ enum DeviceOut {
 #[cfg(windows)]
 mod backend {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::sync::{Mutex, OnceLock};
     use windows::core::{Interface, GUID};
     use windows::Win32::Media::DirectShow::{
         IBaseFilter, ICreateDevEnum, IAMCameraControl, CameraControl_Flags_Manual,
         CameraControl_Focus, CameraControl_Pan, CameraControl_Tilt, CameraControl_Zoom,
+    };
+    use windows::Win32::Media::KernelStreaming::{
+        IKsControl, KSIDENTIFIER, KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL,
+        KSPROPERTY_CAMERACONTROL_PANTILT, KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE,
+        KSPROPERTY_CAMERACONTROL_S2, KSPROPERTY_TYPE_BASICSUPPORT, KSPROPERTY_TYPE_SET,
+        PROPSETID_VIDCAP_CAMERACONTROL,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CreateBindCtx, CLSCTX_INPROC_SERVER,
@@ -711,6 +885,159 @@ mod backend {
         }
     }
 
+    fn u32_len(len: usize) -> u32 {
+        u32::try_from(len).unwrap_or(u32::MAX)
+    }
+
+    fn prop_id(id: i32) -> u32 {
+        u32::try_from(id).unwrap_or(0)
+    }
+
+    fn announce_mode(logged: &Cell<Option<PanTiltMode>>, mode: PanTiltMode) {
+        if logged.get() == Some(mode) {
+            return;
+        }
+        logged.set(Some(mode));
+        match mode {
+            PanTiltMode::CombinedRelative => tracing::info!("uvc pantilt mode=combined_relative"),
+            PanTiltMode::CombinedAbsolute => tracing::info!("uvc pantilt mode=combined_absolute"),
+            PanTiltMode::Separate => tracing::info!("uvc pantilt mode=separate"),
+        }
+    }
+
+    unsafe fn write_property_id(id: &mut KSIDENTIFIER, prop_id: u32, flags: u32) {
+        id.Anonymous.Anonymous.Set = PROPSETID_VIDCAP_CAMERACONTROL;
+        id.Anonymous.Anonymous.Id = prop_id;
+        id.Anonymous.Anonymous.Flags = flags;
+    }
+
+    /// `KSPROPERTY_TYPE_BASICSUPPORT` for one camera-control property.
+    /// `(false, None)` when the property is missing.
+    unsafe fn probe_property(
+        ks: &IKsControl,
+        prop_id: u32,
+    ) -> (bool, Option<(SpeedRange, SpeedRange)>) {
+        let mut ident = KSIDENTIFIER::default();
+        write_property_id(&mut ident, prop_id, KSPROPERTY_TYPE_BASICSUPPORT);
+        let mut buf = [0u8; 512];
+        let mut returned = 0u32;
+        if ks
+            .KsProperty(
+                &ident,
+                u32_len(std::mem::size_of::<KSIDENTIFIER>()),
+                buf.as_mut_ptr().cast(),
+                u32_len(buf.len()),
+                &mut returned,
+            )
+            .is_err()
+        {
+            return (false, None);
+        }
+        let n = if returned == 0 {
+            buf.len()
+        } else {
+            usize::try_from(returned).unwrap_or(0).min(buf.len())
+        };
+        let slice = &buf[..n];
+        (
+            basic_support_can_set(slice),
+            speed_ranges_from_basic_support(slice),
+        )
+    }
+
+    /// One probe per open. A missing `IKsControl` or a failed basicsupport
+    /// query leaves the session on separate Pan/Tilt.
+    fn probe_pantilt(
+        filter: &IBaseFilter,
+    ) -> (Option<IKsControl>, bool, bool, SpeedRange, SpeedRange) {
+        let fallback = SpeedRange { min: 1, max: 1 };
+        let ks = match filter.cast::<IKsControl>() {
+            Ok(ks) => ks,
+            Err(e) => {
+                tracing::debug!(error = %e, "uvc IKsControl unavailable");
+                return (None, false, false, fallback, fallback);
+            }
+        };
+        let (relative_ok, ranges) = unsafe {
+            probe_property(&ks, prop_id(KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE.0))
+        };
+        let (absolute_ok, _) =
+            unsafe { probe_property(&ks, prop_id(KSPROPERTY_CAMERACONTROL_PANTILT.0)) };
+        let (pan_speed, tilt_speed) = if relative_ok {
+            ranges.unwrap_or_else(|| {
+                tracing::debug!("uvc pantilt relative range defaulted");
+                (fallback, fallback)
+            })
+        } else {
+            (fallback, fallback)
+        };
+        (Some(ks), relative_ok, absolute_ok, pan_speed, tilt_speed)
+    }
+
+    /// One `KSPROPERTY_CAMERACONTROL_S2` set: Value1 is pan, Value2 is tilt.
+    unsafe fn ks_set_pair(
+        ks: &IKsControl,
+        prop_id: u32,
+        value1: i32,
+        value2: i32,
+    ) -> TransportResult<()> {
+        let started = Instant::now();
+        let mut prop = KSPROPERTY_CAMERACONTROL_S2::default();
+        write_property_id(&mut prop.Property, prop_id, KSPROPERTY_TYPE_SET);
+        prop.Value1 = value1;
+        prop.Value2 = value2;
+        prop.Flags = u32::try_from(KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL).unwrap_or(2);
+        let mut returned = 0u32;
+        let len = u32_len(std::mem::size_of::<KSPROPERTY_CAMERACONTROL_S2>());
+        // The identifier is the first field. Both pointers alias that one
+        // struct for the duration of the call, which is the KS SET shape.
+        let ptr = &mut prop as *mut KSPROPERTY_CAMERACONTROL_S2;
+        let result = ks
+            .KsProperty(
+                ptr.cast::<KSIDENTIFIER>(),
+                len,
+                ptr.cast::<std::ffi::c_void>(),
+                len,
+                &mut returned,
+            )
+            .map_err(|e| {
+                AppError::Internal(format!(
+                    "KsProperty pantilt set failed (id={prop_id}, pan={value1}, tilt={value2}): {e}"
+                ))
+            });
+        tracing::debug!(
+            prop_id,
+            value1,
+            value2,
+            set_ms = elapsed_ms(started),
+            ok = result.is_ok(),
+            "UVC pantilt KsProperty"
+        );
+        result
+    }
+
+    /// Next raw position for one axis, and whether it differs from the base.
+    unsafe fn planned_axis(
+        ctrl: &IAMCameraControl,
+        device_name: &str,
+        device_index: u32,
+        r: PropRange,
+        prop: i32,
+        axis: f64,
+        speed: f64,
+    ) -> TransportResult<(i32, bool)> {
+        let last = last_commanded::get(device_name, device_index, prop);
+        let cur = if let Some(value) = settled_readback(last) {
+            value
+        } else {
+            get_value(ctrl, prop)?
+        };
+        Ok(match relative_target(&r, cur, last, axis, speed) {
+            Some(next) => (next, true),
+            None => (cur, false),
+        })
+    }
+
     /// One relative tick on one axis; see [`relative_target`](super::relative_target).
     unsafe fn step_axis(
         ctrl: &IAMCameraControl,
@@ -754,8 +1081,16 @@ mod backend {
         ctrl: IAMCameraControl,
         // Held so the filter object stays alive with the control pointer.
         _filter: IBaseFilter,
+        ks: Option<IKsControl>,
         caps: DeviceCaps,
         friendly: String,
+        pan_speed: SpeedRange,
+        tilt_speed: SpeedRange,
+        relative_ok: Cell<bool>,
+        absolute_ok: Cell<bool>,
+        /// A combined SET failed. Moves stay on separate Pan/Tilt until reopen.
+        force_separate: Cell<bool>,
+        logged_mode: Cell<Option<PanTiltMode>>,
     }
 
     fn open_session(device_name: &str, device_index: u32) -> TransportResult<OpenDevice> {
@@ -781,12 +1116,231 @@ mod backend {
                 "Device '{friendly}' exposes no pan/tilt/zoom camera controls"
             )));
         }
-        Ok(OpenDevice {
+        let (ks, relative_ok, absolute_ok, pan_speed, tilt_speed) = probe_pantilt(&filter);
+        let dev = OpenDevice {
             ctrl,
             _filter: filter,
+            ks,
             caps,
             friendly,
-        })
+            pan_speed,
+            tilt_speed,
+            relative_ok: Cell::new(relative_ok),
+            absolute_ok: Cell::new(absolute_ok),
+            force_separate: Cell::new(false),
+            logged_mode: Cell::new(None),
+        };
+        announce_mode(
+            &dev.logged_mode,
+            select_move_mode(relative_ok, absolute_ok, false),
+        );
+        Ok(dev)
+    }
+
+    unsafe fn adjust_separate(
+        dev: &OpenDevice,
+        device_name: &str,
+        device_index: u32,
+        pan: f64,
+        tilt: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        if pan.abs() >= 0.01 {
+            if let Some(r) = dev.caps.pan {
+                step_axis(
+                    &dev.ctrl,
+                    device_name,
+                    device_index,
+                    r,
+                    CameraControl_Pan.0,
+                    pan,
+                    speed,
+                )?;
+            } else {
+                tracing::warn!("UVC pan not supported on this device");
+            }
+        }
+        if tilt.abs() >= 0.01 {
+            if let Some(r) = dev.caps.tilt {
+                step_axis(
+                    &dev.ctrl,
+                    device_name,
+                    device_index,
+                    r,
+                    CameraControl_Tilt.0,
+                    tilt,
+                    speed,
+                )?;
+            } else {
+                tracing::warn!("UVC tilt not supported on this device");
+            }
+        }
+        Ok(())
+    }
+
+    fn fall_back_to_separate(dev: &OpenDevice) {
+        dev.force_separate.set(true);
+        announce_mode(&dev.logged_mode, PanTiltMode::Separate);
+    }
+
+    unsafe fn adjust_combined_relative(
+        dev: &OpenDevice,
+        device_name: &str,
+        device_index: u32,
+        pan: f64,
+        tilt: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        let Some(ks) = dev.ks.as_ref() else {
+            fall_back_to_separate(dev);
+            return adjust_separate(dev, device_name, device_index, pan, tilt, speed);
+        };
+        let (pan_v, tilt_v) =
+            combined_relative_axes(pan, tilt, speed, dev.pan_speed, dev.tilt_speed);
+        let id = prop_id(KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE.0);
+        if let Err(e) = ks_set_pair(ks, id, pan_v, tilt_v) {
+            tracing::debug!(error = %e, "uvc combined relative set failed");
+            fall_back_to_separate(dev);
+            return adjust_separate(dev, device_name, device_index, pan, tilt, speed);
+        }
+        // Speeds are not positions. The next separate tick has to read the device.
+        last_commanded::forget(device_name, device_index, CameraControl_Pan.0);
+        last_commanded::forget(device_name, device_index, CameraControl_Tilt.0);
+        Ok(())
+    }
+
+    unsafe fn adjust_combined_absolute(
+        dev: &OpenDevice,
+        device_name: &str,
+        device_index: u32,
+        pan: f64,
+        tilt: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        let (Some(ks), Some(pan_r), Some(tilt_r)) = (dev.ks.as_ref(), dev.caps.pan, dev.caps.tilt)
+        else {
+            dev.absolute_ok.set(false);
+            fall_back_to_separate(dev);
+            return adjust_separate(dev, device_name, device_index, pan, tilt, speed);
+        };
+        let (pan_v, pan_changed) = planned_axis(
+            &dev.ctrl,
+            device_name,
+            device_index,
+            pan_r,
+            CameraControl_Pan.0,
+            pan,
+            speed,
+        )?;
+        let (tilt_v, tilt_changed) = planned_axis(
+            &dev.ctrl,
+            device_name,
+            device_index,
+            tilt_r,
+            CameraControl_Tilt.0,
+            tilt,
+            speed,
+        )?;
+        // A released stick holds the current pair. Nothing to send.
+        if !pan_changed && !tilt_changed {
+            return Ok(());
+        }
+        let id = prop_id(KSPROPERTY_CAMERACONTROL_PANTILT.0);
+        if let Err(e) = ks_set_pair(ks, id, pan_v, tilt_v) {
+            tracing::debug!(error = %e, "uvc combined absolute set failed");
+            dev.absolute_ok.set(false);
+            fall_back_to_separate(dev);
+            return adjust_separate(dev, device_name, device_index, pan, tilt, speed);
+        }
+        last_commanded::set(device_name, device_index, CameraControl_Pan.0, pan_v);
+        last_commanded::set(device_name, device_index, CameraControl_Tilt.0, tilt_v);
+        Ok(())
+    }
+
+    unsafe fn adjust_pan_tilt(
+        dev: &OpenDevice,
+        device_name: &str,
+        device_index: u32,
+        pan: f64,
+        tilt: f64,
+        speed: f64,
+    ) -> TransportResult<()> {
+        let mode = select_move_mode(
+            dev.relative_ok.get(),
+            dev.absolute_ok.get(),
+            dev.force_separate.get(),
+        );
+        announce_mode(&dev.logged_mode, mode);
+        match mode {
+            PanTiltMode::CombinedRelative => {
+                adjust_combined_relative(dev, device_name, device_index, pan, tilt, speed)
+            }
+            PanTiltMode::CombinedAbsolute => {
+                adjust_combined_absolute(dev, device_name, device_index, pan, tilt, speed)
+            }
+            PanTiltMode::Separate => {
+                adjust_separate(dev, device_name, device_index, pan, tilt, speed)
+            }
+        }
+    }
+
+    unsafe fn set_pan_tilt_absolute(
+        dev: &OpenDevice,
+        device_name: &str,
+        device_index: u32,
+        pan: f64,
+        tilt: f64,
+    ) -> TransportResult<()> {
+        if dev.absolute_ok.get() {
+            if let (Some(ks), Some(pr), Some(tr)) = (dev.ks.as_ref(), dev.caps.pan, dev.caps.tilt) {
+                let pan_v = pr.denorm(pan);
+                let tilt_v = tr.denorm(tilt);
+                let id = prop_id(KSPROPERTY_CAMERACONTROL_PANTILT.0);
+                match ks_set_pair(ks, id, pan_v, tilt_v) {
+                    Ok(()) => {
+                        last_commanded::set(device_name, device_index, CameraControl_Pan.0, pan_v);
+                        last_commanded::set(
+                            device_name,
+                            device_index,
+                            CameraControl_Tilt.0,
+                            tilt_v,
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "uvc combined absolute preset failed");
+                        dev.absolute_ok.set(false);
+                        if !dev.relative_ok.get() || dev.force_separate.get() {
+                            announce_mode(&dev.logged_mode, PanTiltMode::Separate);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(r) = dev.caps.pan {
+            set_absolute(
+                &dev.ctrl,
+                device_name,
+                device_index,
+                CameraControl_Pan.0,
+                r.denorm(pan),
+            )?;
+        }
+        if let Some(r) = dev.caps.tilt {
+            set_absolute(
+                &dev.ctrl,
+                device_name,
+                device_index,
+                CameraControl_Tilt.0,
+                r.denorm(tilt),
+            )?;
+        }
+        if dev.caps.pan.is_none() && dev.caps.tilt.is_none() {
+            return Err(AppError::Internal(
+                "UVC pan/tilt absolute not supported".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn exec_op(
@@ -815,37 +1369,7 @@ mod backend {
             }
             DeviceOp::AdjustPanTilt { pan, tilt, speed } => {
                 unsafe {
-                    if pan.abs() >= 0.01 {
-                        if let Some(r) = dev.caps.pan {
-                            step_axis(
-                                &dev.ctrl,
-                                device_name,
-                                device_index,
-                                r,
-                                CameraControl_Pan.0,
-                                *pan,
-                                *speed,
-                            )?;
-                        } else {
-                            tracing::warn!("UVC pan not supported on this device");
-                        }
-                    }
-                    if tilt.abs() >= 0.01 {
-                        if let Some(r) = dev.caps.tilt {
-                            // Screen-up is usually positive tilt stick; many UVC devices invert — leave raw.
-                            step_axis(
-                                &dev.ctrl,
-                                device_name,
-                                device_index,
-                                r,
-                                CameraControl_Tilt.0,
-                                *tilt,
-                                *speed,
-                            )?;
-                        } else {
-                            tracing::warn!("UVC tilt not supported on this device");
-                        }
-                    }
+                    adjust_pan_tilt(dev, device_name, device_index, *pan, *tilt, *speed)?;
                 }
                 Ok(DeviceOut::Unit)
             }
@@ -868,29 +1392,7 @@ mod backend {
             }
             DeviceOp::SetPanTilt { pan, tilt } => {
                 unsafe {
-                    if let Some(r) = dev.caps.pan {
-                        set_absolute(
-                            &dev.ctrl,
-                            device_name,
-                            device_index,
-                            CameraControl_Pan.0,
-                            r.denorm(*pan),
-                        )?;
-                    }
-                    if let Some(r) = dev.caps.tilt {
-                        set_absolute(
-                            &dev.ctrl,
-                            device_name,
-                            device_index,
-                            CameraControl_Tilt.0,
-                            r.denorm(*tilt),
-                        )?;
-                    }
-                }
-                if dev.caps.pan.is_none() && dev.caps.tilt.is_none() {
-                    return Err(AppError::Internal(
-                        "UVC pan/tilt absolute not supported".into(),
-                    ));
+                    set_pan_tilt_absolute(dev, device_name, device_index, *pan, *tilt)?;
                 }
                 Ok(DeviceOut::Unit)
             }
@@ -1121,12 +1623,14 @@ mod backend {
             let _built = match op {
                 DeviceOp::Probe => DeviceOut::Text(format!("{device_name}#{device_index}")),
                 DeviceOp::AdjustPanTilt { pan, tilt, speed } => {
-                    let _ = (
-                        pan,
-                        tilt,
-                        speed,
-                        settled_readback(last_commanded::get(device_name, device_index, 0)),
-                    );
+                    let mode = select_move_mode(false, false, true);
+                    let _ = mode.as_log();
+                    let range = SpeedRange { min: -1, max: 1 };
+                    let _ = combined_relative_axes(*pan, *tilt, *speed, range, range);
+                    let _ = basic_support_can_set(&[]);
+                    let _ = speed_ranges_from_basic_support(&[]);
+                    let _ = settled_readback(last_commanded::get(device_name, device_index, 0));
+                    last_commanded::forget(device_name, device_index, 0);
                     DeviceOut::Unit
                 }
                 DeviceOp::AdjustZoom { zoom, speed } => {
@@ -1491,5 +1995,130 @@ mod tests {
             None
         );
         assert_eq!(settled_readback(Some((10, SETTLED))), None);
+    }
+
+    fn push_u32(buf: &mut Vec<u8>, value: u32) {
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_i32(buf: &mut Vec<u8>, value: i32) {
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Stepped pan then a plain tilt range, with `DescriptionSize` set to the
+    /// whole blob so the parser must not treat that size as the member offset.
+    #[test]
+    fn basic_support_parses_pan_and_tilt_ranges() {
+        let mut buf = Vec::new();
+        push_u32(&mut buf, KS_SUPPORT_SET | 1);
+        push_u32(&mut buf, 0);
+        buf.extend_from_slice(&[0u8; 24]);
+        push_u32(&mut buf, 2);
+        push_u32(&mut buf, 0);
+        assert_eq!(buf.len(), 40);
+        push_u32(&mut buf, KS_MEMBER_STEPPED);
+        push_u32(&mut buf, 16);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 0);
+        push_i32(&mut buf, -10);
+        push_i32(&mut buf, 10);
+        push_u32(&mut buf, KS_MEMBER_RANGES);
+        push_u32(&mut buf, 8);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 0);
+        push_i32(&mut buf, 1);
+        push_i32(&mut buf, 8);
+        let total = u32::try_from(buf.len()).unwrap();
+        buf[4..8].copy_from_slice(&total.to_le_bytes());
+
+        assert!(basic_support_can_set(&buf));
+        assert_eq!(
+            speed_ranges_from_basic_support(&buf),
+            Some((
+                SpeedRange { min: -10, max: 10 },
+                SpeedRange { min: 1, max: 8 },
+            ))
+        );
+    }
+
+    #[test]
+    fn basic_support_one_list_covers_both_axes_and_get_only_is_not_set() {
+        let mut buf = Vec::new();
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 40);
+        buf.extend_from_slice(&[0u8; 24]);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, KS_MEMBER_RANGES);
+        push_u32(&mut buf, 8);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 0);
+        push_i32(&mut buf, -5);
+        push_i32(&mut buf, 5);
+
+        assert!(!basic_support_can_set(&buf));
+        assert_eq!(
+            speed_ranges_from_basic_support(&buf),
+            Some((SpeedRange { min: -5, max: 5 }, SpeedRange { min: -5, max: 5 }))
+        );
+        assert!(!basic_support_can_set(&[0, 0, 0, 0]));
+        assert_eq!(speed_ranges_from_basic_support(&[0u8; 8]), None);
+    }
+
+    #[test]
+    fn combined_relative_stop_is_zero_zero() {
+        let signed = SpeedRange { min: -20, max: 20 };
+        let unsigned = SpeedRange { min: 1, max: 10 };
+        assert_eq!(
+            combined_relative_axes(0.0, 0.0, 1.0, signed, unsigned),
+            (0, 0)
+        );
+        assert_eq!(
+            combined_relative_axes(0.009, -0.009, 1.0, signed, signed),
+            (0, 0)
+        );
+        assert_eq!(
+            combined_relative_axes(1.0, -1.0, 0.0, unsigned, unsigned),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn combined_relative_maps_speed_into_device_range() {
+        let signed = SpeedRange { min: -10, max: 10 };
+        assert_eq!(
+            combined_relative_axes(1.0, -1.0, 1.0, signed, signed),
+            (10, -10)
+        );
+        assert_eq!(
+            combined_relative_axes(1.0, -0.5, 0.5, signed, signed),
+            (5, -3)
+        );
+        let unsigned = SpeedRange { min: 1, max: 10 };
+        let (pan, tilt) = combined_relative_axes(1.0, -1.0, 1.0, unsigned, unsigned);
+        assert_eq!((pan, tilt), (10, -10));
+        let (pan, tilt) = combined_relative_axes(1.0, -1.0, 0.5, unsigned, unsigned);
+        assert_eq!(pan, -tilt);
+        assert!((1..=10).contains(&pan), "{pan}");
+    }
+
+    #[test]
+    fn move_mode_prefers_relative_then_absolute_then_separate() {
+        assert_eq!(
+            select_move_mode(true, true, false),
+            PanTiltMode::CombinedRelative
+        );
+        assert_eq!(
+            select_move_mode(false, true, false),
+            PanTiltMode::CombinedAbsolute
+        );
+        assert_eq!(select_move_mode(false, false, false), PanTiltMode::Separate);
+        // A failed combined SET stays on today's separate Pan/Tilt path.
+        assert_eq!(select_move_mode(true, true, true), PanTiltMode::Separate);
+        assert_eq!(PanTiltMode::CombinedRelative.as_log(), "combined_relative");
+        assert_eq!(PanTiltMode::CombinedAbsolute.as_log(), "combined_absolute");
+        assert_eq!(PanTiltMode::Separate.as_log(), "separate");
     }
 }
