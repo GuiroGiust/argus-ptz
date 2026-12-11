@@ -397,6 +397,32 @@ fn motion_gate(elapsed: Duration, pan: MotionAxis, tilt: MotionAxis) -> MotionGa
     }
 }
 
+/// What to do with an unresolved motion check on this tick.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MotionWatchStep {
+    /// Resolved, or this tick is not a move. Leave the baseline alone.
+    Hold,
+    /// Same press. Keep the baseline and the clock.
+    Continue,
+    /// A new press started while the check is still unresolved. Drop the
+    /// baseline and start the 650 ms window over.
+    Reset,
+}
+
+/// The window belongs to the current press. The first moving tick of a new
+/// press, while the previous check has not decided, starts it again.
+#[cfg(any(windows, test))]
+fn motion_watch_step(resolved: bool, press_open: bool, moving: bool) -> MotionWatchStep {
+    if resolved || !moving {
+        MotionWatchStep::Hold
+    } else if press_open {
+        MotionWatchStep::Continue
+    } else {
+        MotionWatchStep::Reset
+    }
+}
+
 /// Sub-step threshold: any raw change on a free axis counts. A full step is
 /// too coarse for a slow stick measured over this window.
 #[cfg(any(windows, test))]
@@ -480,8 +506,12 @@ fn is_idle_stop(op: &DeviceOp) -> bool {
 
 /// Idle debounce fires about every 300 ms. Opening a session or writing KS
 /// `(0, 0)` on each of those is enumeration and bus traffic while nothing is
-/// moving. A stop is sent only when a session is already open and a relative
-/// speed is still latched.
+/// moving.
+///
+/// `worker_latched` lives on the STA thread, not in the open session, so it
+/// survives a device error that drops the session mid-hold. While it is set,
+/// a stop reopens the device and sends `(0, 0)`. With the flag clear, an idle
+/// stop does not open the device and does not write KS.
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdleStopPlan {
@@ -490,11 +520,10 @@ enum IdleStopPlan {
 }
 
 #[cfg(any(windows, test))]
-fn idle_stop_plan(session_open: bool, speed_active: bool) -> IdleStopPlan {
-    if session_open && speed_active {
-        IdleStopPlan::SendStop
-    } else {
-        IdleStopPlan::Noop
+fn idle_stop_plan(session_open: bool, worker_latched: bool) -> IdleStopPlan {
+    match (session_open, worker_latched) {
+        (_, true) => IdleStopPlan::SendStop,
+        (_, false) => IdleStopPlan::Noop,
     }
 }
 
@@ -1325,6 +1354,8 @@ mod backend {
         motion_started: Cell<Option<Instant>>,
         motion_read_fails: Cell<u32>,
         motion_checked: Cell<bool>,
+        /// True after a moving tick of the current press, until the stick is released.
+        motion_press_open: Cell<bool>,
     }
 
     fn open_session(device_name: &str, device_index: u32) -> TransportResult<OpenDevice> {
@@ -1368,6 +1399,7 @@ mod backend {
             motion_started: Cell::new(None),
             motion_read_fails: Cell::new(0),
             motion_checked: Cell::new(false),
+            motion_press_open: Cell::new(false),
         };
         announce_mode(
             &dev.logged_mode,
@@ -1418,6 +1450,26 @@ mod backend {
         dev.motion_baseline.set(None);
         dev.motion_started.set(None);
         dev.motion_read_fails.set(0);
+    }
+
+    /// A moving tick of a new press restarts an unresolved check. Later ticks
+    /// of that same press keep the baseline and the clock.
+    unsafe fn note_motion_sample(dev: &OpenDevice, moving: bool) {
+        match motion_watch_step(
+            dev.motion_checked.get(),
+            dev.motion_press_open.get(),
+            moving,
+        ) {
+            MotionWatchStep::Hold => {}
+            MotionWatchStep::Continue => prepare_motion_baseline(dev),
+            MotionWatchStep::Reset => {
+                clear_motion_watch(dev);
+                prepare_motion_baseline(dev);
+            }
+        }
+        if moving {
+            dev.motion_press_open.set(true);
+        }
     }
 
     /// After the measurement window, an unchanged readback drops the mode that
@@ -1574,9 +1626,7 @@ mod backend {
         let (pan_v, tilt_v) =
             combined_relative_axes(pan, tilt, speed, dev.pan_speed, dev.tilt_speed);
         let moving = pan_v != 0 || tilt_v != 0;
-        if moving {
-            prepare_motion_baseline(dev);
-        }
+        note_motion_sample(dev, moving);
         let id = prop_id(KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE.0);
         if let Err(e) = ks_set_pair(ks, id, pan_v, tilt_v) {
             tracing::debug!(error = %e, "uvc combined relative set failed");
@@ -1630,7 +1680,7 @@ mod backend {
         if !pan_changed && !tilt_changed {
             return Ok(());
         }
-        prepare_motion_baseline(dev);
+        note_motion_sample(dev, true);
         let id = prop_id(KSPROPERTY_CAMERACONTROL_PANTILT.0);
         if let Err(e) = ks_set_pair(ks, id, pan_v, tilt_v) {
             tracing::debug!(error = %e, "uvc combined absolute set failed");
@@ -1664,6 +1714,9 @@ mod backend {
     ) -> TransportResult<()> {
         let stopping = pan.abs() < 0.01 && tilt.abs() < 0.01;
         if stopping {
+            // The next moving tick is a new press, so an unresolved check
+            // starts its window over.
+            dev.motion_press_open.set(false);
             cancel_latched_speed(dev, true, false);
             if !dev.relative_speed_active.get() {
                 return Ok(());
@@ -1837,6 +1890,7 @@ mod backend {
 
     fn run_once(
         session: &RefCell<CachedSession<OpenDevice>>,
+        speed_latched: &Cell<bool>,
         device_name: &str,
         device_index: u32,
         op: &DeviceOp,
@@ -1844,15 +1898,24 @@ mod backend {
         let mut session = session.borrow_mut();
         let started = Instant::now();
         let cached = session.is_open();
-        let speed_active = session
-            .inner
-            .as_ref()
-            .is_some_and(|dev| dev.relative_speed_active.get());
-        if is_idle_stop(op) && idle_stop_plan(cached, speed_active) == IdleStopPlan::Noop {
+        // Nothing latched: do not open, and do not write KS on the debounce.
+        // Latched, including after the session was dropped: reopen and stop.
+        if is_idle_stop(op) && idle_stop_plan(cached, speed_latched.get()) == IdleStopPlan::Noop {
             return Ok(DeviceOut::Unit);
         }
         let mut open = || open_session(device_name, device_index);
-        let mut call = |dev: &OpenDevice| exec_op(dev, device_name, device_index, op);
+        let mut call = |dev: &OpenDevice| {
+            if is_idle_stop(op) && speed_latched.get() {
+                // A fresh session does not remember the speed that was in flight
+                // when the previous handle was dropped.
+                dev.relative_speed_active.set(true);
+            }
+            let result = exec_op(dev, device_name, device_index, op);
+            if result.is_ok() {
+                speed_latched.set(dev.relative_speed_active.get());
+            }
+            result
+        };
         let result = call_cached_reopen_once(&mut session, &mut open, &mut call);
         // Idle debounce reaches the worker with (0, 0). An open failure there
         // must not advance the link-dead streak.
@@ -1876,23 +1939,15 @@ mod backend {
 
     fn serve(
         session: &RefCell<CachedSession<OpenDevice>>,
+        speed_latched: &Cell<bool>,
         req: &WorkerReq,
     ) -> TransportResult<DeviceOut> {
         let name = req.device_name.as_str();
         let index = req.device_index;
         let op = &req.op;
         if is_idle_stop(op) {
-            let plan = {
-                let session = session.borrow();
-                idle_stop_plan(
-                    session.is_open(),
-                    session
-                        .inner
-                        .as_ref()
-                        .is_some_and(|dev| dev.relative_speed_active.get()),
-                )
-            };
-            if plan == IdleStopPlan::Noop {
+            let session_open = session.borrow().is_open();
+            if idle_stop_plan(session_open, speed_latched.get()) == IdleStopPlan::Noop {
                 return Ok(DeviceOut::Unit);
             }
         }
@@ -1900,8 +1955,8 @@ mod backend {
         crate::video::uvc_device_gate::with_control_access(
             name,
             index,
-            || run_once(session, name, index, op),
-            || run_once(session, name, index, op),
+            || run_once(session, speed_latched, name, index, op),
+            || run_once(session, speed_latched, name, index, op),
         )
     }
 
@@ -1998,8 +2053,10 @@ mod backend {
             }
         };
         let session = RefCell::new(CachedSession::<OpenDevice>::new());
+        // Survives a dropped session so a release can still cancel the speed.
+        let speed_latched = Cell::new(false);
         while let Ok(req) = rx.recv() {
-            let result = serve(&session, &req);
+            let result = serve(&session, &speed_latched, &req);
             let _ = req.reply.send(result);
         }
         // Release the filter before CoUninitialize.
@@ -2647,8 +2704,28 @@ mod tests {
     fn idle_stop_does_not_open_or_write_when_nothing_is_latched() {
         assert_eq!(idle_stop_plan(false, false), IdleStopPlan::Noop);
         assert_eq!(idle_stop_plan(true, false), IdleStopPlan::Noop);
-        assert_eq!(idle_stop_plan(false, true), IdleStopPlan::Noop);
+    }
+
+    #[test]
+    fn stop_after_session_drops_while_latched_sends_stop() {
+        // The session is gone. The worker flag is still set, so the stop
+        // reopens the device and sends (0, 0).
+        assert_eq!(idle_stop_plan(false, true), IdleStopPlan::SendStop);
         assert_eq!(idle_stop_plan(true, true), IdleStopPlan::SendStop);
+    }
+
+    #[test]
+    fn new_press_resets_an_unresolved_motion_check() {
+        assert_eq!(
+            motion_watch_step(false, false, true),
+            MotionWatchStep::Reset
+        );
+        assert_eq!(
+            motion_watch_step(false, true, true),
+            MotionWatchStep::Continue
+        );
+        assert_eq!(motion_watch_step(false, true, false), MotionWatchStep::Hold);
+        assert_eq!(motion_watch_step(true, false, true), MotionWatchStep::Hold);
     }
 
     #[test]
