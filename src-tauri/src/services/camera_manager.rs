@@ -296,6 +296,17 @@ impl CameraManager {
         Ok(())
     }
 
+    /// Clear the active camera. Returns the id that was active, if any.
+    pub fn clear_active_camera(&mut self) -> Option<Uuid> {
+        let former = self.active_camera_id.take()?;
+        if let Some(cam) = self.cameras.get_mut(&former) {
+            cam.is_active = false;
+        }
+        self.save();
+        info!(id = %former, "Active camera cleared");
+        Some(former)
+    }
+
     pub fn user_disconnect_epoch(&self, id: &Uuid) -> u64 {
         self.user_disconnects.get(id).copied().unwrap_or(0)
     }
@@ -756,6 +767,21 @@ mod tests {
 
         // First camera should no longer be active
         assert!(!manager.get_camera(&id1).unwrap().is_active);
+    }
+
+    #[test]
+    fn test_clear_active_camera_clears_id_and_flag() {
+        let (mut manager, _dir) = create_manager();
+        let source = create_test_source("Camera 1");
+        let id = source.id;
+        manager.add_camera(source).unwrap();
+        manager.set_active_camera(id).unwrap();
+
+        assert_eq!(manager.clear_active_camera(), Some(id));
+        assert_eq!(manager.get_active_camera_id(), None);
+        assert!(!manager.get_camera(&id).unwrap().is_active);
+        // No active camera to clear: no-op.
+        assert_eq!(manager.clear_active_camera(), None);
     }
 
     #[test]

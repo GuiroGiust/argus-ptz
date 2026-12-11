@@ -9,6 +9,7 @@ const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 const tauri = vi.hoisted(() => ({
   addCamera: vi.fn(),
   updateCamera: vi.fn(),
+  clearActiveCamera: vi.fn(),
   stopVideoPreview: vi.fn(),
   testControlConnection: vi.fn(),
   getErrorMessage: (error: unknown) => {
@@ -26,6 +27,7 @@ const cameraBag = vi.hoisted(() => {
   const state = {
     cameras: [] as CameraSource[],
     error: null as string | null,
+    activeCameraId: null as string | null,
     fetchCameras: vi.fn(async () => {}),
     addCamera: vi.fn(async (source: CameraSource): Promise<CameraSource | null> => {
       try {
@@ -54,6 +56,13 @@ const cameraBag = vi.hoisted(() => {
       }
     }),
     removeCamera: vi.fn(async (_id: string) => {}),
+    clearActiveCamera: vi.fn(async () => {
+      await tauri.clearActiveCamera();
+      state.activeCameraId = null;
+      state.cameras = state.cameras.map((camera) => ({ ...camera, is_active: false }));
+      state.error = null;
+      notify();
+    }),
     clearError: vi.fn(() => {
       if (state.error !== null) {
         state.error = null;
@@ -167,6 +176,7 @@ vi.mock("../uvc/uvc-image-panel", () => ({
 }));
 
 import { CameraConfigPanel } from "./camera-config-dialog";
+import { useToastStore } from "../../stores/toast-store";
 
 function makeCamera(
   overrides: Partial<Omit<CameraSource, "video" | "control" | "uvc">> & {
@@ -265,6 +275,11 @@ async function renderPanel() {
 beforeEach(() => {
   cameraBag.state.cameras = [];
   cameraBag.state.error = null;
+  cameraBag.state.activeCameraId = null;
+  for (const toast of [...useToastStore.getState().toasts]) {
+    useToastStore.getState().dismiss(toast.id);
+  }
+  tauri.clearActiveCamera.mockResolvedValue(undefined);
   tauri.addCamera.mockImplementation(async (source: CameraSource) => ({
     ...source,
     id: "99999999-9999-9999-9999-999999999999",
@@ -719,5 +734,83 @@ describe("CameraConfigPanel", () => {
     fireEvent.change(controlProtocolSelect(), { target: { value: "ViscaUdp" } });
     expect(screen.getByRole("spinbutton", { name: "Port" })).toHaveProperty("value", "52381");
     expect(screen.queryByText("Port must be 1-65535")).toBeNull();
+  });
+});
+
+describe("Test Video deactivates the active camera", () => {
+  function activeUvcCamera() {
+    return makeCamera({
+      id: "cam-active",
+      source_name: "Cam Active",
+      video: { protocol: "Uvc", source_name: "Cam Active", url: "" },
+      control: { protocol: "None" },
+      is_active: true,
+    });
+  }
+
+  it("clears the active camera when starting a preview on it", async () => {
+    const cam = activeUvcCamera();
+    cameraBag.state.cameras = [cam];
+    cameraBag.state.activeCameraId = cam.id;
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: cam.id } });
+    fireEvent.click(screen.getByRole("button", { name: "Test Video" }));
+    await flush();
+
+    expect(tauri.clearActiveCamera).toHaveBeenCalledTimes(1);
+    expect(cameraBag.state.activeCameraId).toBeNull();
+    expect(screen.getByTestId("video-preview")).toBeTruthy();
+  });
+
+  it("does not clear when starting a preview on a non-active camera", async () => {
+    const cam = activeUvcCamera();
+    cameraBag.state.cameras = [cam];
+    cameraBag.state.activeCameraId = "some-other-camera";
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: cam.id } });
+    fireEvent.click(screen.getByRole("button", { name: "Test Video" }));
+    await flush();
+
+    expect(tauri.clearActiveCamera).not.toHaveBeenCalled();
+    expect(screen.getByTestId("video-preview")).toBeTruthy();
+  });
+
+  it("does not clear again when stopping the preview", async () => {
+    const cam = activeUvcCamera();
+    cameraBag.state.cameras = [cam];
+    cameraBag.state.activeCameraId = cam.id;
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: cam.id } });
+    fireEvent.click(screen.getByRole("button", { name: "Test Video" }));
+    await flush();
+    expect(tauri.clearActiveCamera).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Test Video" }));
+    await flush();
+
+    expect(tauri.clearActiveCamera).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("video-preview")).toBeNull();
+  });
+
+  it("pushes an error toast when clearing fails and still starts the preview", async () => {
+    const cam = activeUvcCamera();
+    cameraBag.state.cameras = [cam];
+    cameraBag.state.activeCameraId = cam.id;
+    tauri.clearActiveCamera.mockRejectedValueOnce(new Error("ipc down"));
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: cam.id } });
+    fireEvent.click(screen.getByRole("button", { name: "Test Video" }));
+    await flush();
+
+    expect(screen.getByTestId("video-preview")).toBeTruthy();
+    expect(
+      useToastStore.getState().toasts.some(
+        (toast) => toast.kind === "error" && toast.message.includes("ipc down"),
+      ),
+    ).toBe(true);
   });
 });

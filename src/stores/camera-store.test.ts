@@ -555,6 +555,37 @@ describe("camera store", () => {
     expect(state.error).not.toBe("[object Object]");
   });
 
+  it("clearActiveCamera success clears the active camera", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", is_active: true })],
+      activeCameraId: "cam-1",
+    });
+    h.invoke.mockResolvedValue(undefined);
+
+    await useCameraStore.getState().clearActiveCamera();
+
+    expect(h.invoke).toHaveBeenCalledWith("clear_active_camera");
+    const state = useCameraStore.getState();
+    expect(state.activeCameraId).toBeNull();
+    expect(state.cameras[0]?.is_active).toBe(false);
+  });
+
+  it("clearActiveCamera rejection rethrows, keeps the active camera and leaves store.error empty", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", is_active: true })],
+      activeCameraId: "cam-1",
+    });
+    h.invoke.mockRejectedValue(dto);
+
+    await expect(useCameraStore.getState().clearActiveCamera()).rejects.toBe(dto);
+
+    expect(h.invoke).toHaveBeenCalledWith("clear_active_camera");
+    const state = useCameraStore.getState();
+    expect(state.activeCameraId).toBe("cam-1");
+    expect(state.cameras[0]?.is_active).toBe(true);
+    expect(state.error).toBeNull();
+  });
+
   it("connectCamera rejection stores the dto message and sets Error", async () => {
     useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Disconnected" })] });
     h.invoke.mockRejectedValue(dto);

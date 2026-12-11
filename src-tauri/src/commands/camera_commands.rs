@@ -268,6 +268,9 @@ pub async fn remove_camera(
     };
 
     emit_camera_mutation(&app, crate::events::CAMERA_REMOVED, &id, &report);
+
+    crate::commands::window_commands::refresh_popout_title(&app, &state);
+
     Ok(())
 }
 
@@ -295,6 +298,8 @@ pub async fn select_active_camera(
 
     emit_camera_mutation(&app, crate::events::CAMERA_SELECTED, &id, &report);
 
+    crate::commands::window_commands::refresh_popout_title(&app, &state);
+
     // Fire-and-forget OBS scene switch when enabled + mapped.
     let obs = state.obs_service.clone();
     let cam_id = id.clone();
@@ -303,6 +308,31 @@ pub async fn select_active_camera(
             tracing::debug!(error = %e, "OBS scene switch skipped/failed");
         }
     });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clear_active_camera(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let (former, report) = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        let former = mgr.clear_active_camera();
+        (former, mgr.persist_report())
+    };
+
+    if let Some(id) = former {
+        emit_camera_mutation(
+            &app,
+            crate::events::CAMERA_DESELECTED,
+            &id.to_string(),
+            &report,
+        );
+    }
+
+    crate::commands::window_commands::refresh_popout_title(&app, &state);
 
     Ok(())
 }

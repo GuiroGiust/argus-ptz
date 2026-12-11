@@ -16,6 +16,8 @@ pub const CAMERA_ADDED: &str = "camera-added";
 pub const CAMERA_REMOVED: &str = "camera-removed";
 pub const CAMERA_UPDATED: &str = "camera-updated";
 pub const CAMERA_SELECTED: &str = "camera-selected";
+/// No camera is active anymore. Payload: the id that was active (String).
+pub const CAMERA_DESELECTED: &str = "camera-deselected";
 /// Disk write of camera settings failed. Payload: [`CameraPersistFailedPayload`].
 pub const CAMERA_PERSIST_FAILED: &str = "camera-persist-failed";
 /// A later save succeeded after [`CAMERA_PERSIST_FAILED`]. Emitted once per failure streak.

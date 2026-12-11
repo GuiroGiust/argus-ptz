@@ -59,9 +59,9 @@ function PipIcon({ className }: { className?: string }) {
 function PopoutIcon({ className }: { className?: string }) {
   return (
     <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-      <rect x="3" y="4" width="12" height="10" rx="1.5" />
-      <path d="M13 14h6a1.5 1.5 0 0 0 1.5-1.5V8" />
-      <path d="M16 6l4 4M20 6v4h-4" />
+      <path d="M15 3h6v6" />
+      <path d="M10 14 21 3" />
+      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
     </svg>
   );
 }

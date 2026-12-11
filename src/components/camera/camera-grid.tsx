@@ -224,11 +224,10 @@ function HeroSection({
 
 function activeCameraOf(cameras: CameraSource[], activeCameraId: string | null) {
   const sorted = sortCameras(cameras);
-  const activeId = activeCameraId ?? sorted[0]?.id ?? null;
   return {
     sorted,
-    activeId,
-    activeCamera: sorted.find((c) => c.id === activeId) ?? null,
+    activeId: activeCameraId,
+    activeCamera: sorted.find((c) => c.id === activeCameraId) ?? null,
   };
 }
 

@@ -38,6 +38,10 @@ export function useTauri() {
     return invoke("select_active_camera", { id });
   }
 
+  async function clearActiveCamera(): Promise<void> {
+    return invoke("clear_active_camera");
+  }
+
   async function getActiveCamera(): Promise<CameraSource | null> {
     return invoke("get_active_camera");
   }
@@ -364,6 +368,7 @@ export function useTauri() {
     updateCamera,
     removeCamera,
     selectActiveCamera,
+    clearActiveCamera,
     getActiveCamera,
     connectCamera,
     disconnectCamera,
