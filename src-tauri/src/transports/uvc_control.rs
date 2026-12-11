@@ -527,6 +527,56 @@ fn idle_stop_plan(session_open: bool, worker_latched: bool) -> IdleStopPlan {
     }
 }
 
+/// An idle stop ends the current press, including one the worker skips.
+/// Combined absolute never latches a speed, so those stops do not reach the
+/// device and would otherwise leave the motion window stuck open.
+#[cfg(any(windows, test))]
+fn press_open_after_command(press_open: bool, idle_stop: bool) -> bool {
+    press_open && !idle_stop
+}
+
+/// A fresh session is born unlatched. Hand it the worker latch so a preset
+/// recall cancels a speed that was in flight when the previous handle dropped.
+#[cfg(any(windows, test))]
+fn restore_latch_on_fresh(worker_latched: bool, fresh: bool) -> bool {
+    fresh && worker_latched
+}
+
+/// Which successful calls may replace the worker latch.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LatchCommit {
+    /// Pan/tilt move, stop, or preset. The session flag after the call is truth.
+    FollowSession,
+    /// Pose, zoom, probe. A fresh session's default false must not wipe a latch.
+    KeepWorker,
+}
+
+#[cfg(any(windows, test))]
+fn latch_commit_for(op: &DeviceOp) -> LatchCommit {
+    match op {
+        DeviceOp::AdjustPanTilt { .. } | DeviceOp::SetPanTilt { .. } => LatchCommit::FollowSession,
+        DeviceOp::Probe
+        | DeviceOp::AdjustZoom { .. }
+        | DeviceOp::SetZoom { .. }
+        | DeviceOp::GetPose => LatchCommit::KeepWorker,
+    }
+}
+
+/// Pose, zoom, and probe keep the worker latch. Stops, moves, and preset
+/// recall publish the session flag, which those calls actually change.
+#[cfg(any(windows, test))]
+fn worker_latch_after_success(
+    worker_latched: bool,
+    session_latched: bool,
+    commit: LatchCommit,
+) -> bool {
+    match commit {
+        LatchCommit::FollowSession => session_latched,
+        LatchCommit::KeepWorker => worker_latched,
+    }
+}
+
 /// Open control session kept across PTZ ticks.
 ///
 /// A failed call drops it. The next call re-opens, so a replug or a removed
@@ -1354,7 +1404,8 @@ mod backend {
         motion_started: Cell<Option<Instant>>,
         motion_read_fails: Cell<u32>,
         motion_checked: Cell<bool>,
-        /// True after a moving tick of the current press, until the stick is released.
+        /// True after a moving tick of the current press, until an idle stop.
+        /// The worker clears it even when that stop does not reach the device.
         motion_press_open: Cell<bool>,
     }
 
@@ -1541,12 +1592,22 @@ mod backend {
 
     unsafe fn best_effort_combined_stop(dev: &OpenDevice) {
         let Some(ks) = dev.ks.as_ref() else {
+            // No combined speed can be running without IKsControl. Leaving the
+            // flag set would retry this stop and never clear the worker latch.
+            if dev.relative_speed_active.replace(false) {
+                log_no_ks_stop_once();
+            }
             return;
         };
         let id = prop_id(KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE.0);
         if ks_set_pair(ks, id, 0, 0).is_ok() {
             dev.relative_speed_active.set(false);
         }
+    }
+
+    fn log_no_ks_stop_once() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!("uvc combined stop cleared, no IKsControl"));
     }
 
     fn cancel_latched_speed(dev: &OpenDevice, is_stop: bool, set_failed: bool) {
@@ -1888,6 +1949,19 @@ mod backend {
         }
     }
 
+    /// Every idle stop ends the press, including the ones that return before
+    /// the device is opened. The flag lives on the open session; a closed
+    /// session starts the next press clear.
+    fn end_press_on_idle(session: &CachedSession<OpenDevice>, op: &DeviceOp) {
+        if !is_idle_stop(op) {
+            return;
+        }
+        if let Some(dev) = session.inner.as_ref() {
+            dev.motion_press_open
+                .set(press_open_after_command(dev.motion_press_open.get(), true));
+        }
+    }
+
     fn run_once(
         session: &RefCell<CachedSession<OpenDevice>>,
         speed_latched: &Cell<bool>,
@@ -1898,21 +1972,38 @@ mod backend {
         let mut session = session.borrow_mut();
         let started = Instant::now();
         let cached = session.is_open();
+        // Combined absolute never latches, so this stop is often skipped.
+        // The press flag still has to drop or the next move keeps the old window.
+        end_press_on_idle(&session, op);
         // Nothing latched: do not open, and do not write KS on the debounce.
         // Latched, including after the session was dropped: reopen and stop.
         if is_idle_stop(op) && idle_stop_plan(cached, speed_latched.get()) == IdleStopPlan::Noop {
             return Ok(DeviceOut::Unit);
         }
-        let mut open = || open_session(device_name, device_index);
+        // `open` runs only when the session is empty, including the one reopen
+        // after a cached handle fails. The call then sees that fresh device.
+        let opened = Cell::new(false);
+        let mut open = || {
+            opened.set(true);
+            open_session(device_name, device_index)
+        };
         let mut call = |dev: &OpenDevice| {
-            if is_idle_stop(op) && speed_latched.get() {
+            let fresh = opened.replace(false);
+            if restore_latch_on_fresh(speed_latched.get(), fresh)
+                || (is_idle_stop(op) && speed_latched.get())
+            {
                 // A fresh session does not remember the speed that was in flight
-                // when the previous handle was dropped.
+                // when the previous handle was dropped. Restoring it lets a
+                // preset recall cancel that speed before the absolute move.
                 dev.relative_speed_active.set(true);
             }
             let result = exec_op(dev, device_name, device_index, op);
             if result.is_ok() {
-                speed_latched.set(dev.relative_speed_active.get());
+                speed_latched.set(worker_latch_after_success(
+                    speed_latched.get(),
+                    dev.relative_speed_active.get(),
+                    latch_commit_for(op),
+                ));
             }
             result
         };
@@ -1946,6 +2037,10 @@ mod backend {
         let index = req.device_index;
         let op = &req.op;
         if is_idle_stop(op) {
+            {
+                let guard = session.borrow();
+                end_press_on_idle(&guard, op);
+            }
             let session_open = session.borrow().is_open();
             if idle_stop_plan(session_open, speed_latched.get()) == IdleStopPlan::Noop {
                 return Ok(DeviceOut::Unit);
@@ -2712,6 +2807,49 @@ mod tests {
         // reopens the device and sends (0, 0).
         assert_eq!(idle_stop_plan(false, true), IdleStopPlan::SendStop);
         assert_eq!(idle_stop_plan(true, true), IdleStopPlan::SendStop);
+    }
+
+    #[test]
+    fn idle_stop_clears_the_press_even_when_the_device_is_skipped() {
+        assert!(!press_open_after_command(true, true));
+        assert!(press_open_after_command(true, false));
+        assert!(!press_open_after_command(false, true));
+    }
+
+    #[test]
+    fn fresh_session_restores_latch_and_other_calls_do_not_wipe_it() {
+        assert!(restore_latch_on_fresh(true, true));
+        assert!(!restore_latch_on_fresh(true, false));
+        assert!(!restore_latch_on_fresh(false, true));
+        let pose = latch_commit_for(&DeviceOp::GetPose);
+        assert_eq!(pose, LatchCommit::KeepWorker);
+        assert!(worker_latch_after_success(true, false, pose));
+        assert_eq!(latch_commit_for(&DeviceOp::Probe), LatchCommit::KeepWorker);
+        assert_eq!(
+            latch_commit_for(&DeviceOp::AdjustZoom {
+                zoom: 0.2,
+                speed: 1.0
+            }),
+            LatchCommit::KeepWorker
+        );
+        let preset = latch_commit_for(&DeviceOp::SetPanTilt {
+            pan: 0.0,
+            tilt: 0.0,
+        });
+        assert_eq!(preset, LatchCommit::FollowSession);
+        assert!(!worker_latch_after_success(true, false, preset));
+        let stop = latch_commit_for(&DeviceOp::AdjustPanTilt {
+            pan: 0.0,
+            tilt: 0.0,
+            speed: 0.0,
+        });
+        assert!(!worker_latch_after_success(true, false, stop));
+        let moving = latch_commit_for(&DeviceOp::AdjustPanTilt {
+            pan: 1.0,
+            tilt: 0.0,
+            speed: 1.0,
+        });
+        assert!(worker_latch_after_success(false, true, moving));
     }
 
     #[test]
