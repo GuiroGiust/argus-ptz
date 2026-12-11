@@ -217,9 +217,9 @@ fn map_axis_speed(axis: f64, speed: f64, range: SpeedRange) -> i32 {
         };
         return value.clamp(range.min, range.max);
     }
-    // Unsigned range: the magnitude has to sit inside what the device reported.
-    // A negative command keeps its sign, but -1 is outside a range that starts
-    // at 0, so a stick too small to round up stays 0 instead of becoming -1.
+    // Unsigned range: the magnitude sits inside what the device reported, and
+    // the sign is the direction. A live stick must not round down to 0, including
+    // when the reported minimum is 0 — that would drop a tiny deflection.
     let lo = range.min.max(0);
     let hi = range.max.max(lo);
     if hi == 0 {
@@ -227,11 +227,11 @@ fn map_axis_speed(axis: f64, speed: f64, range: SpeedRange) -> i32 {
     }
     let mag = (lo as f64 + (hi - lo) as f64 * t.abs()).round() as i32;
     let mut mag = mag.clamp(lo, hi);
-    if mag == 0 && lo > 0 {
-        mag = lo;
+    if mag == 0 {
+        mag = 1.min(hi);
     }
     let signed = if t < 0.0 { -mag } else { mag };
-    let mag = signed.saturating_abs().clamp(lo, hi);
+    let mag = signed.saturating_abs().clamp(lo.min(mag), hi);
     if signed < 0 && mag > 0 { -mag } else { mag }
 }
 
@@ -330,39 +330,107 @@ fn speed_ranges_from_basic_support(buf: &[u8]) -> Option<(SpeedRange, SpeedRange
     }
 }
 
-/// Moving ticks to wait before deciding a combined SET is not driving the gimbal.
-/// The OBSBOT readback lags a held move by 2-3 ticks, so this is past that lag.
+/// How long a combined move has to show up before a "didn't move" verdict.
+/// 500 ms of real travel, plus the 2-3 tick (~150 ms) readback lag.
 #[cfg(any(windows, test))]
-const MOTION_CHECK_AFTER: u32 = 6;
+fn motion_window() -> Duration {
+    Duration::from_millis(500) + Duration::from_millis(150)
+}
+
+/// One axis of the motion check. `command` is the signed speed or step sent
+/// this tick. `min`/`max` are the position limits.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug)]
+struct MotionAxis {
+    baseline: i32,
+    command: i32,
+    min: i32,
+    max: i32,
+}
 
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MotionVerdict {
-    KeepWatching,
-    Moved,
-    NotMoved,
+enum MotionGate {
+    /// Too soon, or the stick is still at the slowest nonzero speed.
+    Defer,
+    /// Already against the stop in the commanded direction. Not evidence.
+    Skip,
+    /// Enough time on a free axis faster than ±1. Compare readback.
+    Ready,
 }
 
-/// After [`MOTION_CHECK_AFTER`] moving ticks, unchanged readback means the
-/// combined property is not driving the gimbal.
 #[cfg(any(windows, test))]
-fn motion_verdict(
-    moving_ticks: u32,
-    baseline: (i32, i32),
-    readback: (i32, i32),
-    tolerance: i32,
-) -> MotionVerdict {
-    if moving_ticks < MOTION_CHECK_AFTER {
-        return MotionVerdict::KeepWatching;
-    }
-    let tol = tolerance.max(0);
-    let (bpan, btilt) = baseline;
-    let (pan, tilt) = readback;
-    let moved = (pan - bpan).abs() > tol || (tilt - btilt).abs() > tol;
-    if moved {
-        MotionVerdict::Moved
+fn axis_at_commanded_limit(axis: MotionAxis) -> bool {
+    if axis.command > 0 {
+        axis.baseline >= axis.max
+    } else if axis.command < 0 {
+        axis.baseline <= axis.min
     } else {
-        MotionVerdict::NotMoved
+        false
+    }
+}
+
+/// Whether this sample may decide that a combined SET is not driving the gimbal.
+/// A minimum ±1 speed is deferred, and a baseline already on the commanded
+/// stop is skipped. Neither locks the verdict.
+#[cfg(any(windows, test))]
+fn motion_gate(elapsed: Duration, pan: MotionAxis, tilt: MotionAxis) -> MotionGate {
+    let mut any_fast = false;
+    let mut any_free = false;
+    for axis in [pan, tilt] {
+        if axis.command == 0 || axis.command.abs() <= 1 {
+            continue;
+        }
+        any_fast = true;
+        if !axis_at_commanded_limit(axis) {
+            any_free = true;
+        }
+    }
+    if !any_fast {
+        MotionGate::Defer
+    } else if !any_free {
+        MotionGate::Skip
+    } else if elapsed < motion_window() {
+        MotionGate::Defer
+    } else {
+        MotionGate::Ready
+    }
+}
+
+/// Sub-step threshold: any raw change on a free axis counts. A full step is
+/// too coarse for a slow stick measured over this window.
+#[cfg(any(windows, test))]
+fn motion_moved(pan: MotionAxis, tilt: MotionAxis, now: (i32, i32)) -> bool {
+    [(pan, now.0), (tilt, now.1)].into_iter().any(|(axis, pos)| {
+        axis.command.abs() > 1 && !axis_at_commanded_limit(axis) && (pos - axis.baseline).abs() > 0
+    })
+}
+
+/// What a "didn't move" verdict changes. Relative failure cancels the latched
+/// speed and leaves combined absolute available. Absolute failure does not
+/// clear relative, and it does not pretend a velocity needs cancelling.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NoMoveEffect {
+    cancel_speed: bool,
+    clear_relative: bool,
+    clear_absolute: bool,
+}
+
+#[cfg(any(windows, test))]
+fn no_move_effect(checking_relative: bool) -> NoMoveEffect {
+    if checking_relative {
+        NoMoveEffect {
+            cancel_speed: true,
+            clear_relative: true,
+            clear_absolute: false,
+        }
+    } else {
+        NoMoveEffect {
+            cancel_speed: false,
+            clear_relative: false,
+            clear_absolute: true,
+        }
     }
 }
 
@@ -408,6 +476,26 @@ fn is_idle_stop(op: &DeviceOp) -> bool {
         op,
         DeviceOp::AdjustPanTilt { pan, tilt, .. } if pan.abs() < 0.01 && tilt.abs() < 0.01
     )
+}
+
+/// Idle debounce fires about every 300 ms. Opening a session or writing KS
+/// `(0, 0)` on each of those is enumeration and bus traffic while nothing is
+/// moving. A stop is sent only when a session is already open and a relative
+/// speed is still latched.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleStopPlan {
+    Noop,
+    SendStop,
+}
+
+#[cfg(any(windows, test))]
+fn idle_stop_plan(session_open: bool, speed_active: bool) -> IdleStopPlan {
+    if session_open && speed_active {
+        IdleStopPlan::SendStop
+    } else {
+        IdleStopPlan::Noop
+    }
 }
 
 /// Open control session kept across PTZ ticks.
@@ -1234,7 +1322,7 @@ mod backend {
         /// A non-zero combined relative SET succeeded and has not been cancelled.
         relative_speed_active: Cell<bool>,
         motion_baseline: Cell<Option<(i32, i32)>>,
-        motion_ticks: Cell<u32>,
+        motion_started: Cell<Option<Instant>>,
         motion_read_fails: Cell<u32>,
         motion_checked: Cell<bool>,
     }
@@ -1277,7 +1365,7 @@ mod backend {
             logged_mode: Cell::new(None),
             relative_speed_active: Cell::new(false),
             motion_baseline: Cell::new(None),
-            motion_ticks: Cell::new(0),
+            motion_started: Cell::new(None),
             motion_read_fails: Cell::new(0),
             motion_checked: Cell::new(false),
         };
@@ -1297,10 +1385,18 @@ mod backend {
         Some((pan, tilt))
     }
 
-    fn motion_tolerance(dev: &OpenDevice) -> i32 {
-        let pan = dev.caps.pan.map(|r| r.step).unwrap_or(0);
-        let tilt = dev.caps.tilt.map(|r| r.step).unwrap_or(0);
-        pan.max(tilt).max(0)
+    fn motion_limits(dev: &OpenDevice) -> Option<((i32, i32), (i32, i32))> {
+        let pan = dev.caps.pan?;
+        let tilt = dev.caps.tilt?;
+        Some(((pan.min, pan.max), (tilt.min, tilt.max)))
+    }
+
+    fn note_motion_read_fail(dev: &OpenDevice) {
+        let fails = dev.motion_read_fails.get().saturating_add(1);
+        dev.motion_read_fails.set(fails);
+        if fails >= 3 {
+            dev.motion_checked.set(true);
+        }
     }
 
     /// Position before the first moving combined tick. A few failed reads give
@@ -1310,48 +1406,84 @@ mod backend {
             return;
         }
         match read_pan_tilt_raw(dev) {
-            Some(base) => dev.motion_baseline.set(Some(base)),
-            None => {
-                let fails = dev.motion_read_fails.get().saturating_add(1);
-                dev.motion_read_fails.set(fails);
-                if fails >= 3 {
-                    dev.motion_checked.set(true);
-                }
+            Some(base) => {
+                dev.motion_baseline.set(Some(base));
+                dev.motion_started.set(Some(Instant::now()));
             }
+            None => note_motion_read_fail(dev),
         }
     }
 
-    /// After enough moving ticks, an unchanged readback drops combined mode.
-    unsafe fn finish_motion_check(dev: &OpenDevice) {
+    fn clear_motion_watch(dev: &OpenDevice) {
+        dev.motion_baseline.set(None);
+        dev.motion_started.set(None);
+        dev.motion_read_fails.set(0);
+    }
+
+    /// After the measurement window, an unchanged readback drops the mode that
+    /// was checked. A relative failure sends `(0, 0)` and leaves absolute on.
+    unsafe fn finish_motion_check(
+        dev: &OpenDevice,
+        pan_cmd: i32,
+        tilt_cmd: i32,
+        checking_relative: bool,
+    ) {
         if dev.motion_checked.get() {
             return;
         }
-        let Some(baseline) = dev.motion_baseline.get() else {
+        let (Some(baseline), Some(started), Some((pan_lim, tilt_lim))) = (
+            dev.motion_baseline.get(),
+            dev.motion_started.get(),
+            motion_limits(dev),
+        ) else {
+            if dev.motion_baseline.get().is_some() && motion_limits(dev).is_none() {
+                dev.motion_checked.set(true);
+            }
             return;
         };
-        let ticks = dev.motion_ticks.get().saturating_add(1);
-        dev.motion_ticks.set(ticks);
-        if ticks < MOTION_CHECK_AFTER {
+        let pan = MotionAxis {
+            baseline: baseline.0,
+            command: pan_cmd,
+            min: pan_lim.0,
+            max: pan_lim.1,
+        };
+        let tilt = MotionAxis {
+            baseline: baseline.1,
+            command: tilt_cmd,
+            min: tilt_lim.0,
+            max: tilt_lim.1,
+        };
+        if motion_gate(started.elapsed(), pan, tilt) != MotionGate::Ready {
             return;
         }
         let Some(now) = read_pan_tilt_raw(dev) else {
-            let fails = dev.motion_read_fails.get().saturating_add(1);
-            dev.motion_read_fails.set(fails);
-            if fails >= 3 {
-                dev.motion_checked.set(true);
-            }
+            note_motion_read_fail(dev);
             return;
         };
-        match motion_verdict(ticks, baseline, now, motion_tolerance(dev)) {
-            MotionVerdict::KeepWatching => {}
-            MotionVerdict::Moved => dev.motion_checked.set(true),
-            MotionVerdict::NotMoved => {
-                dev.motion_checked.set(true);
-                dev.relative_speed_active.set(false);
-                dev.relative_ok.set(false);
-                dev.absolute_ok.set(false);
-                fall_back_to_separate(dev);
-            }
+        if motion_moved(pan, tilt, now) {
+            dev.motion_checked.set(true);
+            return;
+        }
+        let effect = no_move_effect(checking_relative);
+        if effect.cancel_speed || dev.relative_speed_active.get() {
+            best_effort_combined_stop(dev);
+        }
+        if effect.clear_relative {
+            dev.relative_ok.set(false);
+        }
+        if effect.clear_absolute {
+            dev.absolute_ok.set(false);
+        }
+        let next = select_move_mode(
+            dev.relative_ok.get(),
+            dev.absolute_ok.get(),
+            dev.force_separate.get(),
+        );
+        announce_mode(&dev.logged_mode, next);
+        if next == PanTiltMode::Separate {
+            dev.motion_checked.set(true);
+        } else {
+            clear_motion_watch(dev);
         }
     }
 
@@ -1430,6 +1562,10 @@ mod backend {
         speed: f64,
     ) -> TransportResult<()> {
         let stopping = pan.abs() < 0.01 && tilt.abs() < 0.01;
+        // A stop with nothing latched must not write KS (0, 0) on every debounce.
+        if stopping && !dev.relative_speed_active.get() {
+            return Ok(());
+        }
         let Some(ks) = dev.ks.as_ref() else {
             cancel_latched_speed(dev, stopping, true);
             fall_back_to_separate(dev);
@@ -1450,7 +1586,7 @@ mod backend {
         }
         dev.relative_speed_active.set(moving);
         if moving {
-            finish_motion_check(dev);
+            finish_motion_check(dev, pan_v, tilt_v, true);
         }
         // Speeds are not positions. The next separate tick has to read the device.
         last_commanded::forget(device_name, device_index, CameraControl_Pan.0);
@@ -1504,7 +1640,17 @@ mod backend {
         }
         last_commanded::set(device_name, device_index, CameraControl_Pan.0, pan_v);
         last_commanded::set(device_name, device_index, CameraControl_Tilt.0, tilt_v);
-        finish_motion_check(dev);
+        let pan_cmd = if pan.abs() < 0.01 {
+            0
+        } else {
+            relative_delta(&pan_r, pan, speed)
+        };
+        let tilt_cmd = if tilt.abs() < 0.01 {
+            0
+        } else {
+            relative_delta(&tilt_r, tilt, speed)
+        };
+        finish_motion_check(dev, pan_cmd, tilt_cmd, false);
         Ok(())
     }
 
@@ -1516,6 +1662,13 @@ mod backend {
         tilt: f64,
         speed: f64,
     ) -> TransportResult<()> {
+        let stopping = pan.abs() < 0.01 && tilt.abs() < 0.01;
+        if stopping {
+            cancel_latched_speed(dev, true, false);
+            if !dev.relative_speed_active.get() {
+                return Ok(());
+            }
+        }
         let mode = select_move_mode(
             dev.relative_ok.get(),
             dev.absolute_ok.get(),
@@ -1542,6 +1695,8 @@ mod backend {
         pan: f64,
         tilt: f64,
     ) -> TransportResult<()> {
+        // A latched relative speed keeps the gimbal running under the preset.
+        cancel_latched_speed(dev, true, false);
         if dev.absolute_ok.get() {
             if let (Some(ks), Some(pr), Some(tr)) = (dev.ks.as_ref(), dev.caps.pan, dev.caps.tilt) {
                 let pan_v = pr.denorm(pan);
@@ -1689,6 +1844,13 @@ mod backend {
         let mut session = session.borrow_mut();
         let started = Instant::now();
         let cached = session.is_open();
+        let speed_active = session
+            .inner
+            .as_ref()
+            .is_some_and(|dev| dev.relative_speed_active.get());
+        if is_idle_stop(op) && idle_stop_plan(cached, speed_active) == IdleStopPlan::Noop {
+            return Ok(DeviceOut::Unit);
+        }
         let mut open = || open_session(device_name, device_index);
         let mut call = |dev: &OpenDevice| exec_op(dev, device_name, device_index, op);
         let result = call_cached_reopen_once(&mut session, &mut open, &mut call);
@@ -1719,6 +1881,21 @@ mod backend {
         let name = req.device_name.as_str();
         let index = req.device_index;
         let op = &req.op;
+        if is_idle_stop(op) {
+            let plan = {
+                let session = session.borrow();
+                idle_stop_plan(
+                    session.is_open(),
+                    session
+                        .inner
+                        .as_ref()
+                        .is_some_and(|dev| dev.relative_speed_active.get()),
+                )
+            };
+            if plan == IdleStopPlan::Noop {
+                return Ok(DeviceOut::Unit);
+            }
+        }
         // Same gate as before: fast path, then yield video and retry once on busy.
         crate::video::uvc_device_gate::with_control_access(
             name,
@@ -2378,9 +2555,11 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_range_does_not_invent_a_negative_outside_zero() {
+    fn unsigned_range_keeps_a_tiny_stick_off_zero() {
         let range = SpeedRange { min: 0, max: 10 };
-        assert_eq!(map_axis_speed(-0.02, 1.0, range), 0);
+        assert_eq!(map_axis_speed(-0.02, 1.0, range), -1);
+        assert_eq!(map_axis_speed(0.02, 1.0, range), 1);
+        assert_eq!(map_axis_speed(0.0, 1.0, range), 0);
         assert_eq!(map_axis_speed(-1.0, 1.0, range), -10);
         assert_eq!(map_axis_speed(1.0, 1.0, range), 10);
         let ranged = SpeedRange { min: 2, max: 8 };
@@ -2411,33 +2590,65 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_readback_after_a_few_moving_ticks_leaves_combined_mode() {
-        let baseline = (10, 20);
+    fn no_move_verdict_stops_relative_and_keeps_absolute() {
+        let relative = no_move_effect(true);
+        assert!(relative.cancel_speed);
+        assert!(relative.clear_relative);
+        assert!(!relative.clear_absolute);
+        let absolute = no_move_effect(false);
+        assert!(!absolute.cancel_speed);
+        assert!(!absolute.clear_relative);
+        assert!(absolute.clear_absolute);
+    }
+
+    fn sample(baseline: i32, command: i32, min: i32, max: i32) -> MotionAxis {
+        MotionAxis {
+            baseline,
+            command,
+            min,
+            max,
+        }
+    }
+
+    #[test]
+    fn motion_check_defers_min_speed_and_skips_a_limit() {
+        let window = motion_window();
+        let early = Duration::from_millis(400);
+        let pan = sample(0, 5, -100, 100);
+        let tilt = sample(0, 0, -50, 50);
+        assert_eq!(motion_gate(early, pan, tilt), MotionGate::Defer);
+        assert_eq!(motion_gate(window, pan, tilt), MotionGate::Ready);
+        // Slowest nonzero speed is not evidence, even after the window.
         assert_eq!(
-            motion_verdict(1, baseline, (10, 20), 1),
-            MotionVerdict::KeepWatching
+            motion_gate(window, sample(0, 1, -100, 100), sample(0, -1, -50, 50)),
+            MotionGate::Defer
         );
+        // Already on the commanded stop.
         assert_eq!(
-            motion_verdict(MOTION_CHECK_AFTER - 1, baseline, (40, 20), 1),
-            MotionVerdict::KeepWatching
+            motion_gate(window, sample(100, 5, -100, 100), sample(-50, -4, -50, 50)),
+            MotionGate::Skip
         );
+        // One axis is free, so the free axis can still be judged.
         assert_eq!(
-            motion_verdict(MOTION_CHECK_AFTER, baseline, (10, 20), 1),
-            MotionVerdict::NotMoved
+            motion_gate(window, sample(100, 5, -100, 100), sample(0, -4, -50, 50)),
+            MotionGate::Ready
         );
-        assert_eq!(
-            motion_verdict(MOTION_CHECK_AFTER, baseline, (11, 20), 1),
-            MotionVerdict::NotMoved,
-            "one step of readback noise is not motion"
-        );
-        assert_eq!(
-            motion_verdict(MOTION_CHECK_AFTER, baseline, (12, 20), 1),
-            MotionVerdict::Moved
-        );
-        assert_eq!(
-            motion_verdict(MOTION_CHECK_AFTER, baseline, (10, 40), 1),
-            MotionVerdict::Moved
-        );
+        // Sub-step: one count is motion. No change is not.
+        assert!(motion_moved(pan, tilt, (1, 0)));
+        assert!(!motion_moved(pan, tilt, (0, 0)));
+        // The axis parked on its stop does not count; the free axis does.
+        let blocked = sample(100, 5, -100, 100);
+        let free = sample(0, -4, -50, 50);
+        assert!(!motion_moved(blocked, free, (100, 0)));
+        assert!(motion_moved(blocked, free, (100, -1)));
+    }
+
+    #[test]
+    fn idle_stop_does_not_open_or_write_when_nothing_is_latched() {
+        assert_eq!(idle_stop_plan(false, false), IdleStopPlan::Noop);
+        assert_eq!(idle_stop_plan(true, false), IdleStopPlan::Noop);
+        assert_eq!(idle_stop_plan(false, true), IdleStopPlan::Noop);
+        assert_eq!(idle_stop_plan(true, true), IdleStopPlan::SendStop);
     }
 
     #[test]
