@@ -898,10 +898,13 @@ mod backend {
             return;
         }
         logged.set(Some(mode));
-        match mode {
-            PanTiltMode::CombinedRelative => tracing::info!("uvc pantilt mode=combined_relative"),
-            PanTiltMode::CombinedAbsolute => tracing::info!("uvc pantilt mode=combined_absolute"),
-            PanTiltMode::Separate => tracing::info!("uvc pantilt mode=separate"),
+        // Static messages so the line is exactly `uvc pantilt mode=<mode>`.
+        // `as_log` is what the non-Windows build and the tests call; matching
+        // on it keeps that method live in this build too.
+        match mode.as_log() {
+            "combined_relative" => tracing::info!("uvc pantilt mode=combined_relative"),
+            "combined_absolute" => tracing::info!("uvc pantilt mode=combined_absolute"),
+            _ => tracing::info!("uvc pantilt mode=separate"),
         }
     }
 
