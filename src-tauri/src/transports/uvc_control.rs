@@ -330,6 +330,129 @@ fn speed_ranges_from_basic_support(buf: &[u8]) -> Option<(SpeedRange, SpeedRange
     }
 }
 
+/// One axis limit from a basicsupport blob. `step` is `SteppingDelta` when
+/// the member is stepped, and absent for a plain bounds range.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KsProbeRange {
+    min: i32,
+    max: i32,
+    step: Option<u32>,
+}
+
+/// Access flags and ranges for the diagnostic line. This does not decide the
+/// pan/tilt mode; [`speed_ranges_from_basic_support`] still does that.
+#[cfg(any(windows, test))]
+fn ks_probe_details(buf: &[u8]) -> (Option<u32>, Vec<KsProbeRange>) {
+    let access = read_u32_le(buf, 0);
+    if buf.len() < 40 {
+        return (access, Vec::new());
+    }
+    let desc_size = read_u32_le(buf, 4).unwrap_or(0) as usize;
+    let end = if desc_size > 40 {
+        desc_size.min(buf.len())
+    } else {
+        buf.len()
+    };
+    let members = read_u32_le(buf, 32).unwrap_or(0) as usize;
+    let mut off = 40usize;
+    let mut ranges = Vec::new();
+    for _ in 0..members.min(4) {
+        if off + 16 > end {
+            break;
+        }
+        let Some(flags) = read_u32_le(buf, off) else {
+            break;
+        };
+        let members_size = read_u32_le(buf, off + 4).unwrap_or(0) as usize;
+        let count = read_u32_le(buf, off + 8).unwrap_or(0) as usize;
+        off += 16;
+        let stride = if members_size == 0 {
+            if flags == KS_MEMBER_RANGES { 8 } else { 16 }
+        } else {
+            members_size
+        };
+        if count > 0 && (flags == KS_MEMBER_RANGES || flags == KS_MEMBER_STEPPED) {
+            let (base, step) = if flags == KS_MEMBER_STEPPED {
+                (off + 8, read_u32_le(buf, off))
+            } else {
+                (off, None)
+            };
+            if base + 8 <= end {
+                if let (Some(min), Some(max)) = (read_i32_le(buf, base), read_i32_le(buf, base + 4))
+                {
+                    if max >= min {
+                        ranges.push(KsProbeRange { min, max, step });
+                    }
+                }
+            }
+        }
+        off = off.saturating_add(stride.saturating_mul(count.max(1)));
+    }
+    (access, ranges)
+}
+
+/// `hr=0x<8 hex digits>` for a signed HRESULT, including failure codes.
+#[cfg(any(windows, test))]
+fn format_hresult(hr: i32) -> String {
+    format!("0x{:08x}", hr as u32)
+}
+
+/// One open-time probe. `get_hr` is set only when a GET was issued. A failed
+/// GET stays in the line so the HRESULT is not dropped.
+#[cfg(any(windows, test))]
+struct KsProbeLine<'a> {
+    id: u32,
+    hr: i32,
+    bytes: u32,
+    access: Option<u32>,
+    ranges: &'a [KsProbeRange],
+    get_hr: Option<i32>,
+    values: &'a [i32],
+}
+
+#[cfg(any(windows, test))]
+fn format_ks_probe_line(line: &KsProbeLine<'_>) -> String {
+    let access = match line.access {
+        Some(flags) => format!("0x{flags:08x}"),
+        None => "-".to_string(),
+    };
+    let range = if line.ranges.is_empty() {
+        "-".to_string()
+    } else {
+        line.ranges
+            .iter()
+            .map(|range| match range.step {
+                Some(step) => format!("{}..{} {step}", range.min, range.max),
+                None => format!("{}..{}", range.min, range.max),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let default = if line.values.is_empty() {
+        "-".to_string()
+    } else {
+        line.values
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut text = format!(
+        "uvc ks probe id={} hr={} bytes={} access={} range={} default={}",
+        line.id,
+        format_hresult(line.hr),
+        line.bytes,
+        access,
+        range,
+        default,
+    );
+    if let Some(get_hr) = line.get_hr.filter(|hr| *hr != 0) {
+        text.push_str(&format!(" get={}", format_hresult(get_hr)));
+    }
+    text
+}
+
 /// How long a combined move has to show up before a "didn't move" verdict.
 /// 500 ms of real travel, plus the 2-3 tick (~150 ms) readback lag.
 #[cfg(any(windows, test))]
@@ -917,8 +1040,10 @@ mod backend {
     };
     use windows::Win32::Media::KernelStreaming::{
         IKsControl, KSIDENTIFIER, KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL,
-        KSPROPERTY_CAMERACONTROL_PANTILT, KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE,
-        KSPROPERTY_CAMERACONTROL_S2, KSPROPERTY_TYPE_BASICSUPPORT, KSPROPERTY_TYPE_SET,
+        KSPROPERTY_CAMERACONTROL_PAN_RELATIVE, KSPROPERTY_CAMERACONTROL_PANTILT,
+        KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE, KSPROPERTY_CAMERACONTROL_S,
+        KSPROPERTY_CAMERACONTROL_S2, KSPROPERTY_CAMERACONTROL_TILT_RELATIVE,
+        KSPROPERTY_TYPE_BASICSUPPORT, KSPROPERTY_TYPE_GET, KSPROPERTY_TYPE_SET,
         PROPSETID_VIDCAP_CAMERACONTROL,
     };
     use windows::Win32::System::Com::{
@@ -1251,6 +1376,107 @@ mod backend {
         )
     }
 
+    fn ks_hresult(result: windows::core::Result<()>) -> i32 {
+        match result {
+            Ok(()) => 0,
+            Err(err) => err.code().0,
+        }
+    }
+
+    /// BASICSUPPORT with the same size retry as the mode probe. The HRESULT of
+    /// the call we keep is returned, including a failed retry.
+    unsafe fn query_basicsupport(ks: &IKsControl, id: u32) -> (i32, u32, Vec<u8>) {
+        const FIRST: usize = 512;
+        const CAP: usize = 64 * 1024;
+        let mut buf = vec![0u8; FIRST];
+        let mut returned = 0u32;
+        let hr = ks_hresult(ks_basicsupport(ks, id, &mut buf, &mut returned));
+        if let Some(bigger) = larger_probe_buffer(returned, buf.len(), CAP) {
+            buf.resize(bigger, 0);
+            returned = 0;
+            let hr = ks_hresult(ks_basicsupport(ks, id, &mut buf, &mut returned));
+            return (hr, returned, buf);
+        }
+        (hr, returned, buf)
+    }
+
+    /// GET of a relative property. A pair reads Value1 and Value2. A single
+    /// axis reads Value. The HRESULT is the call's, not a swallowed failure.
+    unsafe fn query_relative_get(ks: &IKsControl, id: u32, pair: bool) -> (i32, Vec<i32>) {
+        let mut returned = 0u32;
+        if pair {
+            let mut prop = KSPROPERTY_CAMERACONTROL_S2::default();
+            write_property_id(&mut prop.Property, id, KSPROPERTY_TYPE_GET);
+            let len = u32_len(std::mem::size_of::<KSPROPERTY_CAMERACONTROL_S2>());
+            let ptr = &mut prop as *mut KSPROPERTY_CAMERACONTROL_S2;
+            let hr = ks_hresult(ks.KsProperty(
+                ptr.cast::<KSIDENTIFIER>(),
+                len,
+                ptr.cast::<std::ffi::c_void>(),
+                len,
+                &mut returned,
+            ));
+            let values = if hr == 0 {
+                vec![prop.Value1, prop.Value2]
+            } else {
+                Vec::new()
+            };
+            (hr, values)
+        } else {
+            let mut prop = KSPROPERTY_CAMERACONTROL_S::default();
+            write_property_id(&mut prop.Property, id, KSPROPERTY_TYPE_GET);
+            let len = u32_len(std::mem::size_of::<KSPROPERTY_CAMERACONTROL_S>());
+            let ptr = &mut prop as *mut KSPROPERTY_CAMERACONTROL_S;
+            let hr = ks_hresult(ks.KsProperty(
+                ptr.cast::<KSIDENTIFIER>(),
+                len,
+                ptr.cast::<std::ffi::c_void>(),
+                len,
+                &mut returned,
+            ));
+            let values = if hr == 0 { vec![prop.Value] } else { Vec::new() };
+            (hr, values)
+        }
+    }
+
+    /// One info line per camera-control id. Ids 10, 11 and 17 also GET.
+    /// Nothing here is passed to [`select_move_mode`].
+    unsafe fn log_ks_probes(ks: &IKsControl) {
+        // (id, relative GET, pair values)
+        let specs = [
+            (KSPROPERTY_CAMERACONTROL_PANTILT.0, false, false),
+            (KSPROPERTY_CAMERACONTROL_PAN_RELATIVE.0, true, false),
+            (KSPROPERTY_CAMERACONTROL_TILT_RELATIVE.0, true, false),
+            (KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE.0, true, true),
+        ];
+        for (id, get, pair) in specs {
+            let prop = prop_id(id);
+            let (hr, bytes, buf) = query_basicsupport(ks, prop);
+            let n = usize::try_from(bytes).unwrap_or(0).min(buf.len());
+            let (access, ranges) = if n >= 4 {
+                ks_probe_details(&buf[..n])
+            } else {
+                (None, Vec::new())
+            };
+            let (get_hr, values) = if get {
+                let (get_hr, values) = query_relative_get(ks, prop, pair);
+                (Some(get_hr), values)
+            } else {
+                (None, Vec::new())
+            };
+            let line = format_ks_probe_line(&KsProbeLine {
+                id: prop,
+                hr,
+                bytes,
+                access,
+                ranges: &ranges,
+                get_hr,
+                values: &values,
+            });
+            tracing::info!("{line}");
+        }
+    }
+
     /// One probe per open. A missing `IKsControl` or a failed basicsupport
     /// query leaves the session on separate Pan/Tilt.
     fn probe_pantilt(
@@ -1261,13 +1487,15 @@ mod backend {
         let ks = match filter.cast::<IKsControl>() {
             Ok(ks) => ks,
             Err(e) => {
-                tracing::debug!(error = %e, "uvc IKsControl unavailable");
+                let hr = format_hresult(e.code().0);
+                tracing::info!("uvc IKsControl unavailable hr={hr}");
                 return (None, false, false, fallback, fallback);
             }
         };
-        let (relative_ok, ranges) = unsafe {
-            probe_property(&ks, prop_id(KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE.0))
-        };
+        // Read-only. The lines are not an input to mode selection below.
+        unsafe { log_ks_probes(&ks) };
+        let (relative_ok, ranges) =
+            unsafe { probe_property(&ks, prop_id(KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE.0)) };
         let (absolute_ok, _) =
             unsafe { probe_property(&ks, prop_id(KSPROPERTY_CAMERACONTROL_PANTILT.0)) };
         let (pan_speed, tilt_speed) = if relative_ok {
@@ -1312,13 +1540,15 @@ mod backend {
                     "KsProperty pantilt set failed (id={prop_id}, pan={value1}, tilt={value2}): {e}"
                 ))
             });
+        // One debug line per SET, same as before. Info builds do not emit it,
+        // so a tick does not gain a log record.
         tracing::debug!(
             prop_id,
             value1,
             value2,
             set_ms = elapsed_ms(started),
             ok = result.is_ok(),
-            "UVC pantilt KsProperty"
+            "UVC pantilt KsProperty id={prop_id} pan={value1} tilt={value2}"
         );
         result
     }
@@ -2864,6 +3094,68 @@ mod tests {
         );
         assert_eq!(motion_watch_step(false, true, false), MotionWatchStep::Hold);
         assert_eq!(motion_watch_step(true, false, true), MotionWatchStep::Hold);
+    }
+
+    #[test]
+    fn ks_probe_line_keeps_the_hresult_and_the_range() {
+        let mut buf = Vec::new();
+        push_u32(&mut buf, KS_SUPPORT_SET | 1);
+        push_u32(&mut buf, 0);
+        buf.extend_from_slice(&[0u8; 24]);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, KS_MEMBER_STEPPED);
+        push_u32(&mut buf, 16);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 0);
+        push_i32(&mut buf, -10);
+        push_i32(&mut buf, 10);
+
+        let (access, ranges) = ks_probe_details(&buf);
+        let values = [0, 0];
+        assert_eq!(
+            format_ks_probe_line(&KsProbeLine {
+                id: 17,
+                hr: 0,
+                bytes: 72,
+                access,
+                ranges: &ranges,
+                get_hr: Some(0),
+                values: &values,
+            }),
+            "uvc ks probe id=17 hr=0x00000000 bytes=72 access=0x00000003 range=-10..10 1 default=0,0"
+        );
+        assert_eq!(
+            format_ks_probe_line(&KsProbeLine {
+                id: 17,
+                hr: 0x80004001_u32 as i32,
+                bytes: 0,
+                access: None,
+                ranges: &[],
+                get_hr: None,
+                values: &[],
+            }),
+            "uvc ks probe id=17 hr=0x80004001 bytes=0 access=- range=- default=-"
+        );
+        let plain = [KsProbeRange {
+            min: 1,
+            max: 8,
+            step: None,
+        }];
+        assert_eq!(
+            format_ks_probe_line(&KsProbeLine {
+                id: 10,
+                hr: 0,
+                bytes: 40,
+                access: Some(1),
+                ranges: &plain,
+                get_hr: Some(0x80070057_u32 as i32),
+                values: &[],
+            }),
+            "uvc ks probe id=10 hr=0x00000000 bytes=40 access=0x00000001 range=1..8 default=- get=0x80070057"
+        );
     }
 
     #[test]
