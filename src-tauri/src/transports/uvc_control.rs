@@ -94,6 +94,7 @@ fn relative_target(
 ///
 /// `None` means the caller must read the device: this is the first tick, or the
 /// previous command has settled and an external move has to be trusted.
+#[cfg(any(windows, test))]
 fn settled_readback(last: Option<(i32, Duration)>) -> Option<i32> {
     match last {
         Some((value, age)) if age < READBACK_SETTLE => Some(value),
@@ -150,6 +151,7 @@ fn flip_pan_tilt(pan: f64, tilt: f64) -> (f64, f64) {
 
 /// How one tick sends pan and tilt. Chosen once per open, and again if a
 /// combined SET fails.
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanTiltMode {
     /// `KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE`: both speeds, one call.
@@ -160,6 +162,7 @@ enum PanTiltMode {
     Separate,
 }
 
+#[cfg(any(windows, test))]
 impl PanTiltMode {
     fn as_log(self) -> &'static str {
         match self {
@@ -171,6 +174,7 @@ impl PanTiltMode {
 }
 
 /// Signed or unsigned speed limits reported by the camera.
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SpeedRange {
     min: i32,
@@ -179,6 +183,7 @@ struct SpeedRange {
 
 /// Joystick path. Relative wins. A failed combined SET forces the separate path
 /// even when the other combined property is still available for presets.
+#[cfg(any(windows, test))]
 fn select_move_mode(relative_ok: bool, absolute_ok: bool, force_separate: bool) -> PanTiltMode {
     if force_separate {
         PanTiltMode::Separate
@@ -193,6 +198,7 @@ fn select_move_mode(relative_ok: bool, absolute_ok: bool, force_separate: bool) 
 
 /// Map one stick axis onto the device speed range. A released axis is 0 so a
 /// combined relative stop is the pair `(0, 0)`.
+#[cfg(any(windows, test))]
 fn map_axis_speed(axis: f64, speed: f64, range: SpeedRange) -> i32 {
     if axis.abs() < 0.01 || speed.abs() < 0.01 {
         return 0;
@@ -211,13 +217,25 @@ fn map_axis_speed(axis: f64, speed: f64, range: SpeedRange) -> i32 {
         };
         return value.clamp(range.min, range.max);
     }
+    // Unsigned range: the magnitude has to sit inside what the device reported.
+    // A negative command keeps its sign, but -1 is outside a range that starts
+    // at 0, so a stick too small to round up stays 0 instead of becoming -1.
     let lo = range.min.max(0);
-    let hi = range.max.max(lo).max(1);
+    let hi = range.max.max(lo);
+    if hi == 0 {
+        return 0;
+    }
     let mag = (lo as f64 + (hi - lo) as f64 * t.abs()).round() as i32;
-    let mag = mag.clamp(lo, hi).max(1);
-    if t < 0.0 { -mag } else { mag }
+    let mut mag = mag.clamp(lo, hi);
+    if mag == 0 && lo > 0 {
+        mag = lo;
+    }
+    let signed = if t < 0.0 { -mag } else { mag };
+    let mag = signed.saturating_abs().clamp(lo, hi);
+    if signed < 0 && mag > 0 { -mag } else { mag }
 }
 
+#[cfg(any(windows, test))]
 fn combined_relative_axes(
     pan: f64,
     tilt: f64,
@@ -232,21 +250,27 @@ fn combined_relative_axes(
 }
 
 /// `KSPROPERTY_TYPE_SET` bit in a `KSPROPERTY_DESCRIPTION.AccessFlags`.
+#[cfg(any(windows, test))]
 const KS_SUPPORT_SET: u32 = 2;
 /// `KSPROPERTY_MEMBER_RANGES` / `KSPROPERTY_MEMBER_STEPPEDRANGES`.
+#[cfg(any(windows, test))]
 const KS_MEMBER_RANGES: u32 = 1;
+#[cfg(any(windows, test))]
 const KS_MEMBER_STEPPED: u32 = 2;
 
+#[cfg(any(windows, test))]
 fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
     Some(u32::from_le_bytes(bytes))
 }
 
+#[cfg(any(windows, test))]
 fn read_i32_le(buf: &[u8], off: usize) -> Option<i32> {
     let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
     Some(i32::from_le_bytes(bytes))
 }
 
+#[cfg(any(windows, test))]
 fn basic_support_can_set(buf: &[u8]) -> bool {
     read_u32_le(buf, 0).is_some_and(|flags| flags & KS_SUPPORT_SET != 0)
 }
@@ -257,6 +281,7 @@ fn basic_support_can_set(buf: &[u8]) -> bool {
 /// `DescriptionSize` is the whole blob, so it bounds the read rather than
 /// locating the lists. The first list is pan, the second is tilt. One list
 /// is used for both axes.
+#[cfg(any(windows, test))]
 fn speed_ranges_from_basic_support(buf: &[u8]) -> Option<(SpeedRange, SpeedRange)> {
     if buf.len() < 40 {
         return None;
@@ -305,6 +330,85 @@ fn speed_ranges_from_basic_support(buf: &[u8]) -> Option<(SpeedRange, SpeedRange
     }
 }
 
+/// Moving ticks to wait before deciding a combined SET is not driving the gimbal.
+/// The OBSBOT readback lags a held move by 2-3 ticks, so this is past that lag.
+#[cfg(any(windows, test))]
+const MOTION_CHECK_AFTER: u32 = 6;
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MotionVerdict {
+    KeepWatching,
+    Moved,
+    NotMoved,
+}
+
+/// After [`MOTION_CHECK_AFTER`] moving ticks, unchanged readback means the
+/// combined property is not driving the gimbal.
+#[cfg(any(windows, test))]
+fn motion_verdict(
+    moving_ticks: u32,
+    baseline: (i32, i32),
+    readback: (i32, i32),
+    tolerance: i32,
+) -> MotionVerdict {
+    if moving_ticks < MOTION_CHECK_AFTER {
+        return MotionVerdict::KeepWatching;
+    }
+    let tol = tolerance.max(0);
+    let (bpan, btilt) = baseline;
+    let (pan, tilt) = readback;
+    let moved = (pan - bpan).abs() > tol || (tilt - btilt).abs() > tol;
+    if moved {
+        MotionVerdict::Moved
+    } else {
+        MotionVerdict::NotMoved
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelativeStop {
+    /// Nothing is latched, or this tick already sent the failed `(0, 0)`.
+    None,
+    /// Send a best-effort combined `(0, 0)` so a latched speed cannot coast.
+    Cancel,
+}
+
+/// While a combined relative speed is latched, a stop and the fallback of a
+/// failed move must emit `(0, 0)`. The separate path sends nothing for a stop.
+/// A failed stop already was that `(0, 0)`; the next stop retries it.
+#[cfg(any(windows, test))]
+fn relative_stop_action(speed_active: bool, is_stop: bool, set_failed: bool) -> RelativeStop {
+    if !speed_active || (set_failed && is_stop) {
+        RelativeStop::None
+    } else if set_failed || is_stop {
+        RelativeStop::Cancel
+    } else {
+        RelativeStop::None
+    }
+}
+
+/// `returned` bigger than the buffer we offered. `Some` is the next size to
+/// ask for, capped so a wild length cannot allocate without bound.
+#[cfg(any(windows, test))]
+fn larger_probe_buffer(returned: u32, buf_len: usize, cap: usize) -> Option<usize> {
+    let n = usize::try_from(returned).unwrap_or(0);
+    if n > buf_len {
+        Some(n.min(cap).max(buf_len.saturating_add(1)))
+    } else {
+        None
+    }
+}
+
+/// A released stick. An open failure on this command must not feed the
+/// link-dead streak: idle debounce would otherwise mark a quiet camera Error.
+fn is_idle_stop(op: &DeviceOp) -> bool {
+    matches!(
+        op,
+        DeviceOp::AdjustPanTilt { pan, tilt, .. } if pan.abs() < 0.01 && tilt.abs() < 0.01
+    )
+}
 
 /// Open control session kept across PTZ ticks.
 ///
@@ -370,10 +474,12 @@ fn call_cached_reopen_once<T, R, E>(
 /// Each live transport counts as one user. The last one to drop removes the
 /// entry; the worker then sees its channel close and exits on its own thread,
 /// so nothing joins it from async code.
+#[cfg(any(windows, test))]
 struct WorkerRegistry<H> {
     entries: std::collections::HashMap<String, (H, usize)>,
 }
 
+#[cfg(any(windows, test))]
 impl<H: Clone> WorkerRegistry<H> {
     fn new() -> Self {
         Self {
@@ -914,28 +1020,7 @@ mod backend {
         id.Anonymous.Anonymous.Flags = flags;
     }
 
-    /// `KSPROPERTY_TYPE_BASICSUPPORT` for one camera-control property.
-    /// `(false, None)` when the property is missing.
-    unsafe fn probe_property(
-        ks: &IKsControl,
-        prop_id: u32,
-    ) -> (bool, Option<(SpeedRange, SpeedRange)>) {
-        let mut ident = KSIDENTIFIER::default();
-        write_property_id(&mut ident, prop_id, KSPROPERTY_TYPE_BASICSUPPORT);
-        let mut buf = [0u8; 512];
-        let mut returned = 0u32;
-        if ks
-            .KsProperty(
-                &ident,
-                u32_len(std::mem::size_of::<KSIDENTIFIER>()),
-                buf.as_mut_ptr().cast(),
-                u32_len(buf.len()),
-                &mut returned,
-            )
-            .is_err()
-        {
-            return (false, None);
-        }
+    fn parse_probe(buf: &[u8], returned: u32) -> (bool, Option<(SpeedRange, SpeedRange)>) {
         let n = if returned == 0 {
             buf.len()
         } else {
@@ -948,12 +1033,64 @@ mod backend {
         )
     }
 
+    /// `KSPROPERTY_TYPE_BASICSUPPORT` for one camera-control property.
+    /// `(false, None)` when the property is missing. A reply larger than the
+    /// first buffer is asked again; that size is not treated as "unsupported".
+    unsafe fn probe_property(
+        ks: &IKsControl,
+        prop_id: u32,
+    ) -> (bool, Option<(SpeedRange, SpeedRange)>) {
+        const FIRST: usize = 512;
+        const CAP: usize = 64 * 1024;
+        let mut buf = vec![0u8; FIRST];
+        let mut returned = 0u32;
+        let first_ok = ks_basicsupport(ks, prop_id, &mut buf, &mut returned).is_ok();
+        let first_returned = returned;
+        if let Some(bigger) = larger_probe_buffer(first_returned, buf.len(), CAP) {
+            let first = if first_ok { Some(buf.clone()) } else { None };
+            buf.resize(bigger, 0);
+            returned = 0;
+            if ks_basicsupport(ks, prop_id, &mut buf, &mut returned).is_ok() {
+                return parse_probe(&buf, returned);
+            }
+            if let Some(first) = first {
+                return parse_probe(&first, first_returned);
+            }
+            return (false, None);
+        }
+        if !first_ok {
+            return (false, None);
+        }
+        parse_probe(&buf, returned)
+    }
+
+    unsafe fn ks_basicsupport(
+        ks: &IKsControl,
+        prop_id: u32,
+        buf: &mut [u8],
+        returned: &mut u32,
+    ) -> windows::core::Result<()> {
+        let mut prop = KSPROPERTY_CAMERACONTROL_S2::default();
+        write_property_id(&mut prop.Property, prop_id, KSPROPERTY_TYPE_BASICSUPPORT);
+        let len = u32_len(std::mem::size_of::<KSPROPERTY_CAMERACONTROL_S2>());
+        let ptr = &mut prop as *mut KSPROPERTY_CAMERACONTROL_S2;
+        *returned = 0;
+        ks.KsProperty(
+            ptr.cast::<KSIDENTIFIER>(),
+            len,
+            buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+            u32_len(buf.len()),
+            returned,
+        )
+    }
+
     /// One probe per open. A missing `IKsControl` or a failed basicsupport
     /// query leaves the session on separate Pan/Tilt.
     fn probe_pantilt(
         filter: &IBaseFilter,
     ) -> (Option<IKsControl>, bool, bool, SpeedRange, SpeedRange) {
-        let fallback = SpeedRange { min: 1, max: 1 };
+        // 1 is the slowest non-zero speed. 1..=10 still scales with the stick.
+        let fallback = SpeedRange { min: 1, max: 10 };
         let ks = match filter.cast::<IKsControl>() {
             Ok(ks) => ks,
             Err(e) => {
@@ -968,7 +1105,7 @@ mod backend {
             unsafe { probe_property(&ks, prop_id(KSPROPERTY_CAMERACONTROL_PANTILT.0)) };
         let (pan_speed, tilt_speed) = if relative_ok {
             ranges.unwrap_or_else(|| {
-                tracing::debug!("uvc pantilt relative range defaulted");
+                tracing::info!("uvc pantilt relative range defaulted");
                 (fallback, fallback)
             })
         } else {
@@ -1094,6 +1231,12 @@ mod backend {
         /// A combined SET failed. Moves stay on separate Pan/Tilt until reopen.
         force_separate: Cell<bool>,
         logged_mode: Cell<Option<PanTiltMode>>,
+        /// A non-zero combined relative SET succeeded and has not been cancelled.
+        relative_speed_active: Cell<bool>,
+        motion_baseline: Cell<Option<(i32, i32)>>,
+        motion_ticks: Cell<u32>,
+        motion_read_fails: Cell<u32>,
+        motion_checked: Cell<bool>,
     }
 
     fn open_session(device_name: &str, device_index: u32) -> TransportResult<OpenDevice> {
@@ -1132,12 +1275,102 @@ mod backend {
             absolute_ok: Cell::new(absolute_ok),
             force_separate: Cell::new(false),
             logged_mode: Cell::new(None),
+            relative_speed_active: Cell::new(false),
+            motion_baseline: Cell::new(None),
+            motion_ticks: Cell::new(0),
+            motion_read_fails: Cell::new(0),
+            motion_checked: Cell::new(false),
         };
         announce_mode(
             &dev.logged_mode,
             select_move_mode(relative_ok, absolute_ok, false),
         );
         Ok(dev)
+    }
+
+    unsafe fn read_pan_tilt_raw(dev: &OpenDevice) -> Option<(i32, i32)> {
+        if dev.caps.pan.is_none() || dev.caps.tilt.is_none() {
+            return None;
+        }
+        let pan = get_value(&dev.ctrl, CameraControl_Pan.0).ok()?;
+        let tilt = get_value(&dev.ctrl, CameraControl_Tilt.0).ok()?;
+        Some((pan, tilt))
+    }
+
+    fn motion_tolerance(dev: &OpenDevice) -> i32 {
+        let pan = dev.caps.pan.map(|r| r.step).unwrap_or(0);
+        let tilt = dev.caps.tilt.map(|r| r.step).unwrap_or(0);
+        pan.max(tilt).max(0)
+    }
+
+    /// Position before the first moving combined tick. A few failed reads give
+    /// up the check and leave the combined mode in place.
+    unsafe fn prepare_motion_baseline(dev: &OpenDevice) {
+        if dev.motion_checked.get() || dev.motion_baseline.get().is_some() {
+            return;
+        }
+        match read_pan_tilt_raw(dev) {
+            Some(base) => dev.motion_baseline.set(Some(base)),
+            None => {
+                let fails = dev.motion_read_fails.get().saturating_add(1);
+                dev.motion_read_fails.set(fails);
+                if fails >= 3 {
+                    dev.motion_checked.set(true);
+                }
+            }
+        }
+    }
+
+    /// After enough moving ticks, an unchanged readback drops combined mode.
+    unsafe fn finish_motion_check(dev: &OpenDevice) {
+        if dev.motion_checked.get() {
+            return;
+        }
+        let Some(baseline) = dev.motion_baseline.get() else {
+            return;
+        };
+        let ticks = dev.motion_ticks.get().saturating_add(1);
+        dev.motion_ticks.set(ticks);
+        if ticks < MOTION_CHECK_AFTER {
+            return;
+        }
+        let Some(now) = read_pan_tilt_raw(dev) else {
+            let fails = dev.motion_read_fails.get().saturating_add(1);
+            dev.motion_read_fails.set(fails);
+            if fails >= 3 {
+                dev.motion_checked.set(true);
+            }
+            return;
+        };
+        match motion_verdict(ticks, baseline, now, motion_tolerance(dev)) {
+            MotionVerdict::KeepWatching => {}
+            MotionVerdict::Moved => dev.motion_checked.set(true),
+            MotionVerdict::NotMoved => {
+                dev.motion_checked.set(true);
+                dev.relative_speed_active.set(false);
+                dev.relative_ok.set(false);
+                dev.absolute_ok.set(false);
+                fall_back_to_separate(dev);
+            }
+        }
+    }
+
+    unsafe fn best_effort_combined_stop(dev: &OpenDevice) {
+        let Some(ks) = dev.ks.as_ref() else {
+            return;
+        };
+        let id = prop_id(KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE.0);
+        if ks_set_pair(ks, id, 0, 0).is_ok() {
+            dev.relative_speed_active.set(false);
+        }
+    }
+
+    fn cancel_latched_speed(dev: &OpenDevice, is_stop: bool, set_failed: bool) {
+        if relative_stop_action(dev.relative_speed_active.get(), is_stop, set_failed)
+            == RelativeStop::Cancel
+        {
+            unsafe { best_effort_combined_stop(dev) };
+        }
     }
 
     unsafe fn adjust_separate(
@@ -1148,6 +1381,8 @@ mod backend {
         tilt: f64,
         speed: f64,
     ) -> TransportResult<()> {
+        let stopping = pan.abs() < 0.01 && tilt.abs() < 0.01;
+        cancel_latched_speed(dev, stopping, false);
         if pan.abs() >= 0.01 {
             if let Some(r) = dev.caps.pan {
                 step_axis(
@@ -1194,17 +1429,28 @@ mod backend {
         tilt: f64,
         speed: f64,
     ) -> TransportResult<()> {
+        let stopping = pan.abs() < 0.01 && tilt.abs() < 0.01;
         let Some(ks) = dev.ks.as_ref() else {
+            cancel_latched_speed(dev, stopping, true);
             fall_back_to_separate(dev);
             return adjust_separate(dev, device_name, device_index, pan, tilt, speed);
         };
         let (pan_v, tilt_v) =
             combined_relative_axes(pan, tilt, speed, dev.pan_speed, dev.tilt_speed);
+        let moving = pan_v != 0 || tilt_v != 0;
+        if moving {
+            prepare_motion_baseline(dev);
+        }
         let id = prop_id(KSPROPERTY_CAMERACONTROL_PANTILT_RELATIVE.0);
         if let Err(e) = ks_set_pair(ks, id, pan_v, tilt_v) {
             tracing::debug!(error = %e, "uvc combined relative set failed");
+            cancel_latched_speed(dev, stopping, true);
             fall_back_to_separate(dev);
             return adjust_separate(dev, device_name, device_index, pan, tilt, speed);
+        }
+        dev.relative_speed_active.set(moving);
+        if moving {
+            finish_motion_check(dev);
         }
         // Speeds are not positions. The next separate tick has to read the device.
         last_commanded::forget(device_name, device_index, CameraControl_Pan.0);
@@ -1248,6 +1494,7 @@ mod backend {
         if !pan_changed && !tilt_changed {
             return Ok(());
         }
+        prepare_motion_baseline(dev);
         let id = prop_id(KSPROPERTY_CAMERACONTROL_PANTILT.0);
         if let Err(e) = ks_set_pair(ks, id, pan_v, tilt_v) {
             tracing::debug!(error = %e, "uvc combined absolute set failed");
@@ -1257,6 +1504,7 @@ mod backend {
         }
         last_commanded::set(device_name, device_index, CameraControl_Pan.0, pan_v);
         last_commanded::set(device_name, device_index, CameraControl_Tilt.0, tilt_v);
+        finish_motion_check(dev);
         Ok(())
     }
 
@@ -1444,6 +1692,13 @@ mod backend {
         let mut open = || open_session(device_name, device_index);
         let mut call = |dev: &OpenDevice| exec_op(dev, device_name, device_index, op);
         let result = call_cached_reopen_once(&mut session, &mut open, &mut call);
+        // Idle debounce reaches the worker with (0, 0). An open failure there
+        // must not advance the link-dead streak.
+        let result = if result.is_err() && is_idle_stop(op) {
+            Ok(DeviceOut::Unit)
+        } else {
+            result
+        };
         if matches!(op, DeviceOp::AdjustPanTilt { .. }) {
             tracing::debug!(
                 device = device_name,
@@ -1555,7 +1810,12 @@ mod backend {
             Err(err) => {
                 let message = err.to_string();
                 while let Ok(req) = rx.recv() {
-                    let _ = req.reply.send(Err(AppError::Internal(message.clone())));
+                    let reply = if is_idle_stop(&req.op) {
+                        Ok(DeviceOut::Unit)
+                    } else {
+                        Err(AppError::Internal(message.clone()))
+                    };
+                    let _ = req.reply.send(reply);
                 }
                 return;
             }
@@ -1604,10 +1864,13 @@ mod backend {
     use super::*;
 
     pub fn exec(device_name: &str, device_index: u32, op: &DeviceOp) -> TransportResult<DeviceOut> {
+        // Same rule as the Windows worker: an idle stop is not a dead link.
+        if is_idle_stop(op) {
+            let _ = (device_name, device_index);
+            return Ok(DeviceOut::Unit);
+        }
         // Same drop-on-error session policy as Windows, with nothing to open.
         // A failed first open is not retried, so this returns the stub error once.
-        // The `call` arm still names every op so this build type-checks the same
-        // command enum the STA thread executes on Windows.
         let mut session = CachedSession::<()>::new();
         let mut open = || -> Result<(), AppError> {
             Err(AppError::Internal(
@@ -1615,25 +1878,13 @@ mod backend {
             ))
         };
         let mut call = |_: &()| -> TransportResult<DeviceOut> {
-            // Same user-count the Windows STA map uses. Open fails first, so
-            // this does not run; it keeps the type live on this build.
-            let mut workers = WorkerRegistry::<u32>::new();
-            let _ = workers.acquire(device_name, || Ok::<_, ()>(device_index));
-            let _ = workers.handle(device_name, || Ok::<_, ()>(device_index));
-            let _ = workers.respawn(device_name, || Ok::<_, ()>(device_index));
-            let _ = workers.contains(device_name);
-            workers.release(device_name);
+            // Open fails first, so this does not run. It keeps every command
+            // field live on this build. The Windows STA thread is the one that
+            // executes them. Combined-mode helpers are `cfg(any(windows, test))`.
             let _built = match op {
                 DeviceOp::Probe => DeviceOut::Text(format!("{device_name}#{device_index}")),
                 DeviceOp::AdjustPanTilt { pan, tilt, speed } => {
-                    let mode = select_move_mode(false, false, true);
-                    let _ = mode.as_log();
-                    let range = SpeedRange { min: -1, max: 1 };
-                    let _ = combined_relative_axes(*pan, *tilt, *speed, range, range);
-                    let _ = basic_support_can_set(&[]);
-                    let _ = speed_ranges_from_basic_support(&[]);
-                    let _ = settled_readback(last_commanded::get(device_name, device_index, 0));
-                    last_commanded::forget(device_name, device_index, 0);
+                    let _ = (pan, tilt, speed);
                     DeviceOut::Unit
                 }
                 DeviceOp::AdjustZoom { zoom, speed } => {
@@ -1650,6 +1901,7 @@ mod backend {
                 }
                 DeviceOp::GetPose => DeviceOut::Pose((None, None, None)),
             };
+            let _ = _built;
             Err(AppError::Internal(
                 "UVC PTZ control is only supported on Windows in this build".into(),
             ))
@@ -2123,5 +2375,82 @@ mod tests {
         assert_eq!(PanTiltMode::CombinedRelative.as_log(), "combined_relative");
         assert_eq!(PanTiltMode::CombinedAbsolute.as_log(), "combined_absolute");
         assert_eq!(PanTiltMode::Separate.as_log(), "separate");
+    }
+
+    #[test]
+    fn unsigned_range_does_not_invent_a_negative_outside_zero() {
+        let range = SpeedRange { min: 0, max: 10 };
+        assert_eq!(map_axis_speed(-0.02, 1.0, range), 0);
+        assert_eq!(map_axis_speed(-1.0, 1.0, range), -10);
+        assert_eq!(map_axis_speed(1.0, 1.0, range), 10);
+        let ranged = SpeedRange { min: 2, max: 8 };
+        assert_eq!(map_axis_speed(-0.02, 1.0, ranged), -2);
+        assert_eq!(map_axis_speed(-1.0, 1.0, ranged), -8);
+    }
+
+    #[test]
+    fn latched_relative_speed_cancels_on_fallback_and_on_stop() {
+        assert_eq!(
+            relative_stop_action(true, false, true),
+            RelativeStop::Cancel,
+            "a failed move must cancel a latched speed"
+        );
+        assert_eq!(
+            relative_stop_action(true, true, false),
+            RelativeStop::Cancel,
+            "a later stop must cancel a speed the separate path would ignore"
+        );
+        assert_eq!(
+            relative_stop_action(true, true, true),
+            RelativeStop::None,
+            "the failed call was already (0, 0)"
+        );
+        assert_eq!(relative_stop_action(false, true, true), RelativeStop::None);
+        assert_eq!(relative_stop_action(false, false, true), RelativeStop::None);
+        assert_eq!(relative_stop_action(true, false, false), RelativeStop::None);
+    }
+
+    #[test]
+    fn unchanged_readback_after_a_few_moving_ticks_leaves_combined_mode() {
+        let baseline = (10, 20);
+        assert_eq!(
+            motion_verdict(1, baseline, (10, 20), 1),
+            MotionVerdict::KeepWatching
+        );
+        assert_eq!(
+            motion_verdict(MOTION_CHECK_AFTER - 1, baseline, (40, 20), 1),
+            MotionVerdict::KeepWatching
+        );
+        assert_eq!(
+            motion_verdict(MOTION_CHECK_AFTER, baseline, (10, 20), 1),
+            MotionVerdict::NotMoved
+        );
+        assert_eq!(
+            motion_verdict(MOTION_CHECK_AFTER, baseline, (11, 20), 1),
+            MotionVerdict::NotMoved,
+            "one step of readback noise is not motion"
+        );
+        assert_eq!(
+            motion_verdict(MOTION_CHECK_AFTER, baseline, (12, 20), 1),
+            MotionVerdict::Moved
+        );
+        assert_eq!(
+            motion_verdict(MOTION_CHECK_AFTER, baseline, (10, 40), 1),
+            MotionVerdict::Moved
+        );
+    }
+
+    #[test]
+    fn oversized_basicsupport_is_asked_again() {
+        assert_eq!(larger_probe_buffer(512, 512, 4096), None);
+        assert_eq!(larger_probe_buffer(800, 512, 4096), Some(800));
+        assert_eq!(larger_probe_buffer(u32::MAX, 512, 4096), Some(4096));
+        assert_eq!(larger_probe_buffer(0, 512, 4096), None);
+    }
+
+    #[tokio::test]
+    async fn idle_stop_is_not_an_open_error() {
+        let t = UvcControlTransport::new("none", 0);
+        t.send_pan_tilt_relative(0.0, 0.0, 0.0).await.unwrap();
     }
 }
