@@ -24,7 +24,7 @@ interface CameraStatusPayload {
  * Bridge Rust camera events into the Zustand camera store so UI status stays
  * in sync with connect/disconnect and controller-driven camera selection.
  */
-export function useCameraEvents() {
+export function useCameraEvents({ probeControl = true }: { probeControl?: boolean } = {}) {
   useTauriEvent<CameraStatusPayload>(EVENTS.CAMERA_STATUS_CHANGED, (payload) => {
     if (!payload?.id || !payload.status) return;
     useCameraStore.getState().updateCameraStatus(payload.id, payload.status);
@@ -42,7 +42,8 @@ export function useCameraEvents() {
     const store = useCameraStore.getState();
     store.applyActiveCameraId(id);
     // Controller Select/Next: probe control for the new active camera.
-    void store.connectCamera(id);
+    // The pop-out passes probeControl: false; the main window owns the probe.
+    if (probeControl) void store.connectCamera(id);
   });
 
   useTauriEvent<string>(EVENTS.CAMERA_DESELECTED, () => {
