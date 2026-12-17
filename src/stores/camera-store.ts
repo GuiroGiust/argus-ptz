@@ -13,6 +13,14 @@ interface CameraState {
 
 interface CameraActions {
   fetchCameras: () => Promise<void>;
+  /**
+   * First load for a view that must not probe control (the pop-out). Unlike
+   * `fetchCameras`, camera events that land while get_cameras is in flight win
+   * over the (possibly stale) reply. Never rejects.
+   */
+  loadCamerasKeepingEvents: () => Promise<void>;
+  /** Drop the reply of an in-flight `loadCamerasKeepingEvents` (its caller unmounted). */
+  cancelCamerasLoad: () => void;
   addCamera: (source: CameraSource) => Promise<CameraSource | null>;
   updateCamera: (source: CameraSource) => Promise<void>;
   removeCamera: (id: string) => Promise<void>;
@@ -49,6 +57,40 @@ function plainCamera(source: CameraSource): CameraSource {
   return JSON.parse(JSON.stringify(source)) as CameraSource;
 }
 
+/** What camera events did while a `loadCamerasKeepingEvents` reply was in flight. */
+interface EventsDuringLoad {
+  active: { changed: boolean; id: string | null };
+  removed: Set<string>;
+}
+let eventsDuringLoad: EventsDuringLoad | null = null;
+let camerasLoadGeneration = 0;
+
+function noteActiveDuringLoad(id: string | null) {
+  if (eventsDuringLoad) eventsDuringLoad.active = { changed: true, id };
+}
+
+/**
+ * Overlay the events seen during the load on the (possibly stale) snapshot:
+ * cameras the events know about win, removed ones are dropped, and an
+ * active-changing event decides the active camera over the snapshot's flag.
+ */
+function mergeSnapshot(
+  current: CameraSource[],
+  snapshot: CameraSource[],
+  early: EventsDuringLoad,
+): CameraSource[] {
+  const seen = new Map(current.map((camera) => [camera.id, camera]));
+  const merged = snapshot
+    .filter((camera) => !early.removed.has(camera.id))
+    .map((camera) => seen.get(camera.id) ?? camera);
+  const known = new Set(merged.map((camera) => camera.id));
+  for (const camera of current) if (!known.has(camera.id)) merged.push(camera);
+  const activeId = early.active.changed
+    ? early.active.id
+    : (merged.find((camera) => camera.is_active)?.id ?? null);
+  return merged.map((camera) => ({ ...camera, is_active: camera.id === activeId }));
+}
+
 export const useCameraStore = create<CameraStore>()(
   immer((set, get) => ({
     cameras: [],
@@ -79,6 +121,31 @@ export const useCameraStore = create<CameraStore>()(
           state.loading = false;
         });
       }
+    },
+
+    loadCamerasKeepingEvents: async () => {
+      const generation = ++camerasLoadGeneration;
+      const early: EventsDuringLoad = { active: { changed: false, id: null }, removed: new Set() };
+      eventsDuringLoad = early;
+      try {
+        const snapshot = (await api.getCameras()).map(plainCamera);
+        if (generation !== camerasLoadGeneration) return;
+        // Close the in-flight window before merging: later events only touch state.
+        eventsDuringLoad = null;
+        set((state) => {
+          const merged = mergeSnapshot(state.cameras, snapshot, early);
+          state.cameras = merged;
+          state.activeCameraId = merged.find((c) => c.is_active)?.id ?? null;
+        });
+      } catch (err) {
+        if (generation === camerasLoadGeneration) eventsDuringLoad = null;
+        console.error("[camera-store] get_cameras failed", err);
+      }
+    },
+
+    cancelCamerasLoad: () => {
+      camerasLoadGeneration += 1;
+      eventsDuringLoad = null;
     },
 
     addCamera: async (source) => {
@@ -195,6 +262,7 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     applyActiveCameraCleared: () => {
+      noteActiveDuringLoad(null);
       set((state) => {
         state.cameras.forEach((c) => {
           c.is_active = false;
@@ -278,6 +346,7 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     applyActiveCameraId: (id) => {
+      noteActiveDuringLoad(id);
       set((state) => {
         state.cameras.forEach((c) => {
           c.is_active = c.id === id;
@@ -288,6 +357,9 @@ export const useCameraStore = create<CameraStore>()(
 
     upsertCamera: (source) => {
       const plain = plainCamera(source);
+      if (eventsDuringLoad) eventsDuringLoad.removed.delete(plain.id);
+      // An echo that says active decides the active camera (only one may be active).
+      if (plain.is_active) get().applyActiveCameraId(plain.id);
       set((state) => {
         const idx = state.cameras.findIndex((c) => c.id === plain.id);
         if (idx === -1) {
@@ -301,6 +373,10 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     removeCameraLocal: (id) => {
+      if (eventsDuringLoad) {
+        eventsDuringLoad.removed.add(id);
+        if (eventsDuringLoad.active.id === id) noteActiveDuringLoad(null);
+      }
       if (addInFlightCount > 0) {
         removedWhileAddInFlight.add(id);
       }

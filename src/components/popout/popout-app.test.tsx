@@ -30,6 +30,7 @@ vi.mock("../camera/camera-feed", () => ({
 
 import { PopoutApp } from "./popout-app";
 import { useUiStore } from "../../stores/ui-store";
+import { useCameraStore } from "../../stores/camera-store";
 
 function camera(id: string, active: boolean): CameraSource {
   return {
@@ -62,6 +63,7 @@ async function emit(event: string, payload: unknown) {
 const commands = () => h.invoke.mock.calls.map((call) => call[0]);
 
 beforeEach(() => {
+  useCameraStore.setState({ cameras: [], activeCameraId: null });
   h.handlers.clear();
   h.invoke.mockReset();
   h.listen.mockClear();
