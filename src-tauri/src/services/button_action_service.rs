@@ -131,6 +131,7 @@ pub(crate) trait CameraUpdatedSink {
 impl<R: tauri::Runtime> CameraUpdatedSink for AppHandle<R> {
     fn camera_updated(&self, camera: &CameraSource) {
         let _ = self.emit(crate::events::CAMERA_UPDATED, camera);
+        crate::commands::window_commands::refresh_popout_title_after_camera_event(self);
     }
 
     fn persist_notice(&self, report: &PersistReport) {
@@ -187,7 +188,6 @@ pub async fn execute_action(
                     mgr.persist_report()
                 };
                 emit_selected(app_handle, &id, &report);
-                crate::commands::window_commands::refresh_popout_title(app_handle, state);
             }
         }
 
@@ -217,7 +217,6 @@ pub async fn execute_action(
                 mgr.persist_report()
             };
             emit_selected(app_handle, &next_id.to_string(), &report);
-            crate::commands::window_commands::refresh_popout_title(app_handle, state);
         }
 
         "Camera Previous" => {
@@ -246,7 +245,6 @@ pub async fn execute_action(
                 mgr.persist_report()
             };
             emit_selected(app_handle, &prev_id.to_string(), &report);
-            crate::commands::window_commands::refresh_popout_title(app_handle, state);
         }
 
         // ── Presets ───────────────────────────────────────────────────────
