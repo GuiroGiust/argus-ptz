@@ -991,4 +991,142 @@ describe("camera store", () => {
 
     expect(useCameraStore.getState().cameras[0]?.status).toBe("Streaming");
   });
+
+  it("fetchCameras keeps a status event that arrived before an upsert while the store was empty", async () => {
+    useCameraStore.setState({ cameras: [], activeCameraId: null });
+    let resolveList!: (value: CameraSource[]) => void;
+    const gate = new Promise<CameraSource[]>((resolve) => {
+      resolveList = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_cameras") return gate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pending = useCameraStore.getState().fetchCameras();
+    await Promise.resolve();
+    useCameraStore.getState().updateCameraStatus("cam-1", "Streaming");
+    useCameraStore.getState().upsertCamera(camera({ id: "cam-1", status: "Disconnected", is_active: false }));
+    resolveList([camera({ id: "cam-1", status: "Disconnected" })]);
+    await pending;
+
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-1"]);
+    expect(useCameraStore.getState().cameras[0]?.status).toBe("Streaming");
+  });
+
+  it("fetchCameras keeps a camera added by addCamera before its echo while in flight", async () => {
+    useCameraStore.setState({ cameras: [], activeCameraId: null });
+    let resolveList!: (value: CameraSource[]) => void;
+    const listGate = new Promise<CameraSource[]>((resolve) => {
+      resolveList = resolve;
+    });
+    let resolveAdd!: (value: CameraSource) => void;
+    const addGate = new Promise<CameraSource>((resolve) => {
+      resolveAdd = resolve;
+    });
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_cameras") return listGate;
+      if (cmd === "add_camera") return addGate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pendingFetch = useCameraStore.getState().fetchCameras();
+    await Promise.resolve();
+    const pendingAdd = useCameraStore.getState().addCamera(camera({ id: "draft", source_name: "Draft" }));
+    await Promise.resolve();
+    resolveAdd(created);
+    await pendingAdd;
+    resolveList([camera({ id: "cam-1" })]);
+    await pendingFetch;
+
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-1", "cam-9"]);
+  });
+
+  it("fetchCameras keeps an edit from updateCamera before its echo while in flight", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", source_name: "Old" })],
+      activeCameraId: null,
+    });
+    let resolveList!: (value: CameraSource[]) => void;
+    const listGate = new Promise<CameraSource[]>((resolve) => {
+      resolveList = resolve;
+    });
+    let resolveUpdate!: (value: unknown) => void;
+    const updateGate = new Promise<unknown>((resolve) => {
+      resolveUpdate = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_cameras") return listGate;
+      if (cmd === "update_camera") return updateGate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pendingFetch = useCameraStore.getState().fetchCameras();
+    await Promise.resolve();
+    const pendingUpdate = useCameraStore.getState().updateCamera(camera({ id: "cam-1", source_name: "Renamed" }));
+    await Promise.resolve();
+    resolveUpdate(undefined);
+    await pendingUpdate;
+    resolveList([camera({ id: "cam-1", source_name: "Old" })]);
+    await pendingFetch;
+
+    expect(useCameraStore.getState().cameras[0]?.source_name).toBe("Renamed");
+  });
+
+  it("loading stays true until the last overlapping fetchCameras settles", async () => {
+    useCameraStore.setState({ cameras: [], activeCameraId: null });
+    const resolvers: Array<(value: CameraSource[]) => void> = [];
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_cameras") {
+        return new Promise<CameraSource[]>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const fetch1 = useCameraStore.getState().fetchCameras();
+    await Promise.resolve();
+    const fetch2 = useCameraStore.getState().fetchCameras();
+    await Promise.resolve();
+    resolvers[0]?.([]);
+    await fetch1;
+    expect(useCameraStore.getState().loading).toBe(true);
+    resolvers[1]?.([]);
+    await fetch2;
+    expect(useCameraStore.getState().loading).toBe(false);
+  });
+
+  it("loading stays true when an earlier overlapping fetchCameras fails while another is in flight", async () => {
+    useCameraStore.setState({ cameras: [], activeCameraId: null });
+    let rejectFirst!: (reason?: unknown) => void;
+    let resolveSecond!: (value: CameraSource[]) => void;
+    let call = 0;
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_cameras") {
+        call += 1;
+        if (call === 1) {
+          return new Promise<CameraSource[]>((_resolve, reject) => {
+            rejectFirst = reject;
+          });
+        }
+        return new Promise<CameraSource[]>((resolve) => {
+          resolveSecond = resolve;
+        });
+      }
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const fetch1 = useCameraStore.getState().fetchCameras();
+    await Promise.resolve();
+    const fetch2 = useCameraStore.getState().fetchCameras();
+    await Promise.resolve();
+    rejectFirst(new Error("boom"));
+    await fetch1;
+    expect(useCameraStore.getState().loading).toBe(true);
+    resolveSecond([]);
+    await fetch2;
+    expect(useCameraStore.getState().loading).toBe(false);
+  });
 });

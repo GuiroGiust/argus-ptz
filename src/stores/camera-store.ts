@@ -52,6 +52,7 @@ const connectInFlight = new Map<string, Promise<void>>();
 /** Ids dropped while an add_camera invoke is in flight; the reply must not push them back. */
 const removedWhileAddInFlight = new Set<string>();
 let addInFlightCount = 0;
+let fetchInFlightCount = 0;
 
 function plainCamera(source: CameraSource): CameraSource {
   return JSON.parse(JSON.stringify(source)) as CameraSource;
@@ -86,7 +87,6 @@ function noteUpsertedDuringLoad(id: string) {
   for (const tracker of eventTrackers) {
     tracker.removed.delete(id);
     tracker.upserted.add(id);
-    tracker.statuses.delete(id);
   }
 }
 
@@ -120,7 +120,8 @@ function mergeSnapshot(
   for (const camera of current) {
     if (known.has(camera.id)) continue;
     if (appendUntracked || (early.upserted.has(camera.id) && !early.removed.has(camera.id))) {
-      merged.push(camera);
+      const status = early.statuses.get(camera.id);
+      merged.push(status === undefined ? camera : { ...camera, status });
     }
   }
   let activeId = early.active.changed
@@ -142,6 +143,7 @@ export const useCameraStore = create<CameraStore>()(
         state.loading = true;
         state.error = null;
       });
+      fetchInFlightCount += 1;
       const tracker: EventsDuringLoad = {
         active: { changed: false, id: null },
         removed: new Set(),
@@ -165,7 +167,9 @@ export const useCameraStore = create<CameraStore>()(
           set((state) => {
             state.cameras = snapshot;
             state.activeCameraId = activeId;
-            state.loading = false;
+            if (fetchInFlightCount <= 1) {
+              state.loading = false;
+            }
           });
         } else {
           const merged = mergeSnapshot(get().cameras, snapshot, tracker, false);
@@ -173,7 +177,9 @@ export const useCameraStore = create<CameraStore>()(
           set((state) => {
             state.cameras = merged;
             state.activeCameraId = activeId;
-            state.loading = false;
+            if (fetchInFlightCount <= 1) {
+              state.loading = false;
+            }
           });
         }
         // Probe control for the ACTIVE camera after the merge, so an in-flight
@@ -184,10 +190,13 @@ export const useCameraStore = create<CameraStore>()(
       } catch (err) {
         set((state) => {
           state.error = api.getErrorMessage(err);
-          state.loading = false;
+          if (fetchInFlightCount <= 1) {
+            state.loading = false;
+          }
         });
       } finally {
         eventTrackers.delete(tracker);
+        fetchInFlightCount -= 1;
       }
     },
 
@@ -247,14 +256,21 @@ export const useCameraStore = create<CameraStore>()(
             merged.status = state.cameras[idx].status;
             state.cameras[idx] = merged;
           }
-          state.loading = false;
+          if (fetchInFlightCount === 0) {
+            state.loading = false;
+          }
         });
+        if (get().cameras.some((c) => c.id === plain.id)) {
+          noteUpsertedDuringLoad(plain.id);
+        }
         return plain;
       } catch (err) {
         console.error("[camera-store] addCamera failed:", err);
         set((state) => {
           state.error = api.getErrorMessage(err);
-          state.loading = false;
+          if (fetchInFlightCount === 0) {
+            state.loading = false;
+          }
         });
         return null;
       } finally {
@@ -290,6 +306,9 @@ export const useCameraStore = create<CameraStore>()(
           current.control = edited.control;
           current.uvc = edited.uvc;
         });
+        if (get().cameras.some((c) => c.id === source.id)) {
+          noteUpsertedDuringLoad(source.id);
+        }
       } catch (err) {
         set((state) => {
           state.error = api.getErrorMessage(err);
