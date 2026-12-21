@@ -104,7 +104,7 @@ function StatusDot({ status }: { status: CameraConnectionStatus }) {
         showGreen ? "bg-green-500" : "",
         showAmber ? "bg-amber-400 animate-pulse" : "",
         showRed ? "bg-red-500" : "",
-        !showGreen && !showAmber && !showRed ? "bg-content-secondary/40" : "",
+        !showGreen && !showAmber && !showRed ? "bg-transparent ring-1 ring-inset ring-content-secondary" : "",
       ]
         .filter(Boolean)
         .join(" ")}
