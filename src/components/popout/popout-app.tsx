@@ -22,6 +22,18 @@ export function PopoutApp() {
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === useUiStore.persist.getOptions().name) {
+        void useUiStore.persist.rehydrate();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
     document.getElementById("boot-splash")?.remove();
     // The store skips hydration; without this the pop-out ignores the saved theme.
     void useUiStore.persist.rehydrate();
