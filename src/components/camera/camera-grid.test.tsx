@@ -295,6 +295,19 @@ describe("CameraGrid list layout", () => {
     expect(screen.getByTestId("feed-cam-b")).toBeTruthy();
     expect(screen.queryByTestId("feed-cam-a")).toBeNull();
   });
+
+  it("renders the Disconnected status dot as a hollow ring, not a faded fill", () => {
+    setCameras([listCamera("cam-1", "Connected"), listCamera("cam-2", "Disconnected")], "cam-1");
+    render(<CameraGrid mode="list" />);
+    const off = screen.getByTestId("camera-list-row-cam-2").querySelector("[title='Off']");
+    expect(off).toBeTruthy();
+    const cls = off?.className.split(/\s+/) ?? [];
+    for (const c of ["bg-transparent", "ring-1", "ring-inset", "ring-content-secondary"]) expect(cls).toContain(c);
+    expect(cls.some((c) => c.startsWith("bg-content-secondary"))).toBe(false);
+    const ok = screen.getByTestId("camera-list-row-cam-1").querySelector("[title='OK']")?.className.split(/\s+/) ?? [];
+    expect(ok).toContain("bg-green-500");
+    expect(ok).not.toContain("ring-1");
+  });
 });
 
 describe("CameraGrid no active camera", () => {
