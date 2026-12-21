@@ -202,15 +202,63 @@ pub fn hotkey_bindings_path(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join("HotkeyBindings.json")
 }
 
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let base = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("HotkeyBindings.json");
+    let mut candidate = parent.join(format!("{base}.corrupt-{secs}"));
+    let mut n = 1u32;
+    while candidate.exists() && n < 10_000 {
+        candidate = parent.join(format!("{base}.corrupt-{secs}-{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+fn quarantine_corrupt(path: &Path, reason: &str) -> Result<(), String> {
+    let backup = corrupt_backup_path(path);
+    std::fs::rename(path, &backup)
+        .map_err(|e| format!("{reason}; failed to quarantine corrupt HotkeyBindings.json: {e}"))?;
+    tracing::warn!(
+        path = %backup.display(),
+        "Quarantined unreadable HotkeyBindings.json"
+    );
+    Ok(())
+}
+
 pub fn load_hotkey_bindings(app_data_dir: &Path) -> Result<HotkeyBindingsFile, String> {
     let path = hotkey_bindings_path(app_data_dir);
     if !path.exists() {
         return Ok(HotkeyBindingsFile::default());
     }
-    let json = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read HotkeyBindings.json: {e}"))?;
-    let mut file: HotkeyBindingsFile = serde_json::from_str(&json)
-        .map_err(|e| format!("Failed to parse HotkeyBindings.json: {e}"))?;
+    let json = match std::fs::read_to_string(&path) {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HotkeyBindingsFile::default());
+        }
+        Err(e) => {
+            let reason = format!("Failed to read HotkeyBindings.json: {e}");
+            quarantine_corrupt(&path, &reason)?;
+            return Ok(HotkeyBindingsFile::default());
+        }
+    };
+    let mut file: HotkeyBindingsFile = match serde_json::from_str(&json) {
+        Ok(file) => file,
+        Err(e) => {
+            let reason = format!("Failed to parse HotkeyBindings.json: {e}");
+            quarantine_corrupt(&path, &reason)?;
+            return Ok(HotkeyBindingsFile::default());
+        }
+    };
     // Drop invalid chords.
     file.bindings
         .retain(|_, c| c.clone().canonicalize().is_some());
@@ -356,6 +404,20 @@ mod tests {
         assert!(!tmp.exists(), "save left {}", tmp.display());
     }
 
+    fn corrupt_backups(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut out: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("HotkeyBindings.json.corrupt-"))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     #[test]
     fn save_round_trips_and_leaves_no_tmp() {
         let dir = scratch_dir("roundtrip");
@@ -392,15 +454,82 @@ mod tests {
     }
 
     #[test]
-    fn load_truncated_json_still_errs() {
-        let dir = scratch_dir("truncated");
+    fn corrupt_hotkeys_file_is_quarantined_and_defaults_returned() {
+        let dir = scratch_dir("corrupt_json");
         let path = hotkey_bindings_path(&dir);
-        std::fs::write(&path, b"{\"version\":1,\"bindings\":{\"Pan Left\":").unwrap();
-        let err = load_hotkey_bindings(&dir).unwrap_err();
-        assert!(
-            err.starts_with("Failed to parse HotkeyBindings.json:"),
-            "truncated json must still error, got: {err}"
-        );
+        let bad = b"{\"version\":1,\"bindings\":{\"Pan Left\":";
+        std::fs::write(&path, bad).unwrap();
+
+        let loaded = load_hotkey_bindings(&dir).unwrap();
+        assert_eq!(loaded, HotkeyBindingsFile::default());
+        assert!(!path.exists(), "corrupt file should be renamed away");
+
+        let backups = corrupt_backups(&dir);
+        assert_eq!(backups.len(), 1, "expected one corrupt backup: {backups:?}");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), bad);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn after_quarantine_save_writes_fresh_file_and_backup_kept() {
+        let dir = scratch_dir("quarantine_then_save");
+        let path = hotkey_bindings_path(&dir);
+        let bad = b"{not json at all";
+        std::fs::write(&path, bad).unwrap();
+
+        let loaded = load_hotkey_bindings(&dir).unwrap();
+        assert_eq!(loaded, HotkeyBindingsFile::default());
+        let backups = corrupt_backups(&dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), bad);
+
+        let file = bindings_with("KeyZ");
+        save_hotkey_bindings(&dir, &file).unwrap();
+        let reloaded = load_hotkey_bindings(&dir).unwrap();
+        assert_eq!(reloaded, file);
+
+        let backups_after = corrupt_backups(&dir);
+        assert_eq!(backups_after.len(), 1);
+        assert_eq!(std::fs::read(&backups_after[0]).unwrap(), bad);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_utf8_hotkeys_file_is_quarantined() {
+        let dir = scratch_dir("invalid_utf8");
+        let path = hotkey_bindings_path(&dir);
+        let bad: &[u8] = &[0xff, 0xfe, 0x80];
+        std::fs::write(&path, bad).unwrap();
+
+        let loaded = load_hotkey_bindings(&dir).unwrap();
+        assert_eq!(loaded, HotkeyBindingsFile::default());
+        assert!(!path.exists());
+
+        let backups = corrupt_backups(&dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), bad);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_file_is_not_quarantined() {
+        let dir = scratch_dir("valid_no_quarantine");
+        let file = bindings_with("KeyQ");
+        save_hotkey_bindings(&dir, &file).unwrap();
+
+        let loaded = load_hotkey_bindings(&dir).unwrap();
+        assert_eq!(loaded, file);
+        assert!(corrupt_backups(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_returns_defaults_without_backup() {
+        let dir = scratch_dir("missing");
+        let loaded = load_hotkey_bindings(&dir).unwrap();
+        assert_eq!(loaded, HotkeyBindingsFile::default());
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(entries.is_empty(), "dir should stay empty: {entries:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
