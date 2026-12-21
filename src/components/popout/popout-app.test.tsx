@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CameraSource } from "../../lib/constants";
 
@@ -67,10 +67,16 @@ beforeEach(() => {
   h.handlers.clear();
   h.invoke.mockReset();
   h.listen.mockClear();
+  localStorage.clear();
+  document.documentElement.dataset.theme = "";
+  useUiStore.setState({ theme: "dark" });
 });
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
+  document.documentElement.dataset.theme = "";
+  useUiStore.setState({ theme: "dark" });
 });
 
 describe("PopoutApp", () => {
@@ -245,6 +251,92 @@ describe("PopoutApp", () => {
     await emit("camera-updated", { ...camera("cam-1", true), status: "Disconnected" });
 
     expect(screen.getByTestId("camera-feed").getAttribute("data-status")).toBe("Error");
+  });
+
+  it("updates theme live on persist key and null key storage events", async () => {
+    localStorage.setItem(
+      "argus-ui-store",
+      JSON.stringify({ state: { theme: "dark" }, version: 1 }),
+    );
+    h.invoke.mockResolvedValue([camera("cam-1", true)]);
+    render(<PopoutApp />);
+    expect(await screen.findByTestId("camera-feed")).toBeTruthy();
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("dark");
+    });
+
+    localStorage.setItem(
+      "argus-ui-store",
+      JSON.stringify({ state: { theme: "light" }, version: 1 }),
+    );
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "argus-ui-store" }));
+    });
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("light");
+    });
+
+    localStorage.setItem(
+      "argus-ui-store",
+      JSON.stringify({ state: { theme: "dark" }, version: 1 }),
+    );
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", { key: null }));
+    });
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("dark");
+    });
+  });
+
+  it("ignores unrelated storage key", async () => {
+    localStorage.setItem(
+      "argus-ui-store",
+      JSON.stringify({ state: { theme: "dark" }, version: 1 }),
+    );
+    h.invoke.mockResolvedValue([camera("cam-1", true)]);
+    const rehydrate = vi.spyOn(useUiStore.persist, "rehydrate");
+    render(<PopoutApp />);
+    expect(await screen.findByTestId("camera-feed")).toBeTruthy();
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("dark");
+    });
+    rehydrate.mockClear();
+
+    localStorage.setItem(
+      "argus-ui-store",
+      JSON.stringify({ state: { theme: "light" }, version: 1 }),
+    );
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "some-other-key" }));
+    });
+
+    expect(rehydrate).not.toHaveBeenCalled();
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    rehydrate.mockRestore();
+  });
+
+  it("does not rehydrate on storage after unmount", async () => {
+    localStorage.setItem(
+      "argus-ui-store",
+      JSON.stringify({ state: { theme: "dark" }, version: 1 }),
+    );
+    h.invoke.mockResolvedValue([camera("cam-1", true)]);
+    const rehydrate = vi.spyOn(useUiStore.persist, "rehydrate");
+    const { unmount } = render(<PopoutApp />);
+    expect(await screen.findByTestId("camera-feed")).toBeTruthy();
+    rehydrate.mockClear();
+    unmount();
+
+    localStorage.setItem(
+      "argus-ui-store",
+      JSON.stringify({ state: { theme: "light" }, version: 1 }),
+    );
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "argus-ui-store" }));
+    });
+
+    expect(rehydrate).not.toHaveBeenCalled();
+    rehydrate.mockRestore();
   });
 
   it("falls back to No active camera when the active camera is removed", async () => {
