@@ -1,12 +1,13 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../../lib/error-message";
+import { refreshControllersAfterSave } from "../../lib/controller-list-refresh";
 import { useControllerStore } from "../../stores/controller-store";
 import { RawBytesGrid } from "./raw-bytes-grid";
 import { ByteCellPopover } from "./byte-cell-popover";
 import { OverviewTable } from "./overview-table";
 import { HAT_NAMES_SET } from "../../lib/constants";
-import type { ControllerInfo, RawReportPayload, VendorProfile, MappingType, DpadEncoding } from "../../lib/constants";
+import type { RawReportPayload, VendorProfile, MappingType, DpadEncoding } from "../../lib/constants";
 import { meanByteBaseline, restFromBaseline } from "../../lib/axis-rest";
 import { useControllerRawReport } from "../../hooks/use-controller-raw-report";
 
@@ -51,7 +52,6 @@ interface ControllerByteMapperProps {
 
 export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChange }: ControllerByteMapperProps) {
   const controllers = useControllerStore((s) => s.controllers);
-  const setControllers = useControllerStore((s) => s.setControllers);
 
   const [bytes, setBytes] = useState<number[]>([]);
   const [deltas, setDeltas] = useState<RawReportPayload["deltas"]>([]);
@@ -625,9 +625,8 @@ export function ControllerByteMapper({ controllerId, onProfileSaved, onDirtyChan
       setSaveSuccess(true);
       setSaveError(null);
       // Re-fetch controller list so has_vendor_profile updates
-      const updatedControllers: ControllerInfo[] = await invoke("list_controllers");
+      await refreshControllersAfterSave(vidPid, () => mountedRef.current);
       if (!mountedRef.current) return;
-      setControllers(updatedControllers);
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = window.setTimeout(() => {
         saveTimeoutRef.current = null;

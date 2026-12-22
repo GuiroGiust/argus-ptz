@@ -262,3 +262,68 @@ describe("ControllerByteMapper unmount timers", () => {
     expect(onProfileSaved).toHaveBeenCalledTimes(0);
   });
 });
+
+describe("ControllerByteMapper list_controllers reply order", () => {
+  const OTHER_ID = "1234:5678:other";
+
+  function deferList(): () => (reply: ControllerInfo[]) => void {
+    let release: (reply: ControllerInfo[]) => void = () => {};
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "save_vendor_profile") return Promise.resolve(undefined);
+      if (command === "list_controllers") {
+        return new Promise<ControllerInfo[]>((resolve) => {
+          release = resolve;
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+    return () => release;
+  }
+
+  async function saveAndWaitForList() {
+    render(<ControllerByteMapper controllerId={CONTROLLER_ID} onProfileSaved={vi.fn()} />);
+    await screen.findByText("left_x");
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("list_controllers"));
+  }
+
+  function storeIds(): string[] {
+    return useControllerStore.getState().controllers.map((c) => c.id);
+  }
+
+  it("late list_controllers reply after save does not drop a controller added by a list event", async () => {
+    useControllerStore.setState({ controllers: [makeController(false)] });
+    const release = deferList();
+    await saveAndWaitForList();
+
+    act(() => {
+      useControllerStore
+        .getState()
+        .setControllers([makeController(false), { ...makeController(false), id: OTHER_ID }]);
+    });
+    await act(async () => {
+      release()([makeController(false)]);
+    });
+
+    await screen.findByText(/Profile saved/);
+    const controllers = useControllerStore.getState().controllers;
+    expect(storeIds()).toEqual([CONTROLLER_ID, OTHER_ID]);
+    expect(controllers[0]?.has_vendor_profile).toBe(true);
+  });
+
+  it("list_controllers reply after save applies when no list event arrived", async () => {
+    useControllerStore.setState({ controllers: [makeController(false)] });
+    const release = deferList();
+    await saveAndWaitForList();
+
+    await act(async () => {
+      release()([makeController(false), { ...makeController(false), id: OTHER_ID }]);
+    });
+
+    await screen.findByText(/Profile saved/);
+    const controllers = useControllerStore.getState().controllers;
+    expect(storeIds()).toEqual([CONTROLLER_ID, OTHER_ID]);
+    expect(controllers[0]?.has_vendor_profile).toBe(true);
+    expect(controllers[1]?.has_vendor_profile).toBe(false);
+  });
+});
