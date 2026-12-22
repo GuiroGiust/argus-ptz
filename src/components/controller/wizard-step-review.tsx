@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../../lib/error-message";
-import { useControllerStore } from "../../stores/controller-store";
-import type { WizardAxisMapping, WizardDpadMapping, WizardButtonMapping, VendorProfile, ControllerInfo } from "../../lib/constants";
+import { refreshControllersAfterSave } from "../../lib/controller-list-refresh";
+import type { WizardAxisMapping, WizardDpadMapping, WizardButtonMapping, VendorProfile } from "../../lib/constants";
 import { WizardStepFrame } from "./wizard-step-frame";
 
 interface WizardStepReviewProps {
@@ -76,7 +76,6 @@ export function WizardStepReview({
   onBack,
   onSaved,
 }: WizardStepReviewProps) {
-  const setControllers = useControllerStore((s) => s.setControllers);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [profileName, setProfileName] = useState(displayName);
@@ -147,11 +146,7 @@ export function WizardStepReview({
 
     try {
       await invoke("save_vendor_profile", { vidPid, profile });
-      const updatedControllers: ControllerInfo[] = await invoke("list_controllers");
-      const patchedControllers = updatedControllers.map((c) =>
-        c.id.startsWith(vidPid) ? { ...c, has_vendor_profile: true } : c,
-      );
-      setControllers(patchedControllers);
+      await refreshControllersAfterSave(vidPid);
       if (!mountedRef.current) return;
       onSaved(openByteMapper);
     } catch (err: unknown) {

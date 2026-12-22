@@ -279,3 +279,90 @@ describe("WizardStepReview name collisions", () => {
     expect(buttonDisabled("Save & Close")).toBe(false);
   });
 });
+
+describe("WizardStepReview list_controllers reply order", () => {
+  const OTHER_ID = "1234:5678:other";
+
+  function deferList(): () => (reply: ControllerInfo[]) => void {
+    let release: (reply: ControllerInfo[]) => void = () => {};
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "save_vendor_profile") return Promise.resolve(undefined);
+      if (command === "list_controllers") {
+        return new Promise<ControllerInfo[]>((resolve) => {
+          release = resolve;
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+    return () => release;
+  }
+
+  async function saveAndWaitForList(onSaved: (openByteMapper: boolean) => void) {
+    renderReview({
+      mappedAxes: [axis("lt", 2)],
+      mappedButtons: [button("a", 7, 0)],
+      onSaved,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save & Close" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("list_controllers"));
+  }
+
+  function storeIds(): string[] {
+    return useControllerStore.getState().controllers.map((c) => c.id);
+  }
+
+  it("late list_controllers reply after save does not drop a controller added by a list event", async () => {
+    useControllerStore.setState({ controllers: [makeController(CONTROLLER_ID, false)] });
+    const release = deferList();
+    const onSaved = vi.fn();
+    await saveAndWaitForList(onSaved);
+
+    act(() => {
+      useControllerStore
+        .getState()
+        .setControllers([makeController(CONTROLLER_ID, false), makeController(OTHER_ID, false)]);
+    });
+    await act(async () => {
+      release()([makeController(CONTROLLER_ID, false)]);
+    });
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(false));
+    expect(storeIds()).toEqual([CONTROLLER_ID, OTHER_ID]);
+  });
+
+  it("list_controllers reply after save applies when no list event arrived", async () => {
+    useControllerStore.setState({ controllers: [makeController(CONTROLLER_ID, false)] });
+    const release = deferList();
+    const onSaved = vi.fn();
+    await saveAndWaitForList(onSaved);
+
+    await act(async () => {
+      release()([makeController(CONTROLLER_ID, false), makeController(OTHER_ID, false)]);
+    });
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(false));
+    const controllers = useControllerStore.getState().controllers;
+    expect(storeIds()).toEqual([CONTROLLER_ID, OTHER_ID]);
+    expect(controllers[0]?.has_vendor_profile).toBe(true);
+    expect(controllers[1]?.has_vendor_profile).toBe(false);
+  });
+
+  it("stale reply still marks this controller has_vendor_profile", async () => {
+    useControllerStore.setState({ controllers: [makeController(CONTROLLER_ID, false)] });
+    const release = deferList();
+    const onSaved = vi.fn();
+    await saveAndWaitForList(onSaved);
+
+    act(() => {
+      useControllerStore.getState().setControllers([makeController(CONTROLLER_ID, false)]);
+    });
+    await act(async () => {
+      release()([]);
+    });
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(false));
+    const controllers = useControllerStore.getState().controllers;
+    expect(storeIds()).toEqual([CONTROLLER_ID]);
+    expect(controllers[0]?.has_vendor_profile).toBe(true);
+  });
+});
