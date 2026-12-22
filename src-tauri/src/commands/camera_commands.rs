@@ -1543,6 +1543,8 @@ mod dialog_update_tests {
             ..Default::default()
         };
         mgr.add_camera(stored.clone()).unwrap();
+        // add_camera resets runtime status; the live status comes from the runtime path.
+        mgr.update_camera_status(&stored.id, CameraConnectionStatus::Streaming);
 
         let payload = CameraSource {
             source_name: "Renamed".into(),
@@ -1559,9 +1561,13 @@ mod dialog_update_tests {
 
         // load() forces Disconnected, so read the file the save just wrote.
         let raw = std::fs::read_to_string(dir.path().join("CameraSources.json")).unwrap();
-        let on_disk: Vec<CameraSource> = serde_json::from_str(&raw).unwrap();
-        let disk = on_disk.iter().find(|c| c.id == stored.id).unwrap();
-        assert!(matches!(disk.status, CameraConnectionStatus::Streaming));
+        // CameraSource no longer deserializes status, so check the raw JSON.
+        let on_disk: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        let disk = on_disk
+            .iter()
+            .find(|c| c["id"] == stored.id.to_string())
+            .unwrap();
+        assert_eq!(disk["status"], "Streaming");
     }
 
     #[test]
