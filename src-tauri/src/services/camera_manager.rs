@@ -239,11 +239,13 @@ impl CameraManager {
         Ok(())
     }
 
-    pub fn update_camera(&mut self, source: CameraSource) -> Result<(), AppError> {
+    pub fn update_camera(&mut self, mut source: CameraSource) -> Result<(), AppError> {
         let id = source.id;
-        if !self.cameras.contains_key(&id) {
+        let Some(existing) = self.cameras.get(&id) else {
             return Err(AppError::CameraNotFound(id.to_string()));
-        }
+        };
+        // Only record_uvc_image_prop writes uvc_image; full-record saves keep the stored value.
+        source.uvc_image = existing.uvc_image.clone();
         self.cameras.insert(id, source);
         self.save();
         info!(id = %id, "Camera updated");
@@ -1818,5 +1820,67 @@ mod tests {
         assert_eq!(stored["brightness"].auto, None);
         assert_eq!(stored["white_balance"].value, 4500);
         assert_eq!(stored["white_balance"].auto, Some(true));
+    }
+
+    fn uvc_map(
+        value: i32,
+    ) -> Option<std::collections::BTreeMap<String, crate::models::camera::UvcImageSetting>> {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(
+            "brightness".to_string(),
+            crate::models::camera::UvcImageSetting { value, auto: None },
+        );
+        Some(m)
+    }
+
+    #[test]
+    fn update_camera_keeps_stored_uvc_image_when_incoming_has_none() {
+        let (mut manager, _dir) = create_manager();
+        let source = create_test_source("UVC Wipe");
+        let id = source.id;
+        manager.add_camera(source.clone()).unwrap();
+        manager
+            .record_uvc_image_prop(&id, "brightness".into(), 10, None)
+            .unwrap();
+
+        let mut incoming = source;
+        incoming.source_name = "Renamed".into();
+        assert!(incoming.uvc_image.is_none());
+        manager.update_camera(incoming).unwrap();
+
+        let stored = manager.get_camera(&id).unwrap();
+        assert_eq!(stored.source_name, "Renamed");
+        assert_eq!(stored.uvc_image, uvc_map(10));
+    }
+
+    #[test]
+    fn update_camera_keeps_stored_uvc_image_over_stale_incoming_value() {
+        let (mut manager, _dir) = create_manager();
+        let source = create_test_source("UVC Stale");
+        let id = source.id;
+        manager.add_camera(source.clone()).unwrap();
+        manager
+            .record_uvc_image_prop(&id, "brightness".into(), 10, None)
+            .unwrap();
+
+        let mut incoming = source;
+        incoming.uvc_image = uvc_map(1);
+        manager.update_camera(incoming).unwrap();
+
+        assert_eq!(manager.get_camera(&id).unwrap().uvc_image, uvc_map(10));
+    }
+
+    #[test]
+    fn update_camera_without_stored_uvc_image_stays_none() {
+        let (mut manager, _dir) = create_manager();
+        let source = create_test_source("UVC None");
+        let id = source.id;
+        manager.add_camera(source.clone()).unwrap();
+
+        let mut incoming = source;
+        incoming.uvc_image = uvc_map(5);
+        manager.update_camera(incoming).unwrap();
+
+        assert!(manager.get_camera(&id).unwrap().uvc_image.is_none());
     }
 }
