@@ -14,6 +14,7 @@ import {
   createAxisIpcThrottle,
   type AxisIpcThrottle,
 } from "./axis-ipc-throttle";
+import { CameraDisconnectButton } from "../camera/camera-disconnect-button";
 
 interface LivePose {
   pan: number;
@@ -392,8 +393,11 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
           {!canPtz && activeCameraId ? " · No PTZ" : ""}
         </span>
       )}
+      <span className="ml-auto shrink-0">
+        <CameraDisconnectButton />
+      </span>
       {activeProfileId && canPtz && (
-        <span className="text-[10px] text-content-secondary/60 ml-auto shrink-0 truncate max-w-[35%]">
+        <span className="text-[10px] text-content-secondary/60 shrink-0 truncate max-w-[35%]">
           ({activeProfileId})
         </span>
       )}
