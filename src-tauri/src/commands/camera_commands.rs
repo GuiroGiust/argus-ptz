@@ -230,21 +230,96 @@ pub(crate) fn apply_dialog_update(
     Ok(source)
 }
 
+/// Take the camera's video session out of the manager (no-op if none). The caller stops it after dropping all locks.
+fn take_video_session(
+    vm: &mut crate::video::VideoManager,
+    id: &str,
+) -> Option<crate::video::VideoSession> {
+    vm.remove(id)
+}
+
+/// Stop a taken session outside all locks (source.stop may block on the capture thread).
+fn stop_taken_session(session: Option<crate::video::VideoSession>) {
+    if let Some(mut session) = session {
+        session.cancel_all();
+        let _ = session.source.stop();
+    }
+}
+
+/// True when the fields that select the video source differ. Compare protocol via normalize_video_protocol on both sides.
+fn video_identity_changed(prev: &CameraSource, next: &CameraSource) -> bool {
+    normalize_video_protocol(&prev.video.protocol)
+        != normalize_video_protocol(&next.video.protocol)
+        || prev.video.source_name != next.video.source_name
+        || prev.video.url != next.video.url
+        || prev.uvc.device_index != next.uvc.device_index
+        || prev.uvc.device_name != next.uvc.device_name
+}
+
+/// Body of remove_camera (testable without AppHandle).
+fn remove_camera_in(state: &AppState, uuid: Uuid) -> Result<PersistReport, AppErrorDto> {
+    let mut vm = state
+        .video_manager
+        .write()
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    let session = take_video_session(&mut vm, &uuid.to_string());
+
+    // Keep vm held through the removal so an in-flight start_video cannot insert a
+    // session for the removed camera in between.
+    let result = {
+        let mut cm = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        cm.mark_user_disconnected(&uuid);
+        cm.remove_camera(&uuid)
+            .map(|_removed| cm.persist_report())
+            .map_err(AppErrorDto::from)
+    };
+    drop(vm);
+    stop_taken_session(session);
+    result
+}
+
+/// Body of update_camera (testable without AppHandle).
+fn update_camera_in(
+    state: &AppState,
+    source: CameraSource,
+) -> Result<(CameraSource, PersistReport), AppErrorDto> {
+    let mut vm = state
+        .video_manager
+        .write()
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+
+    let (saved, report, session) = {
+        let mut cm = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        let prev = cm.get_camera(&source.id).cloned();
+        let mut saved = apply_dialog_update(&mut cm, source).map_err(AppErrorDto::from)?;
+        let mut session = None;
+        if let Some(prev) = prev {
+            if video_identity_changed(&prev, &saved) {
+                session = take_video_session(&mut vm, &saved.id.to_string());
+                cm.mark_user_disconnected(&saved.id);
+                saved = cm.get_camera(&saved.id).cloned().unwrap_or(saved);
+            }
+        }
+        (saved, cm.persist_report(), session)
+    };
+    drop(vm);
+    stop_taken_session(session);
+    Ok((saved, report))
+}
+
 #[tauri::command]
 pub async fn update_camera(
     app: AppHandle,
     state: State<'_, AppState>,
     source: CameraSource,
 ) -> CmdResult<()> {
-    let (saved, report) = {
-        let mut mgr = state
-            .camera_manager
-            .write()
-            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        let saved = apply_dialog_update(&mut mgr, source).map_err(AppErrorDto::from)?;
-        let report = mgr.persist_report();
-        (saved, report)
-    };
+    let (saved, report) = update_camera_in(&state, source)?;
     emit_camera_mutation(&app, crate::events::CAMERA_UPDATED, &saved, &report);
     Ok(())
 }
@@ -258,14 +333,7 @@ pub async fn remove_camera(
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
-    let report = {
-        let mut mgr = state
-            .camera_manager
-            .write()
-            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        mgr.remove_camera(&uuid).map_err(AppErrorDto::from)?;
-        mgr.persist_report()
-    };
+    let report = remove_camera_in(&state, uuid)?;
 
     emit_camera_mutation(&app, crate::events::CAMERA_REMOVED, &id, &report);
 
@@ -1600,5 +1668,229 @@ mod persist_emit_tests {
                 crate::events::CAMERA_PERSIST_RECOVERED,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod camera_lifecycle_tests {
+    use super::{remove_camera_in, update_camera_in};
+    use crate::models::{
+        AppError, CameraProtocol, CameraSource, ControlConnectionSettings, UvcSettings,
+        VideoConnectionSettings,
+    };
+    use crate::services::CameraManager;
+    use crate::state::AppState;
+    use crate::video::traits::VideoSource;
+    use crate::video::{RingBuffer1, VideoSession};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, RwLock};
+    use uuid::Uuid;
+
+    #[derive(Debug)]
+    struct IdleSource;
+
+    impl VideoSource for IdleSource {
+        fn start(&mut self) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn configure(&mut self, _config: crate::models::VideoSourceConfig) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    fn new_state() -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState {
+            camera_manager: Arc::new(RwLock::new(CameraManager::new(dir.path().to_path_buf()))),
+            ..Default::default()
+        };
+        (state, dir)
+    }
+
+    fn add_camera(state: &AppState, source: CameraSource) {
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .add_camera(source)
+            .unwrap();
+    }
+
+    fn arm_session(state: &AppState, uuid: Uuid) {
+        let session = VideoSession::new(
+            Box::new(IdleSource),
+            Arc::new(RingBuffer1::new()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        state
+            .video_manager
+            .write()
+            .unwrap()
+            .insert(uuid.to_string(), session);
+    }
+
+    fn session_present(state: &AppState, uuid: &Uuid) -> bool {
+        state
+            .video_manager
+            .read()
+            .unwrap()
+            .contains(&uuid.to_string())
+    }
+
+    fn epoch(state: &AppState, uuid: &Uuid) -> u64 {
+        state
+            .camera_manager
+            .read()
+            .unwrap()
+            .user_disconnect_epoch(uuid)
+    }
+
+    fn uvc_camera() -> CameraSource {
+        CameraSource {
+            id: Uuid::new_v4(),
+            source_name: "Cam".into(),
+            video: VideoConnectionSettings {
+                protocol: "Uvc".into(),
+                source_name: "Cam".into(),
+                url: String::new(),
+            },
+            control: ControlConnectionSettings {
+                protocol: CameraProtocol::Uvc,
+                ..Default::default()
+            },
+            uvc: UvcSettings {
+                device_name: "Cam".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn armed_uvc() -> (AppState, tempfile::TempDir, CameraSource) {
+        let (state, dir) = new_state();
+        let cam = uvc_camera();
+        add_camera(&state, cam.clone());
+        arm_session(&state, cam.id);
+        (state, dir, cam)
+    }
+
+    #[test]
+    fn remove_stops_and_removes_session() {
+        let (state, _dir, cam) = armed_uvc();
+        let before = epoch(&state, &cam.id);
+        assert!(session_present(&state, &cam.id));
+
+        remove_camera_in(&state, cam.id).unwrap();
+
+        assert!(!session_present(&state, &cam.id));
+        assert_eq!(epoch(&state, &cam.id), before + 1);
+    }
+
+    #[test]
+    fn remove_unknown_id_is_not_found() {
+        let (state, _dir) = new_state();
+        let err = remove_camera_in(&state, Uuid::new_v4()).unwrap_err();
+        assert_eq!(err.code, "CameraNotFound");
+    }
+
+    #[test]
+    fn update_changed_uvc_device_name_stops_session() {
+        let (state, _dir, cam) = armed_uvc();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .update_camera_status(&cam.id, crate::models::CameraConnectionStatus::Streaming);
+        let before = epoch(&state, &cam.id);
+        let mut payload = cam.clone();
+        payload.uvc.device_name = "Other Cam".into();
+
+        let (saved, _) = update_camera_in(&state, payload).unwrap();
+
+        assert!(matches!(saved.status, crate::models::CameraConnectionStatus::Disconnected));
+        assert!(!session_present(&state, &cam.id));
+        assert_eq!(epoch(&state, &cam.id), before + 1);
+    }
+
+    #[test]
+    fn update_changed_video_protocol_stops_session() {
+        let (state, _dir, cam) = armed_uvc();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .update_camera_status(&cam.id, crate::models::CameraConnectionStatus::Streaming);
+        let before = epoch(&state, &cam.id);
+        let mut payload = cam.clone();
+        payload.video.protocol = "Ndi".into();
+
+        let (saved, _) = update_camera_in(&state, payload).unwrap();
+
+        assert!(matches!(saved.status, crate::models::CameraConnectionStatus::Disconnected));
+        assert!(!session_present(&state, &cam.id));
+        assert_eq!(epoch(&state, &cam.id), before + 1);
+    }
+
+    #[test]
+    fn update_changed_video_source_name_stops_session() {
+        let (state, _dir, cam) = armed_uvc();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .update_camera_status(&cam.id, crate::models::CameraConnectionStatus::Streaming);
+        let before = epoch(&state, &cam.id);
+        let mut payload = cam.clone();
+        payload.video.source_name = "Other Source".into();
+
+        let (saved, _) = update_camera_in(&state, payload).unwrap();
+
+        assert!(matches!(saved.status, crate::models::CameraConnectionStatus::Disconnected));
+        assert!(!session_present(&state, &cam.id));
+        assert_eq!(epoch(&state, &cam.id), before + 1);
+    }
+
+    #[test]
+    fn update_non_video_fields_keep_session_and_epoch() {
+        let (state, _dir, cam) = armed_uvc();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .update_camera_status(&cam.id, crate::models::CameraConnectionStatus::Streaming);
+        let before = epoch(&state, &cam.id);
+        let mut payload = cam.clone();
+        payload.source_name = "Renamed".into();
+        payload.control.ip_address = "10.0.0.42".into();
+        payload.control.port = 1234;
+
+        let (saved, _) = update_camera_in(&state, payload).unwrap();
+
+        assert!(matches!(saved.status, crate::models::CameraConnectionStatus::Streaming));
+        assert!(session_present(&state, &cam.id));
+        assert_eq!(epoch(&state, &cam.id), before);
+    }
+
+    #[test]
+    fn update_protocol_alias_keeps_session() {
+        let (state, _dir, cam) = armed_uvc();
+        let before = epoch(&state, &cam.id);
+        let mut payload = cam.clone();
+        payload.video.protocol = "uvc".into();
+
+        update_camera_in(&state, payload).unwrap();
+
+        assert!(session_present(&state, &cam.id));
+        assert_eq!(epoch(&state, &cam.id), before);
+    }
+
+    #[test]
+    fn update_unknown_id_is_not_found() {
+        let (state, _dir) = new_state();
+        let err = update_camera_in(&state, uvc_camera()).unwrap_err();
+        assert_eq!(err.code, "CameraNotFound");
     }
 }
