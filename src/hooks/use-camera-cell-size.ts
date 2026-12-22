@@ -13,6 +13,11 @@ interface UseCameraCellSizeOptions {
    * Multi-camera grid (all tiles live): hard-cap at 640×360 for memory/CPU.
    */
   multiTile?: boolean;
+  /**
+   * This viewer's active video lease. When set, requests are recorded for that
+   * subscriber only, so main window and pop-out don't overwrite each other.
+   */
+  leaseId?: string | null;
 }
 
 /** Standard sizes for *display* downscale targets (backend software-scales to these). */
@@ -76,9 +81,27 @@ export function useCameraCellSize(
     enabled = true,
     lowResPreview = false,
     multiTile = false,
+    leaseId = null,
   }: UseCameraCellSizeOptions,
 ) {
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  // Read at send time so a debounced resize uses the lease that is current then.
+  const leaseIdRef = useRef(leaseId);
+  leaseIdRef.current = leaseId;
+  const lastSentRef = useRef<{ cameraId: string; w: number; h: number; lease: string | null } | null>(
+    null,
+  );
+
+  const send = (w: number, h: number) => {
+    const lease = leaseIdRef.current;
+    lastSentRef.current = { cameraId, w, h, lease };
+    const args = lease
+      ? { cameraId, width: w, height: h, leaseId: lease }
+      : { cameraId, width: w, height: h };
+    void invoke("set_camera_desired_resolution", args).catch(() => {});
+  };
+  const sendRef = useRef(send);
+  sendRef.current = send;
 
   useEffect(() => {
     const el = elementRef.current;
@@ -89,18 +112,14 @@ export function useCameraCellSize(
       const [w, h] = clampDims(width, height, isActive, lowResPreview, multiTile);
       if (debounceRef.current !== undefined) clearTimeout(debounceRef.current);
       debounceRef.current = setTimeout(() => {
-        invoke("set_camera_desired_resolution", { cameraId, width: w, height: h }).catch(
-          () => {},
-        );
+        sendRef.current(w, h);
       }, multiTile || lowResPreview ? 100 : 300);
     };
 
     // Immediate request for multi-tile so feeds don't open at 1080p first.
     if (multiTile || lowResPreview) {
       const [w, h] = clampDims(640, 360, isActive, lowResPreview, multiTile);
-      void invoke("set_camera_desired_resolution", { cameraId, width: w, height: h }).catch(
-        () => {},
-      );
+      sendRef.current(w, h);
     }
 
     const observer = new ResizeObserver((entries) => {
@@ -116,4 +135,22 @@ export function useCameraCellSize(
       if (debounceRef.current !== undefined) clearTimeout(debounceRef.current);
     };
   }, [cameraId, isActive, enabled, lowResPreview, multiTile, elementRef]);
+
+  // A request sent before this viewer's lease existed landed on the shared fallback;
+  // re-send it for the lease once the lease is active (or changes on a restart).
+  useEffect(() => {
+    if (!leaseId || !enabled || !cameraId) return;
+    const last = lastSentRef.current;
+    if (last && last.cameraId === cameraId) {
+      if (last.lease === leaseId) return;
+      sendRef.current(last.w, last.h);
+      return;
+    }
+    const el = elementRef.current;
+    if (!el) return;
+    const { width, height } = el.getBoundingClientRect();
+    if (width === 0 || height === 0) return;
+    const [w, h] = clampDims(width, height, isActive, lowResPreview, multiTile);
+    sendRef.current(w, h);
+  }, [leaseId, cameraId, enabled, isActive, lowResPreview, multiTile, elementRef]);
 }

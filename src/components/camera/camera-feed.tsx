@@ -7,7 +7,9 @@ import {
   type FramePacket,
 } from "../../lib/frame-packet";
 import { jpegBytesForDecode } from "./jpeg-decode";
-import { EVENTS, type CameraConnectionStatus } from "../../lib/constants";
+import { EVENTS, type CameraConnectionStatus, type CameraSource } from "../../lib/constants";
+import { normalizeVideoProtocol } from "../../lib/video-protocol";
+import { useCameraStore } from "../../stores/camera-store";
 import { getErrorMessage } from "../../lib/error-message";
 import type { GridOverlay, MarginOverlay } from "../../stores/ui-store";
 import { useCameraCellSize } from "../../hooks/use-camera-cell-size";
@@ -23,6 +25,23 @@ function releaseLease(cameraId: string, lease: VideoLease): void {
   stopVideoSession(cameraId, lease).catch((err: unknown) => {
     console.error(`[CameraFeed] ${cameraId}: stop_video failed for ${lease}:`, err);
   });
+}
+
+/**
+ * Stable key of the fields that select a camera's video source (mirrors Rust
+ * video_identity_changed). "" when the camera is not in the store.
+ */
+export function videoIdentityKey(
+  camera: Pick<CameraSource, "video" | "uvc"> | undefined,
+): string {
+  if (!camera) return "";
+  return JSON.stringify([
+    normalizeVideoProtocol(camera.video?.protocol),
+    camera.video?.source_name ?? "",
+    camera.video?.url ?? "",
+    camera.uvc?.device_index ?? null,
+    camera.uvc?.device_name ?? "",
+  ]);
 }
 
 /** Live stream health for the status dot (not stale persisted store status alone). */
@@ -89,12 +108,18 @@ export function CameraFeed({
   const sessionRef = useRef<{ cameraId: string; ended: boolean } | null>(null);
   // True after Error / video-error / failed start_video until a restart, Streaming or Disconnected.
   const recoveryPendingRef = useRef(false);
+  // This viewer's lease once start_video resolved; null before that and after cleanup.
+  const [leaseId, setLeaseId] = useState<string | null>(null);
+  const videoIdentity = useCameraStore((s) =>
+    videoIdentityKey(s.cameras.find((c) => c.id === cameraId)),
+  );
 
   useCameraCellSize(containerRef, {
     cameraId,
     isActive: active && !lowResPreview && !multiTile,
     lowResPreview,
     multiTile,
+    leaseId,
   });
 
   const syncCanvasSize = useCallback((w: number, h: number) => {
@@ -168,11 +193,12 @@ export function CameraFeed({
     Boolean(cameraId),
   );
 
-  // ── Session lifecycle: start once per cameraId (do NOT depend on lowResPreview) ──
+  // ── Session lifecycle: start once per cameraId + video identity (do NOT depend on lowResPreview) ──
   useEffect(() => {
     if (!cameraId) return;
 
     let cancelled = false;
+    setLeaseId(null);
     const session = { cameraId, ended: false };
     sessionRef.current = session;
     recoveryPendingRef.current = false;
@@ -239,6 +265,7 @@ export function CameraFeed({
           return;
         }
         lease = owned;
+        setLeaseId(owned);
         if (frameCount === 0) {
           setHealth("connecting");
         }
@@ -255,6 +282,7 @@ export function CameraFeed({
 
     return () => {
       cancelled = true;
+      setLeaseId(null);
       decodeGenRef.current += 1;
       latestFrameRef.current = null;
       decodedBitmapRef.current = null;
@@ -267,7 +295,7 @@ export function CameraFeed({
       // Ended (video-error): backend already dropped it. Rejected start: no lease, no stop.
       if (!session.ended && lease !== null) releaseLease(cameraId, lease);
     };
-  }, [cameraId, sessionEpoch, syncCanvasSize, clearCanvas]);
+  }, [cameraId, sessionEpoch, syncCanvasSize, clearCanvas, videoIdentity]);
 
   // ── Recovery: restart the session once when the backend reports Error -> Connected ──
   useEffect(() => {
@@ -299,8 +327,9 @@ export function CameraFeed({
     if (!cameraId) return;
     // multiTile stays Live (full rate); only PiP sidebar / idle thumbs use Thumbnail.
     const mode = lowResPreview && !multiTile ? "Thumbnail" : "Live";
-    invoke("set_camera_capture_mode", { cameraId, mode }).catch(() => {});
-  }, [cameraId, lowResPreview, multiTile]);
+    const args = leaseId ? { cameraId, mode, leaseId } : { cameraId, mode };
+    invoke("set_camera_capture_mode", args).catch(() => {});
+  }, [cameraId, lowResPreview, multiTile, leaseId]);
 
   const showGreen = health === "live" && status !== "Error";
   const showRed = health === "error" || status === "Error";
