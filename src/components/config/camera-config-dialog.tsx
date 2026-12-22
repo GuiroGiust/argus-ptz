@@ -266,11 +266,13 @@ export function CameraConfigPanel() {
     setSaving(true);
     beginCameraChange();
     try {
-      await removeCamera(selectedCamera.id);
-      setControlFormGen((generation) => generation + 1);
-      setSelectedId(null);
-      setEditSource(emptyCameraSource());
-      setIsNew(true);
+      const removed = await removeCamera(selectedCamera.id);
+      if (removed) {
+        setControlFormGen((generation) => generation + 1);
+        setSelectedId(null);
+        setEditSource(emptyCameraSource());
+        setIsNew(true);
+      }
     } finally {
       savingRef.current = false;
       setSaving(false);
