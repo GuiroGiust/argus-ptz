@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 use crate::models::PtzPose;
@@ -779,13 +779,15 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
     // Stop any live video session so the grid cannot keep streaming after disconnect.
     // Lock order video_manager -> camera_manager; the disconnect epoch is bumped under the
     // video guard so a start_video retaking it after its UVC resolve sees it (never opens).
+    // source.stop runs after both locks drop (it may join the capture thread).
     let mut vm = state
         .video_manager
         .write()
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-    if let Some(mut session) = vm.remove(id) {
-        session.cancel_all();
-        let _ = session.source.stop();
+    let _busy = crate::commands::video_commands::VideoBusyGuard::acquire(id);
+    let session = take_video_session(&mut vm, id);
+    if let Some(taken) = &session {
+        taken.cancel_all();
     }
 
     let mut mgr = state
@@ -794,6 +796,9 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     if mgr.get_camera(&uuid).is_none() {
+        drop(mgr);
+        drop(vm);
+        crate::commands::video_commands::stop_taken_session(session);
         return Err(AppErrorDto::from(AppError::CameraNotFound(id.to_string())));
     }
 
@@ -803,6 +808,7 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
     mgr.mark_user_disconnected(&uuid);
     drop(mgr);
     drop(vm);
+    crate::commands::video_commands::stop_taken_session(session);
     state.clear_last_pose(&uuid);
     Ok(())
 }
@@ -813,7 +819,15 @@ pub async fn disconnect_camera(
     state: State<'_, AppState>,
     id: String,
 ) -> CmdResult<()> {
-    apply_user_disconnect(&state, &id)?;
+    let _ = state;
+    let app_for_stop = app.clone();
+    let id_for_stop = id.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = app_for_stop.state::<AppState>();
+        apply_user_disconnect(&state, &id_for_stop)
+    })
+    .await
+    .map_err(|e| AppErrorDto::from(AppError::Internal(format!("disconnect task failed: {e}"))))??;
     emit_camera_status(&app, &id, "Disconnected");
     Ok(())
 }
