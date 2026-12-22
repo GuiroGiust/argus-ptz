@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { defaultHotkeyBindings, type HotkeyChord } from "../lib/hotkeys";
+import { APP_ACTIONS, defaultHotkeyBindings, type HotkeyChord } from "../lib/hotkeys";
 import { useHotkeyStore } from "../stores/hotkey-store";
 import { useToastStore } from "../stores/toast-store";
+import { useUiStore } from "../stores/ui-store";
 import { useHotkeys } from "./use-hotkeys";
 
 const h = vi.hoisted(() => ({
@@ -407,5 +408,115 @@ describe("useHotkeys", () => {
     expect(invoked("set_manual_ptz_axes").length).toBeGreaterThan(1);
     expect(invoked("dispatch_button_action")).toHaveLength(0);
     expect(useToastStore.getState().toasts).toHaveLength(0);
+  });
+
+  describe("app actions", () => {
+    const APP_KEYS = ["F1", "F2", "F3", "F4", "F6", "F7", "F8", "F9", "F10"] as const;
+
+    function bindAppActions() {
+      useHotkeyStore.setState({
+        bindings: Object.fromEntries(
+          APP_ACTIONS.map((action, i) => [
+            action,
+            { ctrl: false, alt: false, shift: false, key: APP_KEYS[i] },
+          ]),
+        ),
+      });
+    }
+
+    beforeEach(() => {
+      bindAppActions();
+      useUiStore.setState({ layoutMode: "pip", activeNav: "cameras" });
+    });
+
+    it("Layout Next cycles grid -> pip -> list -> grid", () => {
+      useUiStore.setState({ layoutMode: "grid" });
+      renderHook(() => useHotkeys());
+
+      dispatchKey("keydown", "F1");
+      expect(useUiStore.getState().layoutMode).toBe("pip");
+      dispatchKey("keydown", "F1");
+      expect(useUiStore.getState().layoutMode).toBe("list");
+      dispatchKey("keydown", "F1");
+      expect(useUiStore.getState().layoutMode).toBe("grid");
+      expect(h.invoke).not.toHaveBeenCalled();
+    });
+
+    it("Layout List sets list", () => {
+      renderHook(() => useHotkeys());
+
+      dispatchKey("keydown", "F4");
+      expect(useUiStore.getState().layoutMode).toBe("list");
+      dispatchKey("keydown", "F3");
+      expect(useUiStore.getState().layoutMode).toBe("pip");
+      dispatchKey("keydown", "F2");
+      expect(useUiStore.getState().layoutMode).toBe("grid");
+      expect(h.invoke).not.toHaveBeenCalled();
+    });
+
+    it("Go to Settings sets activeNav settings", () => {
+      renderHook(() => useHotkeys());
+
+      dispatchKey("keydown", "F7");
+      expect(useUiStore.getState().activeNav).toBe("settings");
+      dispatchKey("keydown", "F6");
+      expect(useUiStore.getState().activeNav).toBe("cameras");
+      dispatchKey("keydown", "F8");
+      expect(useUiStore.getState().activeNav).toBe("controller");
+      dispatchKey("keydown", "F9");
+      expect(useUiStore.getState().activeNav).toBe("hotkeys");
+      dispatchKey("keydown", "F10");
+      expect(useUiStore.getState().activeNav).toBe("advanced");
+      expect(h.invoke).not.toHaveBeenCalled();
+    });
+
+    it("app actions do not call dispatch_button_action", () => {
+      renderHook(() => useHotkeys());
+
+      for (const key of APP_KEYS) {
+        dispatchKey("keydown", key);
+        dispatchKey("keyup", key);
+      }
+
+      expect(invoked("dispatch_button_action")).toHaveLength(0);
+      expect(h.invoke).not.toHaveBeenCalled();
+      expect(useToastStore.getState().toasts).toHaveLength(0);
+    });
+
+    it("app action ignored while recording or typing in an input", () => {
+      renderHook(() => useHotkeys());
+
+      act(() => {
+        useHotkeyStore.setState({ recordingAction: "Preset Load 1" });
+      });
+      dispatchKey("keydown", "F7");
+      dispatchKey("keydown", "F4");
+      expect(useUiStore.getState().activeNav).toBe("cameras");
+      expect(useUiStore.getState().layoutMode).toBe("pip");
+
+      act(() => {
+        useHotkeyStore.setState({ recordingAction: null });
+      });
+      const input = document.createElement("input");
+      document.body.appendChild(input);
+      dispatchKey("keydown", "F7", undefined, input);
+      dispatchKey("keydown", "F4", undefined, input);
+      expect(useUiStore.getState().activeNav).toBe("cameras");
+      expect(useUiStore.getState().layoutMode).toBe("pip");
+      expect(h.invoke).not.toHaveBeenCalled();
+    });
+
+    it("app actions work regardless of ptz input arming", () => {
+      // Arming is enforced only inside Rust dispatch_button_action; app actions never invoke it.
+      renderHook(() => useHotkeys());
+
+      dispatchKey("keydown", "F1");
+      dispatchKey("keydown", "F7");
+
+      expect(useUiStore.getState().layoutMode).toBe("list");
+      expect(useUiStore.getState().activeNav).toBe("settings");
+      expect(h.invoke).not.toHaveBeenCalled();
+      expect(useToastStore.getState().toasts).toHaveLength(0);
+    });
   });
 });

@@ -23,6 +23,25 @@ export const HOLD_ACTIONS = [
   "Zoom Out",
 ] as const;
 
+/** App-level actions handled in the frontend (never sent to dispatch_button_action). */
+export const APP_ACTIONS = [
+  "Layout Next",
+  "Layout Grid",
+  "Layout Pip",
+  "Layout List",
+  "Go to Cameras",
+  "Go to Settings",
+  "Go to Controller",
+  "Go to Hotkeys",
+  "Go to Advanced",
+] as const;
+
+export type AppAction = (typeof APP_ACTIONS)[number];
+
+export function isAppAction(action: string): action is AppAction {
+  return (APP_ACTIONS as readonly string[]).includes(action);
+}
+
 export type HoldAction = (typeof HOLD_ACTIONS)[number];
 
 /**
@@ -367,12 +386,17 @@ export const HOTKEY_CATEGORIES: readonly HotkeyCategory[] = [
       "Zoom Speed Down",
     ],
   },
+  {
+    label: "App",
+    actions: APP_ACTIONS,
+  },
 ] as const;
 
 /** All assignable hotkey action names. */
 export const ALL_HOTKEY_ACTIONS: readonly string[] = [
   ...HOLD_ACTIONS,
   ...DEFAULT_ACTIONS,
+  ...APP_ACTIONS,
 ];
 
 export function isTextEntryTarget(target: EventTarget | null): boolean {

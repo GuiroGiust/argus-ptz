@@ -3,16 +3,56 @@ import { invoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../lib/error-message";
 import { useHotkeyStore } from "../stores/hotkey-store";
 import { useToastStore } from "../stores/toast-store";
+import { useUiStore } from "../stores/ui-store";
 import {
   applyModifierKeyState,
   chordFromEventWithMods,
   HOLD_AXIS_MAP,
+  isAppAction,
   isHoldAction,
   isModifierCode,
   isTextEntryTarget,
   matchActionForChord,
+  type AppAction,
   type HoldAction,
 } from "../lib/hotkeys";
+
+function runAppAction(action: AppAction): void {
+  const ui = useUiStore.getState();
+  switch (action) {
+    case "Layout Next":
+      ui.toggleLayoutMode();
+      return;
+    case "Layout Grid":
+      ui.setLayoutMode("grid");
+      return;
+    case "Layout Pip":
+      ui.setLayoutMode("pip");
+      return;
+    case "Layout List":
+      ui.setLayoutMode("list");
+      return;
+    case "Go to Cameras":
+      ui.setActiveNav("cameras");
+      return;
+    case "Go to Settings":
+      ui.setActiveNav("settings");
+      return;
+    case "Go to Controller":
+      ui.setActiveNav("controller");
+      return;
+    case "Go to Hotkeys":
+      ui.setActiveNav("hotkeys");
+      return;
+    case "Go to Advanced":
+      ui.setActiveNav("advanced");
+      return;
+    default: {
+      const exhaustive: never = action;
+      return exhaustive;
+    }
+  }
+}
 
 const HOLD_THROTTLE_MS = 50;
 
@@ -155,6 +195,12 @@ export function useHotkeys() {
       if (isHoldAction(action)) {
         heldByCodeRef.current.set(e.code, action);
         startInterval();
+        return;
+      }
+
+      // App actions run in the frontend; they never reach Rust, so ptz_input_armed does not gate them.
+      if (isAppAction(action)) {
+        runAppAction(action);
         return;
       }
 

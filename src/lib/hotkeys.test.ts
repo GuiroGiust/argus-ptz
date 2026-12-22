@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  ALL_HOTKEY_ACTIONS,
+  APP_ACTIONS,
   canonicalizeChord,
   chordsEqual,
   codeToLabel,
   defaultHotkeyBindings,
   findChordConflict,
   formatChord,
+  HOTKEY_CATEGORIES,
+  isAppAction,
   isHoldAction,
   isModifierCode,
 } from "./hotkeys";
@@ -75,5 +79,39 @@ describe("defaults and holds", () => {
   it("isModifierCode", () => {
     expect(isModifierCode("ShiftLeft")).toBe(true);
     expect(isModifierCode("KeyA")).toBe(false);
+  });
+});
+
+describe("App category", () => {
+  it("Hotkeys panel / HOTKEY_CATEGORIES lists the App category", () => {
+    const app = HOTKEY_CATEGORIES.find((c) => c.label === "App");
+    expect(app?.actions).toEqual([
+      "Layout Next",
+      "Layout Grid",
+      "Layout Pip",
+      "Layout List",
+      "Go to Cameras",
+      "Go to Settings",
+      "Go to Controller",
+      "Go to Hotkeys",
+      "Go to Advanced",
+    ]);
+    for (const action of APP_ACTIONS) {
+      expect(ALL_HOTKEY_ACTIONS).toContain(action);
+    }
+  });
+
+  it("app actions are unbound by default", () => {
+    const defaults = defaultHotkeyBindings();
+    for (const action of APP_ACTIONS) {
+      expect(defaults[action]).toBeUndefined();
+    }
+  });
+
+  it("isAppAction", () => {
+    expect(isAppAction("Layout Next")).toBe(true);
+    expect(isAppAction("Go to Settings")).toBe(true);
+    expect(isAppAction("Preset Load 1")).toBe(false);
+    expect(isAppAction("Pan Left")).toBe(false);
   });
 });
