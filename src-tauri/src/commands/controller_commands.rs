@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use tauri::AppHandle;
 use tauri::{Emitter, Manager};
 
-use crate::models::hotkeys::write_atomic;
+use crate::models::persist::write_atomic;
 use crate::models::ActiveProfileChanged;
 use crate::models::AppError;
 use crate::models::AppErrorDto;
@@ -296,32 +296,9 @@ fn load_last_used_profiles(app: &AppHandle) -> HashMap<String, String> {
     load_last_used_profiles_from_path(&path)
 }
 
-fn corrupt_backup_path(path: &Path) -> PathBuf {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0);
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let base = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("last_used_profiles.json");
-    let mut candidate = parent.join(format!("{base}.corrupt-{secs}"));
-    let mut n = 1u32;
-    while candidate.exists() && n < 10_000 {
-        candidate = parent.join(format!("{base}.corrupt-{secs}-{n}"));
-        n += 1;
-    }
-    candidate
-}
-
 fn quarantine_corrupt(path: &Path, reason: &str) {
-    let backup = corrupt_backup_path(path);
-    match fs::rename(path, &backup) {
-        Ok(()) => tracing::warn!(
+    match crate::models::persist::quarantine_corrupt_file(path, "last_used_profiles.json") {
+        Ok(backup) => tracing::warn!(
             path = %backup.display(),
             "Quarantined unreadable last_used_profiles.json ({reason})"
         ),

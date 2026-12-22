@@ -8,7 +8,7 @@ use tokio::time::{interval_at, Duration, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::models::hotkeys::write_atomic;
+use crate::models::persist::write_atomic;
 use crate::models::{
     AppError, CameraConnectionStatus, CameraProtocol, CameraSource, ControlConnectionSettings,
 };
@@ -446,34 +446,10 @@ fn parse_camera_sources(content: &[u8]) -> Result<ParsedCameraSources, AppError>
     Ok(ParsedCameraSources { sources, skipped })
 }
 
-fn corrupt_backup_path(persist_path: &Path) -> PathBuf {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0);
-    let parent = match persist_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let base = persist_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("CameraSources.json");
-    let mut candidate = parent.join(format!("{base}.corrupt-{secs}"));
-    let mut n = 1u32;
-    while candidate.exists() && n < 10_000 {
-        candidate = parent.join(format!("{base}.corrupt-{secs}-{n}"));
-        n += 1;
-    }
-    candidate
-}
-
 /// Rename an unreadable file to `CameraSources.json.corrupt-<unix_secs>` before load returns Err.
 fn quarantine_unreadable(persist_path: &Path) -> Result<(), AppError> {
-    let backup = corrupt_backup_path(persist_path);
-    std::fs::rename(persist_path, &backup).map_err(|e| {
-        AppError::Internal(format!("Failed to quarantine corrupt camera data: {e}"))
-    })?;
+    let backup = crate::models::persist::quarantine_corrupt_file(persist_path, "CameraSources.json")
+        .map_err(|e| AppError::Internal(format!("Failed to quarantine corrupt camera data: {e}")))?;
     warn!(path = %backup.display(), "Quarantined unreadable CameraSources.json");
     Ok(())
 }
@@ -481,7 +457,7 @@ fn quarantine_unreadable(persist_path: &Path) -> Result<(), AppError> {
 /// Keep a byte-for-byte copy when some entries were skipped. The canonical file stays,
 /// so a later save replaces only `CameraSources.json` and leaves this backup alone.
 fn backup_skipped_entries(persist_path: &Path, skipped: usize) -> Result<(), AppError> {
-    let backup = corrupt_backup_path(persist_path);
+    let backup = crate::models::persist::corrupt_backup_path(persist_path, "CameraSources.json");
     std::fs::copy(persist_path, &backup)
         .map_err(|e| AppError::Internal(format!("Failed to back up camera data: {e}")))?;
     warn!(

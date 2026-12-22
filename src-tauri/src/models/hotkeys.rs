@@ -202,31 +202,8 @@ pub fn hotkey_bindings_path(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join("HotkeyBindings.json")
 }
 
-fn corrupt_backup_path(path: &Path) -> PathBuf {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0);
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let base = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("HotkeyBindings.json");
-    let mut candidate = parent.join(format!("{base}.corrupt-{secs}"));
-    let mut n = 1u32;
-    while candidate.exists() && n < 10_000 {
-        candidate = parent.join(format!("{base}.corrupt-{secs}-{n}"));
-        n += 1;
-    }
-    candidate
-}
-
 fn quarantine_corrupt(path: &Path, reason: &str) -> Result<(), String> {
-    let backup = corrupt_backup_path(path);
-    std::fs::rename(path, &backup)
+    let backup = crate::models::persist::quarantine_corrupt_file(path, "HotkeyBindings.json")
         .map_err(|e| format!("{reason}; failed to quarantine corrupt HotkeyBindings.json: {e}"))?;
     tracing::warn!(
         path = %backup.display(),
@@ -265,26 +242,7 @@ pub fn load_hotkey_bindings(app_data_dir: &Path) -> Result<HotkeyBindingsFile, S
     Ok(file)
 }
 
-/// Temp file, fsync, then rename, so a crash or power loss mid-write cannot
-/// truncate the previous JSON. On Windows, rename replaces an existing file but
-/// fails while another process holds it open (AV scan, OneDrive sync); then fall
-/// back to a direct write. Shared with controller_commands.rs.
-pub(crate) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let tmp_path = path.with_extension("json.tmp");
-    let mut tmp = std::fs::File::create(&tmp_path)?;
-    tmp.write_all(contents.as_bytes())?;
-    tmp.sync_all()?;
-    // Close before rename: an open handle blocks the rename on Windows.
-    drop(tmp);
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        tracing::warn!(path = %path.display(), error = %e, "atomic rename failed, writing in place");
-        std::fs::write(path, contents)?;
-        std::fs::remove_file(&tmp_path).ok();
-    }
-    Ok(())
-}
+pub(crate) use crate::models::persist::write_atomic;
 
 pub fn save_hotkey_bindings(app_data_dir: &Path, file: &HotkeyBindingsFile) -> Result<(), String> {
     std::fs::create_dir_all(app_data_dir)

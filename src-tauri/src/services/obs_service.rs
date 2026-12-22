@@ -71,36 +71,11 @@ impl Default for ObsService {
     }
 }
 
-/// Backup path for a corrupt settings file: <file>.corrupt-<unix_secs>,
-/// with a -<n> suffix when that name is taken (same scheme as hotkeys).
-fn corrupt_obs_backup_path(path: &Path) -> PathBuf {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0);
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let base = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(OBS_SETTINGS_FILE);
-    let mut candidate = parent.join(format!("{base}.corrupt-{secs}"));
-    let mut n = 1u32;
-    while candidate.exists() && n < 10_000 {
-        candidate = parent.join(format!("{base}.corrupt-{secs}-{n}"));
-        n += 1;
-    }
-    candidate
-}
-
 /// Move a corrupt settings file aside so the next save cannot overwrite it.
 /// A failed rename leaves the file as-is; defaults are loaded either way.
 fn quarantine_corrupt_obs_settings(path: &Path) {
-    let backup = corrupt_obs_backup_path(path);
-    match std::fs::rename(path, &backup) {
-        Ok(()) => tracing::warn!(
+    match crate::models::persist::quarantine_corrupt_file(path, OBS_SETTINGS_FILE) {
+        Ok(backup) => tracing::warn!(
             path = %backup.display(),
             "Quarantined corrupt ObsSettings.json; loading defaults"
         ),
@@ -140,7 +115,7 @@ fn save_obs_settings_file(path: &Path, settings: &ObsSettings) -> Result<(), Str
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    crate::models::hotkeys::write_atomic(path, &json).map_err(|e| e.to_string())
+    crate::models::persist::write_atomic(path, &json).map_err(|e| e.to_string())
 }
 
 impl ObsService {
