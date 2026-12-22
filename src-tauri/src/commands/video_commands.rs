@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -176,7 +176,7 @@ pub(crate) fn finish_soft_stop(
     if !owned {
         return false;
     }
-    let _busy = VideoBusyGuard::try_acquire(camera_id);
+    let _busy = VideoBusyGuard::acquire(camera_id);
     let taken = vm.remove(camera_id);
     if let Some(session) = &taken {
         session.cancel_all();
@@ -547,45 +547,53 @@ async fn start_session_off_runtime(
     }
 }
 
-fn video_session_busy() -> &'static Mutex<HashSet<String>> {
-    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(HashSet::new()))
+fn video_session_busy() -> &'static Mutex<HashMap<String, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn mark_video_session_busy(id: &str) {
-    if let Ok(mut set) = video_session_busy().lock() {
-        set.insert(id.to_string());
-    }
-}
-
-pub(crate) fn clear_video_session_busy(id: &str) {
-    if let Ok(mut set) = video_session_busy().lock() {
-        set.remove(id);
-    }
+fn video_session_busy_map() -> std::sync::MutexGuard<'static, HashMap<String, usize>> {
+    video_session_busy()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn video_session_is_busy(id: &str) -> bool {
-    video_session_busy()
-        .lock()
-        .map(|set| set.contains(id))
-        .unwrap_or(false)
+    video_session_busy_map().get(id).copied().unwrap_or(0) > 0
 }
 
-struct VideoBusyGuard(String);
+pub(crate) struct VideoBusyGuard(String);
 
 impl VideoBusyGuard {
+    /// Always takes a nested hold. Drop decrements; the id stays busy until the
+    /// last holder drops.
+    pub(crate) fn acquire(id: &str) -> Self {
+        let mut map = video_session_busy_map();
+        *map.entry(id.to_string()).or_insert(0) += 1;
+        Self(id.to_string())
+    }
+
+    /// Succeeds only when no holder currently owns `id`.
     fn try_acquire(id: &str) -> Option<Self> {
-        let mut set = video_session_busy().lock().ok()?;
-        if !set.insert(id.to_string()) {
+        let mut map = video_session_busy_map();
+        if map.get(id).copied().unwrap_or(0) != 0 {
             return None;
         }
+        map.insert(id.to_string(), 1);
         Some(Self(id.to_string()))
     }
 }
 
 impl Drop for VideoBusyGuard {
     fn drop(&mut self) {
-        clear_video_session_busy(&self.0);
+        let mut map = video_session_busy_map();
+        match map.get_mut(&self.0) {
+            Some(count) if *count > 1 => *count -= 1,
+            Some(_) => {
+                map.remove(&self.0);
+            }
+            None => {}
+        }
     }
 }
 
@@ -674,6 +682,7 @@ pub(crate) fn take_preview_if_token_matches(
 
 /// After a blocking open, insert only when the camera was not disconnected and no
 /// session appeared. Returns the unused session when the caller must stop it.
+#[cfg(test)]
 pub(crate) fn commit_opened_session(
     vm: &RwLock<VideoManager>,
     cm: &RwLock<CameraManager>,
@@ -748,37 +757,54 @@ async fn commit_started_video(
 ) -> CmdResult<VideoLease> {
     let uuid = uuid::Uuid::parse_str(camera_id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
-    match commit_opened_session(
-        &state.video_manager,
-        &state.camera_manager,
-        camera_id,
-        &uuid,
-        epoch,
-        session,
-    ) {
-        Ok(()) => {
-            let mut vm = state
-                .video_manager
-                .write()
-                .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-            let Some(session) = vm.get_mut(camera_id) else {
-                return Err(AppErrorDto::from(AppError::VideoError(
-                    "Camera session disappeared after open".into(),
-                )));
-            };
-            let lease = attach_subscriber(session, on_frame, owner, camera_id);
-            commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
-            drop(vm);
+    enum CommitStart {
+        Attached(VideoLease),
+        Rejected(VideoSession),
+        LockFailed(AppErrorDto, VideoSession),
+        Missing,
+    }
+    let outcome = {
+        match state.video_manager.write() {
+            Err(e) => CommitStart::LockFailed(
+                AppErrorDto::from(AppError::Internal(e.to_string())),
+                session,
+            ),
+            Ok(mut vm) => {
+                if vm.contains(camera_id) || start_cancelled(&state.camera_manager, &uuid, epoch) {
+                    CommitStart::Rejected(session)
+                } else {
+                    vm.insert(camera_id.to_string(), session);
+                    match vm.get_mut(camera_id) {
+                        Some(live) => {
+                            let lease = attach_subscriber(live, on_frame, owner, camera_id);
+                            commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
+                            CommitStart::Attached(lease)
+                        }
+                        None => CommitStart::Missing,
+                    }
+                }
+            }
+        }
+    };
+    match outcome {
+        CommitStart::Attached(lease) => {
             emit_status(app, camera_id, "Streaming");
             tracing::debug!(camera_id = %camera_id, lease = ?lease, "start_video: opened session");
             Ok(lease)
         }
-        Err(unused) => {
+        CommitStart::Rejected(unused) => {
             stop_taken_session_off_runtime(Some(unused)).await;
             Err(AppErrorDto::from(AppError::VideoError(
                 "Camera was disconnected while the video source was opening".into(),
             )))
         }
+        CommitStart::LockFailed(err, unused) => {
+            stop_taken_session_off_runtime(Some(unused)).await;
+            Err(err)
+        }
+        CommitStart::Missing => Err(AppErrorDto::from(AppError::VideoError(
+            "Camera session disappeared after open".into(),
+        ))),
     }
 }
 
@@ -1314,7 +1340,30 @@ pub async fn start_video_preview(
     let _ = session.source.set_mode(CaptureMode::Thumbnail);
     let _ = session.source.set_desired_resolution(w, h);
 
-    let token = mint_preview_token(preview_active_token(), preview_next_token());
+    // Insert and mint before spawning: a closed channel can exit the forwarder
+    // immediately, and take_preview must see the session already in the manager.
+    let inserted = {
+        match state.video_manager.write() {
+            Ok(mut vm) => {
+                vm.insert(preview_id.clone(), session);
+                Ok(mint_preview_token(
+                    preview_active_token(),
+                    preview_next_token(),
+                ))
+            }
+            Err(e) => Err((
+                AppErrorDto::from(AppError::Internal(e.to_string())),
+                session,
+            )),
+        }
+    };
+    let token = match inserted {
+        Ok(token) => token,
+        Err((err, unused)) => {
+            stop_taken_session_off_runtime(Some(unused)).await;
+            return Err(err);
+        }
+    };
 
     // Forwarder: exit on cancel, channel close, or 15s timeout. Timeout/channel
     // close also stop capture so the camera thread cannot outlive the forwarder.
@@ -1338,11 +1387,6 @@ pub async fn start_video_preview(
         }
     });
 
-    let mut vm = state
-        .video_manager
-        .write()
-        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-    vm.insert(preview_id, session);
     Ok(token)
 }
 
@@ -2464,5 +2508,36 @@ mod reconnect_lifecycle_tests {
         assert_eq!(stops.load(Ordering::SeqCst), 1);
         assert!(!vm.read().unwrap().contains(&id_str));
         assert!(start_cancelled(&cm, &id, epoch));
+    }
+
+    #[test]
+    fn nested_busy_acquire_does_not_clear_outer_try_acquire() {
+        let id = format!("busy-nested-{}", uuid::Uuid::new_v4());
+        let outer = VideoBusyGuard::try_acquire(&id).expect("outer try_acquire");
+        {
+            let _inner = VideoBusyGuard::acquire(&id);
+            assert!(video_session_is_busy(&id));
+            assert!(
+                VideoBusyGuard::try_acquire(&id).is_none(),
+                "nested hold keeps the id busy"
+            );
+        }
+        assert!(
+            video_session_is_busy(&id),
+            "dropping a nested acquire must not clear the outer try_acquire"
+        );
+        drop(outer);
+        assert!(!video_session_is_busy(&id));
+
+        fn early_return(id: &str) -> Result<(), &'static str> {
+            let _busy = VideoBusyGuard::acquire(id);
+            Err("boom")?;
+            Ok(())
+        }
+        assert!(early_return(&id).is_err());
+        assert!(
+            !video_session_is_busy(&id),
+            "? / early return must release the busy hold on drop"
+        );
     }
 }

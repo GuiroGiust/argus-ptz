@@ -784,7 +784,7 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
         .video_manager
         .write()
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-    crate::commands::video_commands::mark_video_session_busy(id);
+    let _busy = crate::commands::video_commands::VideoBusyGuard::acquire(id);
     let session = take_video_session(&mut vm, id);
     if let Some(taken) = &session {
         taken.cancel_all();
@@ -799,7 +799,6 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
         drop(mgr);
         drop(vm);
         crate::commands::video_commands::stop_taken_session(session);
-        crate::commands::video_commands::clear_video_session_busy(id);
         return Err(AppErrorDto::from(AppError::CameraNotFound(id.to_string())));
     }
 
@@ -810,7 +809,6 @@ pub(crate) fn apply_user_disconnect(state: &AppState, id: &str) -> Result<(), Ap
     drop(mgr);
     drop(vm);
     crate::commands::video_commands::stop_taken_session(session);
-    crate::commands::video_commands::clear_video_session_busy(id);
     state.clear_last_pose(&uuid);
     Ok(())
 }
