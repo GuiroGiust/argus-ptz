@@ -192,6 +192,10 @@ export function ControllerRemapDialog() {
   const [lastButton, setLastButton] = useState<string>("");
   const [currentCommand, setCurrentCommand] = useState<string>("");
   const [vendorProfile, setVendorProfile] = useState<VendorProfile | null>(null);
+  const formGenRef = useRef(0);
+  const markFormEdited = () => {
+    formGenRef.current += 1;
+  };
 
   // ── Derived: vendor profile button names + reverse map (all UPPERCASE) ──
   const vpButtonNames = useMemo(() => {
@@ -257,6 +261,7 @@ export function ControllerRemapDialog() {
   }, [vendorProfile]);
 
   function updateProfile(changes: Partial<DialogProfile>) {
+    markFormEdited();
     setProfile((prev) => ({ ...prev, ...changes }));
   }
 
@@ -289,15 +294,18 @@ export function ControllerRemapDialog() {
   }
 
   function addMapping() {
+    markFormEdited();
     setMappings((prev) => [...prev, { action: DEFAULT_ACTIONS[0], primary_button: "", secondary_button: null }]);
   }
 
   function removeMapping(index: number) {
     if (COMBO_ACTIONS.includes(mappings[index]?.action as typeof COMBO_ACTIONS[number])) return;
+    markFormEdited();
     setMappings((prev) => prev.filter((_, i) => i !== index));
   }
 
   function updateMapping(index: number, field: keyof ButtonMapping, value: string | null) {
+    markFormEdited();
     setMappings((prev) =>
       prev.map((m, i): ButtonMapping => {
         if (i !== index) return m;
@@ -358,7 +366,7 @@ export function ControllerRemapDialog() {
 
   useEffect(() => {
     if (remapDialogOpen && controllers.length > 0 && !profile.controllerId) {
-      updateProfile({ controllerId: controllers[0].id });
+      setProfile((prev) => ({ ...prev, controllerId: controllers[0].id }));
     }
   }, [remapDialogOpen, controllers, profile.controllerId]);
 
@@ -376,6 +384,7 @@ export function ControllerRemapDialog() {
   // (useTauri() returns new function identities each render; including them as
   // deps re-ran this effect and immediately closed the Load Profile menu.)
   useEffect(() => {
+    formGenRef.current += 1;
     if (!remapDialogOpen) return;
 
     setLoadOpen(false);
@@ -388,9 +397,10 @@ export function ControllerRemapDialog() {
     if (!autoName) return;
 
     let cancelled = false;
+    const gen = formGenRef.current;
     void invoke<ControllerProfile>("load_controller_profile", { name: autoName })
       .then((cp) => {
-        if (cancelled) return;
+        if (cancelled || gen !== formGenRef.current) return;
         const connectedId =
           useControllerStore.getState().controllers[0]?.id || cp.controller_id || "";
         setProfile(
@@ -458,6 +468,7 @@ export function ControllerRemapDialog() {
       setVendorProfile(vp);
       useControllerStore.getState().applyVendorProfileRests(vp);
     }
+    markFormEdited();
     setProfile(defaultProfile());
   }
 
@@ -517,10 +528,13 @@ export function ControllerRemapDialog() {
   }
 
   async function handleLoad(name: string) {
+    markFormEdited();
+    const gen = formGenRef.current;
     setError(null);
     setLoadOpen(false);
     try {
       const cp = await loadControllerProfile(name);
+      if (gen !== formGenRef.current) return;
       const controllerId =
         controllers.find((c) => c.id === profile.controllerId)?.id ||
         controllers[0]?.id ||
@@ -564,11 +578,14 @@ export function ControllerRemapDialog() {
         await setActiveProfile(controllerId, cp.name);
       }
     } catch (err: unknown) {
-      setError(getErrorMessage(err));
+      if (gen === formGenRef.current) {
+        setError(getErrorMessage(err));
+      }
     }
   }
 
   function handleNew() {
+    markFormEdited();
     setError(null);
     setLoadOpen(false);
     setProfile(defaultProfile());
@@ -626,6 +643,7 @@ export function ControllerRemapDialog() {
 
       if (recordCombo) {
         // Complete combo: Button 1 = modifier, Button 2 = this press (may also be a mod).
+        markFormEdited();
         setMappings((prev) =>
           prev.map((m, i) =>
             i === targetIndex
@@ -640,6 +658,7 @@ export function ControllerRemapDialog() {
         setRecordCombo(null);
       } else {
         // Non-modifier single press → Button 1 only (Button 2 stays inactive).
+        markFormEdited();
         setMappings((prev) =>
           prev.map((m, i) =>
             i === targetIndex
@@ -817,6 +836,7 @@ export function ControllerRemapDialog() {
                     setShowByteMapper(true);
                     setByteMapperControllerId(profile.controllerId);
                   } else {
+                    markFormEdited();
                     setProfile(defaultProfile());
                   }
                 }}
