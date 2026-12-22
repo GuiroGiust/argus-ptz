@@ -15,6 +15,7 @@ type CellOptions = {
   enabled?: boolean;
   lowResPreview?: boolean;
   multiTile?: boolean;
+  leaseId?: string | null;
 };
 
 class ResizeObserverStub {
@@ -38,14 +39,17 @@ class ResizeObserverStub {
 function renderCell(options: CellOptions = {}) {
   const el = document.createElement("div");
   const ref = { current: el };
-  const hook = renderHook(() =>
-    useCameraCellSize(ref, {
-      cameraId: options.cameraId ?? "cam-1",
-      isActive: options.isActive,
-      enabled: options.enabled,
-      lowResPreview: options.lowResPreview,
-      multiTile: options.multiTile,
-    }),
+  const hook = renderHook(
+    (props: CellOptions) =>
+      useCameraCellSize(ref, {
+        cameraId: props.cameraId ?? "cam-1",
+        isActive: props.isActive,
+        enabled: props.enabled,
+        lowResPreview: props.lowResPreview,
+        multiTile: props.multiTile,
+        leaseId: props.leaseId,
+      }),
+    { initialProps: options },
   );
   return { el, ...hook };
 }
@@ -206,6 +210,100 @@ describe("useCameraCellSize", () => {
 
     expect(observer.disconnect).toHaveBeenCalledTimes(1);
     advance(300);
+    expect(h.invoke).not.toHaveBeenCalled();
+  });
+});
+
+describe("useCameraCellSize per-lease requests", () => {
+  const desired = (leaseId?: string) =>
+    leaseId
+      ? { cameraId: "cam-1", width: 640, height: 360, leaseId }
+      : { cameraId: "cam-1", width: 640, height: 360 };
+
+  it("forwards an active leaseId on the immediate multi-tile request", () => {
+    renderCell({ multiTile: true, leaseId: "vl-3" });
+
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+    expect(h.invoke).toHaveBeenCalledWith("set_camera_desired_resolution", desired("vl-3"));
+  });
+
+  it("holds the request without invoking while the lease is explicitly null", () => {
+    renderCell({ multiTile: true, leaseId: null });
+
+    expect(h.invoke).not.toHaveBeenCalled();
+  });
+
+  it("still sends without leaseId when the caller does not pass leaseId", () => {
+    renderCell({ multiTile: true });
+
+    expect(h.invoke).toHaveBeenCalledWith("set_camera_desired_resolution", desired());
+  });
+
+  it("re-sends the last desired resolution when the lease becomes active and when it changes", () => {
+    const { rerender } = renderCell({ multiTile: true, leaseId: null });
+    expect(h.invoke).not.toHaveBeenCalled();
+
+    rerender({ multiTile: true, leaseId: "vl-5" });
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+    expect(h.invoke).toHaveBeenLastCalledWith("set_camera_desired_resolution", desired("vl-5"));
+
+    rerender({ multiTile: true, leaseId: "vl-6" });
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+    expect(h.invoke).toHaveBeenLastCalledWith("set_camera_desired_resolution", desired("vl-6"));
+
+    rerender({ multiTile: true, leaseId: "vl-6" });
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("re-sends a debounced single-tile resize with the lease once it is active", () => {
+    const { el, rerender } = renderCell({ leaseId: null });
+    const observer = ResizeObserverStub.instances[0];
+    act(() => {
+      observer.emit(el, 700, 500);
+    });
+    advance(300);
+    expect(h.invoke).not.toHaveBeenCalled();
+
+    rerender({ leaseId: "vl-9" });
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+    expect(h.invoke).toHaveBeenLastCalledWith("set_camera_desired_resolution", {
+      cameraId: "cam-1",
+      width: 640,
+      height: 480,
+      leaseId: "vl-9",
+    });
+  });
+
+  it("uses the latest lease for a resize that was debounced before the lease arrived", () => {
+    const { el, rerender } = renderCell({ leaseId: null });
+    const observer = ResizeObserverStub.instances[0];
+    act(() => {
+      observer.emit(el, 700, 500);
+    });
+    rerender({ leaseId: "vl-2" });
+    advance(300);
+
+    expect(h.invoke).toHaveBeenLastCalledWith("set_camera_desired_resolution", {
+      cameraId: "cam-1",
+      width: 640,
+      height: 480,
+      leaseId: "vl-2",
+    });
+  });
+});
+
+describe("useCameraCellSize stale request cleanup", () => {
+  it("does not re-send the stale multi-tile cap after multiTile turns off before the lease arrives", () => {
+    const { rerender } = renderCell({ multiTile: true, leaseId: null });
+    expect(h.invoke).not.toHaveBeenCalled();
+
+    rerender({ multiTile: false, leaseId: null });
+    rerender({ multiTile: false, leaseId: "vl-7" });
+
+    expect(h.invoke).not.toHaveBeenCalledWith(
+      "set_camera_desired_resolution",
+      expect.objectContaining({ width: 640, height: 360 }),
+    );
     expect(h.invoke).not.toHaveBeenCalled();
   });
 });
