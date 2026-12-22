@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use tauri::AppHandle;
@@ -293,11 +293,72 @@ fn load_last_used_profiles(app: &AppHandle) -> HashMap<String, String> {
         Ok(p) => p,
         Err(_) => return HashMap::new(),
     };
-    let json = match fs::read_to_string(&path) {
-        Ok(j) => j,
-        Err(_) => return HashMap::new(),
+    load_last_used_profiles_from_path(&path)
+}
+
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     };
-    serde_json::from_str(&json).unwrap_or_default()
+    let base = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("last_used_profiles.json");
+    let mut candidate = parent.join(format!("{base}.corrupt-{secs}"));
+    let mut n = 1u32;
+    while candidate.exists() && n < 10_000 {
+        candidate = parent.join(format!("{base}.corrupt-{secs}-{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+fn quarantine_corrupt(path: &Path, reason: &str) {
+    let backup = corrupt_backup_path(path);
+    match fs::rename(path, &backup) {
+        Ok(()) => tracing::warn!(
+            path = %backup.display(),
+            "Quarantined unreadable last_used_profiles.json ({reason})"
+        ),
+        Err(e) => tracing::warn!(
+            path = %path.display(),
+            "Failed to quarantine corrupt last_used_profiles.json: {e} ({reason})"
+        ),
+    }
+}
+
+/// Load the mapping at the given path. A missing file yields an empty map; an
+/// unreadable or corrupt file is renamed aside with a .corrupt-<unix_secs>
+/// suffix first so the next save does not silently overwrite the other
+/// controllers' entries.
+fn load_last_used_profiles_from_path(path: &Path) -> HashMap<String, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            quarantine_corrupt(path, &format!("read error: {e}"));
+            return HashMap::new();
+        }
+    };
+    let json = match String::from_utf8(bytes) {
+        Ok(json) => json,
+        Err(e) => {
+            quarantine_corrupt(path, &format!("invalid UTF-8: {e}"));
+            return HashMap::new();
+        }
+    };
+    match serde_json::from_str(&json) {
+        Ok(mapping) => mapping,
+        Err(e) => {
+            quarantine_corrupt(path, &format!("parse error: {e}"));
+            HashMap::new()
+        }
+    }
 }
 
 /// Save the last-used-profiles mapping to disk
@@ -536,5 +597,97 @@ mod tests {
         save_profile_to_dir(&dir, &profile("Studio A", "b")).unwrap();
         assert_eq!(read_saved(&dir, "Studio A").controller_id, "b");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn last_used_path(label: &str) -> PathBuf {
+        scratch_file(label)
+            .parent()
+            .unwrap()
+            .join("last_used_profiles.json")
+    }
+
+    fn corrupt_backups(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("last_used_profiles.json.corrupt-"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn missing_last_used_profiles_returns_empty_without_backup() {
+        let path = last_used_path("lup_missing");
+        let dir = path.parent().unwrap();
+        assert!(super::load_last_used_profiles_from_path(&path).is_empty());
+        assert!(!path.exists());
+        assert!(corrupt_backups(dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_last_used_profiles_is_quarantined_and_returns_empty() {
+        for (label, contents) in [
+            ("lup_corrupt_json", b"{not json".to_vec()),
+            ("lup_corrupt_utf8", vec![0xff, 0xfe, 0xfd]),
+        ] {
+            let path = last_used_path(label);
+            let dir = path.parent().unwrap();
+            std::fs::write(&path, &contents).unwrap();
+            assert!(super::load_last_used_profiles_from_path(&path).is_empty());
+            assert!(!path.exists(), "corrupt file should be renamed away");
+            let backups = corrupt_backups(dir);
+            assert_eq!(backups.len(), 1, "expected one corrupt backup: {backups:?}");
+            assert_eq!(std::fs::read(&backups[0]).unwrap(), contents);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // Collision: pre-plant the unsuffixed name for a window of seconds.
+        let path = last_used_path("lup_collision");
+        let dir = path.parent().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for secs in now - 2..=now + 5 {
+            std::fs::write(
+                dir.join(format!("last_used_profiles.json.corrupt-{secs}")),
+                "old",
+            )
+            .unwrap();
+        }
+        std::fs::write(&path, "[1,2]").unwrap();
+        assert!(super::load_last_used_profiles_from_path(&path).is_empty());
+        assert!(!path.exists());
+        let suffixed: Vec<_> = corrupt_backups(dir)
+            .into_iter()
+            .filter(|p| std::fs::read(p).unwrap() == b"[1,2]")
+            .collect();
+        assert_eq!(suffixed.len(), 1, "expected one suffixed backup");
+        let name = suffixed[0].file_name().unwrap().to_str().unwrap();
+        let tail = name.rsplit('-').next().unwrap();
+        assert!(
+            name.matches('-').count() >= 2 && tail.parse::<u32>().is_ok(),
+            "expected collision suffix: {name}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn valid_last_used_profiles_is_loaded_without_quarantine() {
+        let path = last_used_path("lup_valid");
+        let dir = path.parent().unwrap();
+        let contents = r#"{"1234:5678":"Studio A"}"#;
+        std::fs::write(&path, contents).unwrap();
+        let mapping = super::load_last_used_profiles_from_path(&path);
+        assert_eq!(
+            mapping.get("1234:5678").map(String::as_str),
+            Some("Studio A")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        assert!(corrupt_backups(dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
