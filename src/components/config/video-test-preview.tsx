@@ -5,11 +5,16 @@ import { useTauri } from "../../hooks/use-tauri";
 import { getErrorMessage } from "../../lib/error-message";
 import { EVENTS } from "../../lib/constants";
 import { PixelFormat, parseBinaryFrame } from "../../lib/frame-packet";
+import { jpegBytesForDecode } from "../camera/jpeg-decode";
 
 /** Config Test Video always uses thumbnail-class budget (US-004-5). */
 const PREVIEW_W = 320;
 const PREVIEW_H = 180;
 const PREVIEW_FPS = 10;
+
+// Identifies the latest preview effect run so a late start resolution cannot
+// stop a newer run's backend session.
+let previewRun = 0;
 
 interface VideoTestPreviewProps {
   deviceIndex: number;
@@ -95,11 +100,24 @@ export function VideoTestPreview({
   useEffect(() => {
     if (!active) return;
 
+    const run = ++previewRun;
     let cancelled = false;
+    let startSettled = false;
+    let startOk = false;
     firstFrameRef.current = false;
     let decodeGen = 0;
+    let jpegDecodeBusy = false;
     const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
     onStatusRef.current?.("Opening device…", "info");
+
+    function stopPreview() {
+      api.stopVideoPreview().catch((err) => {
+        console.error(
+          "[VideoTestPreview] stop failed",
+          getErrorMessage(err),
+        );
+      });
+    }
 
     channel.onmessage = (raw) => {
       if (cancelled) return;
@@ -116,20 +134,31 @@ export function VideoTestPreview({
         }
 
         if (packet.format === PixelFormat.Jpeg) {
+          if (jpegDecodeBusy) return;
+          jpegDecodeBusy = true;
           const gen = ++decodeGen;
-          const copy = new Uint8Array(packet.data.byteLength);
-          copy.set(packet.data);
-          const blob = new Blob([copy], { type: "image/jpeg" });
-          createImageBitmap(blob).then((bm) => {
-            if (cancelled || gen !== decodeGen) {
-              bm.close();
-              return;
-            }
-            if (prevBitmapRef.current) prevBitmapRef.current.close();
-            prevBitmapRef.current = bm;
-            decodedBitmapRef.current = bm;
-            rgbaRef.current = null;
-          }).catch(() => {});
+          try {
+            const bytes = jpegBytesForDecode(raw, packet.data);
+            const blob = new Blob([bytes], { type: "image/jpeg" });
+            createImageBitmap(blob)
+              .then((bm) => {
+                const c = canvasRef.current;
+                if (cancelled || gen !== decodeGen || !c || !c.getContext("2d")) {
+                  bm.close();
+                  return;
+                }
+                if (prevBitmapRef.current) prevBitmapRef.current.close();
+                prevBitmapRef.current = bm;
+                decodedBitmapRef.current = bm;
+                rgbaRef.current = null;
+              })
+              .catch(() => {})
+              .finally(() => {
+                jpegDecodeBusy = false;
+              });
+          } catch {
+            jpegDecodeBusy = false;
+          }
         } else {
           // Rgba8 from software scale path
           const c = canvasRef.current;
@@ -158,11 +187,18 @@ export function VideoTestPreview({
         deviceName,
       )
       .then(() => {
-        if (!cancelled && !firstFrameRef.current) {
+        startSettled = true;
+        startOk = true;
+        if (cancelled) {
+          if (run === previewRun) stopPreview();
+          return;
+        }
+        if (!firstFrameRef.current) {
           onStatusRef.current?.("Waiting for frames…", "info");
         }
       })
       .catch((err) => {
+        startSettled = true;
         if (cancelled) return;
         const msg = getErrorMessage(err);
         console.error("[VideoTestPreview]", err);
@@ -182,7 +218,9 @@ export function VideoTestPreview({
         prevBitmapRef.current.close();
         prevBitmapRef.current = null;
       }
-      api.stopVideoPreview().catch(() => {});
+      // If start is still pending, .then above stops it once it resolves;
+      // a rejected start has nothing to stop.
+      if (startSettled && startOk) stopPreview();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- api methods are stable invoke wrappers
   }, [active, deviceIndex, deviceName]);
