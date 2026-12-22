@@ -5,11 +5,16 @@ import { useTauri } from "../../hooks/use-tauri";
 import { getErrorMessage } from "../../lib/error-message";
 import { EVENTS } from "../../lib/constants";
 import { PixelFormat, parseBinaryFrame } from "../../lib/frame-packet";
+import { jpegBytesForDecode } from "../camera/jpeg-decode";
 
 /** Config Test Video always uses thumbnail-class budget (US-004-5). */
 const PREVIEW_W = 320;
 const PREVIEW_H = 180;
 const PREVIEW_FPS = 10;
+
+// Serializes preview start/stop across effect runs so a late start from an
+// older run cannot overlap a newer run's backend session.
+let previewQueue: Promise<void> = Promise.resolve();
 
 interface VideoTestPreviewProps {
   deviceIndex: number;
@@ -96,10 +101,35 @@ export function VideoTestPreview({
     if (!active) return;
 
     let cancelled = false;
+    let startOk = false;
+    let turnReleased = false;
     firstFrameRef.current = false;
     let decodeGen = 0;
+    let jpegDecodeBusy = false;
     const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
     onStatusRef.current?.("Opening device…", "info");
+
+    let releaseTurn!: () => void;
+    const turnDone = new Promise<void>((res) => {
+      releaseTurn = res;
+    });
+    const previousTurn = previewQueue;
+    previewQueue = previousTurn.catch(() => {}).then(() => turnDone);
+
+    function finishTurn() {
+      if (turnReleased) return;
+      turnReleased = true;
+      releaseTurn();
+    }
+
+    function stopPreview(): Promise<void> {
+      return api.stopVideoPreview().catch((err) => {
+        console.error(
+          "[VideoTestPreview] stop failed",
+          getErrorMessage(err),
+        );
+      });
+    }
 
     channel.onmessage = (raw) => {
       if (cancelled) return;
@@ -116,20 +146,31 @@ export function VideoTestPreview({
         }
 
         if (packet.format === PixelFormat.Jpeg) {
+          if (jpegDecodeBusy) return;
+          jpegDecodeBusy = true;
           const gen = ++decodeGen;
-          const copy = new Uint8Array(packet.data.byteLength);
-          copy.set(packet.data);
-          const blob = new Blob([copy], { type: "image/jpeg" });
-          createImageBitmap(blob).then((bm) => {
-            if (cancelled || gen !== decodeGen) {
-              bm.close();
-              return;
-            }
-            if (prevBitmapRef.current) prevBitmapRef.current.close();
-            prevBitmapRef.current = bm;
-            decodedBitmapRef.current = bm;
-            rgbaRef.current = null;
-          }).catch(() => {});
+          try {
+            const bytes = jpegBytesForDecode(raw, packet.data);
+            const blob = new Blob([bytes], { type: "image/jpeg" });
+            createImageBitmap(blob)
+              .then((bm) => {
+                const c = canvasRef.current;
+                if (cancelled || gen !== decodeGen || !c || !c.getContext("2d")) {
+                  bm.close();
+                  return;
+                }
+                if (prevBitmapRef.current) prevBitmapRef.current.close();
+                prevBitmapRef.current = bm;
+                decodedBitmapRef.current = bm;
+                rgbaRef.current = null;
+              })
+              .catch(() => {})
+              .finally(() => {
+                jpegDecodeBusy = false;
+              });
+          } catch {
+            jpegDecodeBusy = false;
+          }
         } else {
           // Rgba8 from software scale path
           const c = canvasRef.current;
@@ -148,31 +189,46 @@ export function VideoTestPreview({
       }
     };
 
-    api
-      .startVideoPreview(
-        deviceIndex,
-        PREVIEW_W,
-        PREVIEW_H,
-        PREVIEW_FPS,
-        channel,
-        deviceName,
-      )
-      .then(() => {
-        if (!cancelled && !firstFrameRef.current) {
-          onStatusRef.current?.("Waiting for frames…", "info");
-        }
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        const msg = getErrorMessage(err);
-        console.error("[VideoTestPreview]", err);
-        onStatusRef.current?.(
-          msg.includes("in use") || msg.includes("busy")
-            ? `Device busy — stop grid feed or free the camera. (${msg})`
-            : `Preview failed: ${msg}`,
-          "err",
-        );
-      });
+    void previousTurn.catch(() => {}).then(() => {
+      if (cancelled) {
+        finishTurn();
+        return;
+      }
+      return api
+        .startVideoPreview(
+          deviceIndex,
+          PREVIEW_W,
+          PREVIEW_H,
+          PREVIEW_FPS,
+          channel,
+          deviceName,
+        )
+        .then(() => {
+          startOk = true;
+          if (cancelled) {
+            void stopPreview().finally(finishTurn);
+            return;
+          }
+          if (!firstFrameRef.current) {
+            onStatusRef.current?.("Waiting for frames…", "info");
+          }
+        })
+        .catch((err) => {
+          if (cancelled) {
+            finishTurn();
+            return;
+          }
+          const msg = getErrorMessage(err);
+          console.error("[VideoTestPreview]", err);
+          onStatusRef.current?.(
+            msg.includes("in use") || msg.includes("busy")
+              ? `Device busy — stop grid feed or free the camera. (${msg})`
+              : `Preview failed: ${msg}`,
+            "err",
+          );
+          finishTurn();
+        });
+    });
 
     return () => {
       cancelled = true;
@@ -182,7 +238,11 @@ export function VideoTestPreview({
         prevBitmapRef.current.close();
         prevBitmapRef.current = null;
       }
-      api.stopVideoPreview().catch(() => {});
+      // Waiting/in-flight runs release themselves; a successful live start
+      // releases only after its stop settles.
+      if (startOk) {
+        void stopPreview().finally(finishTurn);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- api methods are stable invoke wrappers
   }, [active, deviceIndex, deviceName]);
