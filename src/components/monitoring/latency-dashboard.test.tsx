@@ -88,6 +88,12 @@ function lastValue(): HTMLElement {
   return value;
 }
 
+function statValue(label: "Min" | "Max" | "Avg" | "Last"): string {
+  const value = screen.getByText(label).parentElement?.querySelector(".font-mono");
+  if (!(value instanceof HTMLElement)) throw new Error(`missing ${label} value`);
+  return value.textContent ?? "";
+}
+
 function pointCount(): number {
   const poly = document.querySelector("polyline");
   const raw = poly?.getAttribute("points")?.trim() ?? "";
@@ -261,7 +267,9 @@ describe("LatencyDashboard camera history", () => {
     expect(lastValue().textContent).toBe("22.0");
     expect(screen.getByText("live-a")).toBeTruthy();
     expect(screen.queryByText("other-cam")).toBeNull();
-    expect(screen.getByText("120.0")).toBeTruthy();
+    // Max is derived from this camera's history (11, 22), not the payload.
+    expect(statValue("Max")).toBe("22.0");
+    expect(screen.queryByText("120.0")).toBeNull();
     expect(screen.queryByText("500.0")).toBeNull();
 
     emit(sample(33, true, "live-a"));
@@ -276,6 +284,103 @@ describe("LatencyDashboard camera history", () => {
     }
     expect(pointCount()).toBe(HISTORY_CAP);
     expect(lastValue().textContent).toBe("61.0");
+  });
+});
+
+describe("LatencyDashboard per-camera stats", () => {
+  function switchToCam2() {
+    cameraState.activeCameraId = "cam-2";
+    cameraState.cameras = [
+      { id: "cam-1", source_name: "Stage A" },
+      { id: "cam-2", source_name: "Stage B" },
+    ];
+  }
+
+  function expectStats(min: string, max: string, avg: string, last: string) {
+    expect(statValue("Min")).toBe(min);
+    expect(statValue("Max")).toBe(max);
+    expect(statValue("Avg")).toBe(avg);
+    expect(statValue("Last")).toBe(last);
+  }
+
+  async function clickToggle(name: "Start" | "Stop") {
+    fireEvent.click(screen.getByRole("button", { name }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  it("min/max/avg follow the new camera after an active-camera switch", async () => {
+    await renderDash();
+    emit(sample(10, true, "a", "cam-1"));
+    emit(sample(30, true, "a", "cam-1"));
+    emit(sample(20, true, "a", "cam-1"));
+    expectStats("10.0", "30.0", "20.0", "20.0");
+
+    switchToCam2();
+    // Payload min/max/avg still cover the whole run, including cam-1.
+    emit({ ...sample(80, true, "cam-b", "cam-2"), min_ms: 10, max_ms: 120, avg_ms: 40 });
+
+    expect(pointCount()).toBe(1);
+    expectStats("80.0", "80.0", "80.0", "80.0");
+    expect(screen.queryByText("120.0")).toBeNull();
+  });
+
+  it("stats reset when the new camera's first sample failed", async () => {
+    await renderDash();
+    emit(sample(10, true, "a", "cam-1"));
+    emit(sample(30, true, "a", "cam-1"));
+    expectStats("10.0", "30.0", "20.0", "30.0");
+
+    switchToCam2();
+    emit(sample(null, false, "cam-b failed", "cam-2"));
+
+    expect(pointCount()).toBe(0);
+    expectStats("—", "—", "—", "—");
+
+    emit(sample(60, true, "cam-b", "cam-2"));
+    expect(pointCount()).toBe(1);
+    expectStats("60.0", "60.0", "60.0", "60.0");
+  });
+
+  it("stop clears min/max/avg/last", async () => {
+    await renderDash();
+    await clickToggle("Start");
+    emit(sample(20, true, "live"));
+    emit(sample(40, true, "live"));
+    expectStats("20.0", "40.0", "30.0", "40.0");
+
+    await clickToggle("Stop");
+
+    expect(pointCount()).toBe(0);
+    expectStats("—", "—", "—", "—");
+    expect(screen.getByText("Stopped")).toBeTruthy();
+  });
+
+  it("stats ignore samples from a non-active camera", async () => {
+    await renderDash();
+    emit(sample(20, true, "live-a"));
+    emit(sample(40, true, "live-a"));
+    expectStats("20.0", "40.0", "30.0", "40.0");
+
+    emit({ ...sample(99, true, "other-cam", "cam-2"), min_ms: 1, max_ms: 500, avg_ms: 9 });
+
+    expect(pointCount()).toBe(2);
+    expectStats("20.0", "40.0", "30.0", "40.0");
+    expect(screen.queryByText("other-cam")).toBeNull();
+
+    emit(sample(null, false, "other-cam failed", "cam-2"));
+    expectStats("20.0", "40.0", "30.0", "40.0");
+  });
+
+  it("last shows — for a failed sample on the same camera while min/max/avg stay", async () => {
+    await renderDash();
+    emit(sample(20, true, "live-a"));
+    emit(sample(40, true, "live-a"));
+    emit(sample(90, false, "rejected"));
+    expect(pointCount()).toBe(2);
+    expectStats("20.0", "40.0", "30.0", "—");
   });
 });
 
