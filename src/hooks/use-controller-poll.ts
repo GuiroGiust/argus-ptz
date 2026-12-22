@@ -9,6 +9,7 @@ import {
   normalizeControlName,
   resolveButtonCommand,
 } from "../lib/control-names";
+import { getErrorMessage } from "../lib/error-message";
 import { EVENTS } from "../lib/constants";
 
 function extractVidPid(controllerId: string): string {
@@ -25,6 +26,7 @@ function isDerivedStateTarget(controllerId: string): boolean {
 
 /** Latest hydrate per controller. A newer active-profile event, including clear, wins. */
 const hydrateGenerationByController = new Map<string, number>();
+let controllerListGeneration = 0;
 
 function beginHydrate(controllerId: string): number {
   const generation = (hydrateGenerationByController.get(controllerId) ?? 0) + 1;
@@ -135,18 +137,35 @@ export function useControllerPoll() {
   const applyActiveProfileEvent = useControllerStore((s) => s.applyActiveProfileEvent);
 
   useEffect(() => {
-    return scheduleControllerList(() => {
+    const fetchControllers = () => {
+      const generation = ++controllerListGeneration;
       invoke<ControllerInfo[]>("list_controllers")
-        .then(setControllers)
-        .catch((err) => console.warn("[useControllerPoll] list_controllers failed", err));
-    });
+        .then((list) => {
+          if (generation === controllerListGeneration) {
+            setControllers(list);
+          }
+        })
+        .catch((err) => {
+          if (generation === controllerListGeneration) {
+            console.warn("[useControllerPoll] list_controllers failed", getErrorMessage(err));
+          }
+        });
+    };
+
+    const stop = scheduleControllerList(fetchControllers);
+    return () => {
+      controllerListGeneration++;
+      stop();
+    };
   }, [setControllers]);
 
   useTauriEvent<ControllerInfo[]>("controller-list-changed", (payload) => {
+    controllerListGeneration++;
     setControllers(payload);
   });
 
   useTauriEvent<ControllerInfo>("controller-disconnected", (payload) => {
+    controllerListGeneration++;
     removeController(payload.id);
   });
 
