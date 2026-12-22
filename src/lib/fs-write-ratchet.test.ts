@@ -9,10 +9,10 @@ const sources = import.meta.glob<string>(["../../src-tauri/src/**/*.rs"], {
 const FS_WRITE = /\bfs::write\s*\(/g;
 
 // Shrink-only. Per-file count of non-test fs::write( calls under src-tauri/src/ when this ratchet landed.
-// Lower a number when you remove one. New persisted writes go through crate::models::hotkeys::write_atomic.
+// Lower a number when you remove one. New persisted writes go through crate::models::persist::write_atomic.
 const BASELINE: Record<string, number> = {
   // write_atomic fallback when the rename fails (AV scan, OneDrive sync).
-  "../../src-tauri/src/models/hotkeys.rs": 1,
+  "../../src-tauri/src/models/persist.rs": 1,
   // diagnostic discovery dump.
   "../../src-tauri/src/services/input_service_windows.rs": 1,
 };
@@ -179,7 +179,7 @@ describe("non-test fs::write( calls in src-tauri/src only shrink", () => {
       .map(([path, n]) => `${path}: ${n} > ${BASELINE[path] ?? 0}`);
     expect(
       grew,
-      "Direct fs::write( in non-test Rust code. Use crate::models::hotkeys::write_atomic instead of fs::write( for persisted files.",
+      "Direct fs::write( in non-test Rust code. Use crate::models::persist::write_atomic instead of fs::write( for persisted files.",
     ).toEqual([]);
   });
 

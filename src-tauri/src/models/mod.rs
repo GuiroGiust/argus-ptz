@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod hotkeys;
+pub mod persist;
 
 pub use camera::{
     ActiveProfileChanged, AppError, AppErrorDto, AxisDetail, BezierParams, ButtonMapping,
