@@ -4,6 +4,7 @@ import { useTauri } from "../../hooks/use-tauri";
 import { useTauriEvent } from "../../hooks/use-tauri-event";
 import { useCameraStore } from "../../stores/camera-store";
 import { EVENTS } from "../../lib/constants";
+import { createLatestGuard } from "../../lib/latest-request";
 
 interface LatencySample {
   camera_id: string;
@@ -34,11 +35,21 @@ export function LatencyDashboard() {
   const [stats, setStats] = useState({ min: 0, max: 0, avg: 0, last: null as number | null });
   const [message, setMessage] = useState("Idle");
   const [error, setError] = useState<string | null>(null);
+  const runningQueryGuardRef = useRef(createLatestGuard());
 
   useEffect(() => {
+    let cancelled = false;
+    const guard = runningQueryGuardRef.current;
+    const token = guard.begin();
     void isLatencyMonitorRunning()
-      .then(setEnabled)
+      .then((running) => {
+        if (!cancelled && guard.isCurrent(token)) setEnabled(running);
+      })
       .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      guard.invalidate();
+    };
   }, [isLatencyMonitorRunning]);
 
   useTauriEvent<LatencySample>(EVENTS.LATENCY_SAMPLE, (s) => {
@@ -71,6 +82,7 @@ export function LatencyDashboard() {
     setError(null);
     try {
       const next = await toggleLatencyMonitor(!enabled);
+      runningQueryGuardRef.current.invalidate();
       setEnabled(next);
       if (!next) {
         historyCameraIdRef.current = null;
