@@ -111,6 +111,16 @@ impl CameraManager {
                     manager.active_camera_id = Some(id);
                 }
             }
+
+            // Files written before #183 can flag several cameras active. The last one
+            // in file order is the active camera; drop the stale flags so the UI and
+            // pop-out agree with it. In memory only: the next save persists the repair.
+            let active_id = manager.active_camera_id;
+            for (id, camera) in manager.cameras.iter_mut() {
+                if active_id != Some(*id) {
+                    camera.is_active = false;
+                }
+            }
         }
 
         Ok(manager)
@@ -1164,6 +1174,81 @@ mod tests {
         manager.add_camera(create_test_source("After")).unwrap();
         assert_eq!(std::fs::read(&backups[0]).unwrap(), backup_bytes);
         assert_eq!(manager.camera_count(), 3);
+    }
+
+    fn write_legacy_file(dir: &std::path::Path, sources: &[CameraSource]) -> String {
+        let json = serde_json::to_string(sources).unwrap();
+        std::fs::write(dir.join("CameraSources.json"), &json).unwrap();
+        json
+    }
+
+    fn active_source(name: &str) -> CameraSource {
+        let mut source = create_test_source(name);
+        source.is_active = true;
+        source
+    }
+
+    #[test]
+    fn load_keeps_only_one_active_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = [
+            active_source("Alpha"),
+            active_source("Beta"),
+            create_test_source("Gamma"),
+        ];
+        let before = write_legacy_file(dir.path(), &sources);
+
+        let manager = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(manager.camera_count(), 3);
+        let active_flags = manager.get_cameras().iter().filter(|c| c.is_active).count();
+        assert_eq!(active_flags, 1);
+        let after = std::fs::read_to_string(dir.path().join("CameraSources.json")).unwrap();
+        assert_eq!(after, before, "load must not write the file");
+    }
+
+    #[test]
+    fn load_active_flag_matches_active_camera_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = active_source("Alpha");
+        let last = active_source("Beta");
+        let last_id = last.id;
+        write_legacy_file(dir.path(), &[first, last, create_test_source("Gamma")]);
+
+        let manager = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(manager.get_active_camera_id(), Some(last_id));
+        let flagged: Vec<Uuid> = manager
+            .get_cameras()
+            .iter()
+            .filter(|c| c.is_active)
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(flagged, vec![last_id]);
+
+        let none_dir = tempfile::tempdir().unwrap();
+        write_legacy_file(
+            none_dir.path(),
+            &[create_test_source("Alpha"), create_test_source("Beta")],
+        );
+        let manager = CameraManager::load(none_dir.path().to_path_buf()).unwrap();
+        assert_eq!(manager.get_active_camera_id(), None);
+        assert!(manager.get_cameras().iter().all(|c| !c.is_active));
+    }
+
+    #[test]
+    fn load_single_active_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = active_source("Beta");
+        let active_id = active.id;
+        let inactive = create_test_source("Alpha");
+        let inactive_id = inactive.id;
+        write_legacy_file(dir.path(), &[inactive, active, create_test_source("Gamma")]);
+
+        let manager = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(manager.get_active_camera_id(), Some(active_id));
+        assert!(manager.get_camera(&active_id).unwrap().is_active);
+        assert!(!manager.get_camera(&inactive_id).unwrap().is_active);
+        let active_flags = manager.get_cameras().iter().filter(|c| c.is_active).count();
+        assert_eq!(active_flags, 1);
     }
 
     #[test]
