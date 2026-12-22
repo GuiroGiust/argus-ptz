@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useTauri } from "../../hooks/use-tauri";
 import { useCameraStore } from "../../stores/camera-store";
@@ -37,6 +37,18 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [newName, setNewName] = useState("");
+  const prevActiveCameraIdRef = useRef<string | null>(null);
+
+  // Clear only when switching from one real camera to a different one. First
+  // mount and a pass through no selection (A -> null -> B) must still clear on B.
+  useEffect(() => {
+    if (activeCameraId == null) return;
+    const previousId = prevActiveCameraIdRef.current;
+    prevActiveCameraIdRef.current = activeCameraId;
+    if (previousId == null || previousId === activeCameraId) return;
+    setError(null);
+    setNewName("");
+  }, [activeCameraId]);
 
   const presets = activeCamera?.presets ?? [];
   const offset = activeCamera?.preset_offset ?? [0, 0, 0];
@@ -53,11 +65,13 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
   const handleRecall = useCallback(
     async (number: number) => {
       if (!activeCameraId || !canControl || busy) return;
+      const startedOn = activeCameraId;
       setBusy(true);
       setError(null);
       try {
         await recallPreset(activeCameraId, number);
       } catch (e) {
+        if (useCameraStore.getState().activeCameraId !== startedOn) return;
         setError(getErrorMessage(e));
       } finally {
         setBusy(false);
@@ -69,6 +83,7 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
   const handleSaveSlot = useCallback(
     async (number: number, name?: string): Promise<boolean> => {
       if (!activeCameraId || !activeCamera || busy) return false;
+      const startedOn = activeCameraId;
       setBusy(true);
       setError(null);
       try {
@@ -84,7 +99,9 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
         // save_preset emits camera-updated; use-camera-events upserts the camera.
         return true;
       } catch (e) {
-        setError(getErrorMessage(e));
+        if (useCameraStore.getState().activeCameraId === startedOn) {
+          setError(getErrorMessage(e));
+        }
         return false;
       } finally {
         setBusy(false);
@@ -117,6 +134,7 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
       e.stopPropagation();
       e.preventDefault();
       if (!activeCameraId) return;
+      const startedOn = activeCameraId;
       setBusy(true);
       setError(null);
       try {
@@ -132,6 +150,7 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
           presets: current.presets.filter((p) => p.number !== number),
         });
       } catch (err) {
+        if (useCameraStore.getState().activeCameraId !== startedOn) return;
         setError(getErrorMessage(err));
       } finally {
         setBusy(false);
@@ -146,12 +165,14 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
       e.preventDefault();
       e.stopPropagation();
       if (!activeCameraId || busy) return;
+      const startedOn = activeCameraId;
       setBusy(true);
       setError(null);
       try {
         const next = await setPresetOffsetFromCurrent(activeCameraId);
         patchPresetOffset(activeCameraId, parseOffset(next));
       } catch (err) {
+        if (useCameraStore.getState().activeCameraId !== startedOn) return;
         setError(getErrorMessage(err));
       } finally {
         setBusy(false);
@@ -166,12 +187,14 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
       e.preventDefault();
       e.stopPropagation();
       if (!activeCameraId || busy) return;
+      const startedOn = activeCameraId;
       setBusy(true);
       setError(null);
       try {
         await clearPresetOffset(activeCameraId);
         patchPresetOffset(activeCameraId, [0, 0, 0]);
       } catch (err) {
+        if (useCameraStore.getState().activeCameraId !== startedOn) return;
         setError(getErrorMessage(err));
       } finally {
         setBusy(false);
