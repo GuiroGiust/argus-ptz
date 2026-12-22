@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,7 @@ pub(crate) fn apply_capture_failure(
         // Capture thread is the caller. cancel_all stops the pump and every subscriber
         // (main and pop-out) without joining that thread.
         dead.cancel_all();
+        forget_camera_requests(camera_id);
     }
     if let Ok(mut cm) = cm.write() {
         cm.update_camera_status(&uuid, CameraConnectionStatus::Error);
@@ -180,6 +181,7 @@ pub(crate) fn finish_soft_stop(
     let taken = vm.remove(camera_id);
     if let Some(session) = &taken {
         session.cancel_all();
+        forget_camera_requests(camera_id);
     }
     drop(vm);
     stop_taken_session(taken);
@@ -291,6 +293,187 @@ fn spawn_session_pump(
 
 /// Subscribe `on_frame` to a session that is already open. Does not cancel other
 /// viewers and does not reopen the device. Spawns the pump only for the first viewer.
+// ── Per-lease quality (samwise video #6). Main window and pop-out share one session;
+// each subscriber lease keeps its own requested resolution/mode and the session serves
+// the aggregate: max width, max height, and Live if any active lease wants Live.
+// Requests live in a side table (not on VideoSession) keyed by camera id and tagged with
+// a Weak to the session ring, so a replaced session never inherits stale requests.
+
+#[derive(Default)]
+struct LeaseRequest {
+    desired: Option<(u32, u32)>,
+    mode: Option<CaptureMode>,
+}
+
+struct SessionRequests {
+    ring: Weak<RingBuffer1<FramePacket>>,
+    leases: HashMap<String, LeaseRequest>,
+}
+
+/// Effective (resolution, mode) over all stored requests.
+type EffectiveQuality = (Option<(u32, u32)>, Option<CaptureMode>);
+
+/// Key for requests made without a lease while several subscribers are active.
+const SHARED_REQUEST_KEY: &str = "";
+
+fn lease_requests() -> &'static Mutex<HashMap<String, SessionRequests>> {
+    static REQUESTS: OnceLock<Mutex<HashMap<String, SessionRequests>>> = OnceLock::new();
+    REQUESTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn same_session(stored: &Weak<RingBuffer1<FramePacket>>, session: &VideoSession) -> bool {
+    stored
+        .upgrade()
+        .is_some_and(|ring| Arc::ptr_eq(&ring, &session.latest))
+}
+
+fn lease_key(lease: &VideoLease) -> String {
+    serde_json::to_value(lease)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn active_lease_keys(session: &VideoSession) -> Vec<String> {
+    session
+        .subscribers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|s| lease_key(&s.lease))
+        .collect()
+}
+
+/// Which request key a resolution/mode call belongs to. An explicit lease id wins when it
+/// is an active subscriber; otherwise (also when omitted) the sole active subscriber owns
+/// it, and with several subscribers it goes to the shared fallback key.
+fn target_request_key(active: &[String], lease_id: Option<&str>) -> String {
+    if let Some(id) = lease_id {
+        if active.iter().any(|k| k == id) {
+            return id.to_string();
+        }
+    }
+    match active {
+        [only] if lease_id.is_none() => only.clone(),
+        _ => SHARED_REQUEST_KEY.to_string(),
+    }
+}
+
+/// Pure aggregation.
+fn aggregate_requests(leases: &HashMap<String, LeaseRequest>) -> EffectiveQuality {
+    let mut res: Option<(u32, u32)> = None;
+    let mut mode: Option<CaptureMode> = None;
+    for req in leases.values() {
+        if let Some((w, h)) = req.desired {
+            res = Some(match res {
+                Some((cw, ch)) => (cw.max(w), ch.max(h)),
+                None => (w, h),
+            });
+        }
+        match req.mode {
+            Some(CaptureMode::Live) => mode = Some(CaptureMode::Live),
+            Some(CaptureMode::Thumbnail) if mode.is_none() => mode = Some(CaptureMode::Thumbnail),
+            _ => {}
+        }
+    }
+    (res, mode)
+}
+
+/// Drop requests of departed leases and compute the aggregate. Returns None when the
+/// camera has no stored requests.
+fn prune_and_aggregate(camera_id: &str, session: &VideoSession) -> Option<EffectiveQuality> {
+    let mut map = lease_requests().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get_mut(camera_id)?;
+    if !same_session(&entry.ring, session) {
+        map.remove(camera_id);
+        return None;
+    }
+    let active = active_lease_keys(session);
+    entry
+        .leases
+        .retain(|k, _| k == SHARED_REQUEST_KEY || active.contains(k));
+    let agg = aggregate_requests(&entry.leases);
+    if entry.leases.is_empty() {
+        map.remove(camera_id);
+    }
+    Some(agg)
+}
+
+/// Recompute the effective resolution/mode and push it to the source. Caller holds the
+/// video_manager lock; the request table lock is released before touching the source.
+fn apply_aggregate(camera_id: &str, session: &mut VideoSession) {
+    let Some((res, mode)) = prune_and_aggregate(camera_id, session) else {
+        return;
+    };
+    if let Some((w, h)) = res {
+        let _ = session.source.set_desired_resolution(w, h);
+    }
+    if let Some(mode) = mode {
+        let _ = session.source.set_mode(mode);
+    }
+}
+
+/// The camera's request map for this session, reset if it belonged to an older session.
+fn requests_entry<'a>(
+    map: &'a mut HashMap<String, SessionRequests>,
+    camera_id: &str,
+    session: &VideoSession,
+) -> &'a mut HashMap<String, LeaseRequest> {
+    let entry = map
+        .entry(camera_id.to_string())
+        .or_insert_with(|| SessionRequests {
+            ring: Arc::downgrade(&session.latest),
+            leases: HashMap::new(),
+        });
+    if !same_session(&entry.ring, session) {
+        entry.ring = Arc::downgrade(&session.latest);
+        entry.leases.clear();
+    }
+    &mut entry.leases
+}
+
+fn record_desired(
+    camera_id: &str,
+    session: &mut VideoSession,
+    lease_id: Option<&str>,
+    width: u32,
+    height: u32,
+) {
+    {
+        let mut map = lease_requests().lock().unwrap_or_else(|e| e.into_inner());
+        let key = target_request_key(&active_lease_keys(session), lease_id);
+        requests_entry(&mut map, camera_id, session)
+            .entry(key)
+            .or_default()
+            .desired = Some((width, height));
+    }
+    apply_aggregate(camera_id, session);
+}
+
+fn record_mode(
+    camera_id: &str,
+    session: &mut VideoSession,
+    lease_id: Option<&str>,
+    mode: CaptureMode,
+) {
+    {
+        let mut map = lease_requests().lock().unwrap_or_else(|e| e.into_inner());
+        let key = target_request_key(&active_lease_keys(session), lease_id);
+        requests_entry(&mut map, camera_id, session)
+            .entry(key)
+            .or_default()
+            .mode = Some(mode);
+    }
+    apply_aggregate(camera_id, session);
+}
+
+fn forget_camera_requests(camera_id: &str) {
+    lease_requests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(camera_id);
+}
+
 fn attach_subscriber(
     session: &mut VideoSession,
     on_frame: Channel<Vec<u8>>,
@@ -298,6 +481,7 @@ fn attach_subscriber(
     camera_id: &str,
 ) -> VideoLease {
     let (lease, start_pump) = session.subscribe(on_frame, owner);
+    apply_aggregate(camera_id, session);
     if start_pump {
         spawn_session_pump(
             session.latest.clone(),
@@ -396,6 +580,7 @@ pub(crate) fn begin_soft_stop(
         }
         return SoftStopBegin::Stale;
     };
+    apply_aggregate(camera_id, session);
     if remaining > 0 {
         return SoftStopBegin::AlreadyPending;
     }
@@ -445,6 +630,7 @@ pub(crate) fn release_window_subscribers_in(
         let Some(lease) = session.unsubscribe_owner(label) else {
             continue;
         };
+        apply_aggregate(camera_id, session);
         if session.subscriber_count() > 0 {
             continue;
         }
@@ -1202,10 +1388,7 @@ pub async fn set_camera_desired_resolution(
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     if let Some(session) = vm.get_mut(&camera_id) {
-        session
-            .source
-            .set_desired_resolution(width, height)
-            .map_err(AppErrorDto::from)?;
+        record_desired(&camera_id, session, None, width, height);
     }
     Ok(())
 }
@@ -1227,10 +1410,7 @@ pub async fn set_camera_capture_mode(
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     if let Some(session) = vm.get_mut(&camera_id) {
-        session
-            .source
-            .set_mode(mode_enum)
-            .map_err(AppErrorDto::from)?;
+        record_mode(&camera_id, session, None, mode_enum);
     }
     Ok(())
 }
@@ -2539,5 +2719,142 @@ mod reconnect_lifecycle_tests {
             !video_session_is_busy(&id),
             "? / early return must release the busy hold on drop"
         );
+    }
+
+    // ── Per-lease quality ──
+    #[derive(Default)]
+    struct RecordedQuality {
+        res: Option<(u32, u32)>,
+        mode: Option<CaptureMode>,
+    }
+
+    struct RecordingSource(Arc<Mutex<RecordedQuality>>);
+
+    impl VideoSource for RecordingSource {
+        fn start(&mut self) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn configure(&mut self, _config: crate::models::VideoSourceConfig) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn set_desired_resolution(&mut self, width: u32, height: u32) -> Result<(), AppError> {
+            self.0.lock().unwrap().res = Some((width, height));
+            Ok(())
+        }
+        fn set_mode(&mut self, mode: CaptureMode) -> Result<(), AppError> {
+            self.0.lock().unwrap().mode = Some(mode);
+            Ok(())
+        }
+    }
+
+    fn recording_session() -> (VideoSession, Arc<Mutex<RecordedQuality>>) {
+        let rec = Arc::new(Mutex::new(RecordedQuality::default()));
+        let session = VideoSession::new(
+            Box::new(RecordingSource(Arc::clone(&rec))),
+            Arc::new(RingBuffer1::new()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        (session, rec)
+    }
+
+    fn served(rec: &Arc<Mutex<RecordedQuality>>) -> (Option<(u32, u32)>, bool) {
+        let g = rec.lock().unwrap();
+        (g.res, matches!(g.mode, Some(CaptureMode::Live)))
+    }
+
+    fn mode_is_thumbnail(rec: &Arc<Mutex<RecordedQuality>>) -> bool {
+        matches!(rec.lock().unwrap().mode, Some(CaptureMode::Thumbnail))
+    }
+
+    fn request(
+        cam: &str,
+        session: &mut VideoSession,
+        lease: &VideoLease,
+        res: (u32, u32),
+        mode: CaptureMode,
+    ) {
+        let key = lease_key(lease);
+        record_desired(cam, session, Some(&key), res.0, res.1);
+        record_mode(cam, session, Some(&key), mode);
+    }
+
+    #[test]
+    fn per_lease_two_subscribers_serve_max_resolution_and_live() {
+        let cam = "plq-two-subs";
+        let (mut session, rec) = recording_session();
+        let (a, _) = session.subscribe(silent_channel(), "main");
+        let (b, _) = session.subscribe(silent_channel(), "popout");
+        request(cam, &mut session, &a, (640, 360), CaptureMode::Thumbnail);
+        request(cam, &mut session, &b, (1280, 720), CaptureMode::Live);
+        assert_eq!(served(&rec), (Some((1280, 720)), true));
+        forget_camera_requests(cam);
+    }
+
+    #[test]
+    fn per_lease_release_of_live_subscriber_drops_back() {
+        let cam = "plq-release";
+        let (mut session, rec) = recording_session();
+        let (a, _) = session.subscribe(silent_channel(), "main");
+        let (b, _) = session.subscribe(silent_channel(), "popout");
+        request(cam, &mut session, &a, (640, 360), CaptureMode::Thumbnail);
+        request(cam, &mut session, &b, (1280, 720), CaptureMode::Live);
+        assert_eq!(session.unsubscribe(&b), Some(1));
+        apply_aggregate(cam, &mut session);
+        assert_eq!(served(&rec).0, Some((640, 360)));
+        assert!(mode_is_thumbnail(&rec));
+        forget_camera_requests(cam);
+    }
+
+    #[test]
+    fn per_lease_lowering_one_keeps_higher_request_of_other() {
+        let cam = "plq-lower";
+        let (mut session, rec) = recording_session();
+        let (a, _) = session.subscribe(silent_channel(), "main");
+        let (b, _) = session.subscribe(silent_channel(), "popout");
+        request(cam, &mut session, &a, (1280, 720), CaptureMode::Live);
+        request(cam, &mut session, &b, (1920, 1080), CaptureMode::Live);
+        let bk = lease_key(&b);
+        record_desired(cam, &mut session, Some(&bk), 640, 360);
+        assert_eq!(served(&rec).0, Some((1280, 720)));
+        forget_camera_requests(cam);
+    }
+
+    #[test]
+    fn per_lease_omitted_lease_uses_sole_subscriber_and_shared_fallback() {
+        let cam = "plq-omitted";
+        let (mut session, rec) = recording_session();
+        let (a, _) = session.subscribe(silent_channel(), "main");
+        // Sole subscriber: omitted lease is attributed to it, so its release drops it.
+        record_desired(cam, &mut session, None, 1280, 720);
+        record_mode(cam, &mut session, None, CaptureMode::Live);
+        assert_eq!(served(&rec), (Some((1280, 720)), true));
+        let (b, _) = session.subscribe(silent_channel(), "popout");
+        // Two subscribers, omitted lease: shared fallback key, still aggregated.
+        record_desired(cam, &mut session, None, 640, 360);
+        record_mode(cam, &mut session, None, CaptureMode::Thumbnail);
+        assert_eq!(served(&rec), (Some((1280, 720)), true));
+        assert_eq!(session.unsubscribe(&a), Some(1));
+        apply_aggregate(cam, &mut session);
+        // A's own request is gone; the shared fallback (640x360 Thumbnail) remains.
+        assert_eq!(served(&rec).0, Some((640, 360)));
+        assert!(mode_is_thumbnail(&rec));
+        let _ = b;
+        forget_camera_requests(cam);
+    }
+
+    #[test]
+    fn per_lease_replaced_session_does_not_inherit_requests() {
+        let cam = "plq-replaced";
+        let (mut old, _) = recording_session();
+        let (a, _) = old.subscribe(silent_channel(), "main");
+        request(cam, &mut old, &a, (1920, 1080), CaptureMode::Live);
+        let (mut new, rec) = recording_session();
+        let (_b, _) = new.subscribe(silent_channel(), "main");
+        apply_aggregate(cam, &mut new);
+        assert_eq!(served(&rec), (None, false));
+        forget_camera_requests(cam);
     }
 }
