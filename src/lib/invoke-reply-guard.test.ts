@@ -383,3 +383,250 @@ describe("findUnguardedInvokeReplies", () => {
     expect(findUnguardedInvokeReplies(source)).toEqual([1, 2]);
   });
 });
+
+export interface AsyncStoreSite {
+  name: string;
+  line: number;
+}
+
+interface AsyncBody {
+  start: number;
+  end: number;
+  asyncIndex: number;
+}
+
+function asyncBodies(s: string): AsyncBody[] {
+  const bodies: AsyncBody[] = [];
+  const re = /\basync\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s)) !== null) {
+    const asyncIndex = m.index;
+    if (isWordChar(s[asyncIndex - 1])) continue;
+    let i = asyncIndex + 5;
+    let paren = 0;
+    let open = -1;
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === "'" || ch === '"' || ch === "`") {
+        i = skipString(s, i);
+        continue;
+      }
+      if (ch === "(") paren += 1;
+      if (ch === ")") paren -= 1;
+      if (paren <= 0 && ch === ";") break;
+      if (paren <= 0 && ch === "{") {
+        open = i;
+        break;
+      }
+      i += 1;
+    }
+    if (open === -1) continue;
+    const end = scanBalanced(s, open, "{", "}");
+    if (end === -1) continue;
+    bodies.push({ start: open, end, asyncIndex });
+  }
+  return bodies;
+}
+
+function awaitInvokeIndexes(s: string, from: number, to: number): number[] {
+  const out: number[] = [];
+  const re = /\bawait\s+invoke\b/g;
+  re.lastIndex = from;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s)) !== null && m.index < to) {
+    let j = m.index + m[0].length;
+    while (j < to && /\s/.test(s[j])) j += 1;
+    j = skipTypeArgs(s, j);
+    while (j < to && /\s/.test(s[j])) j += 1;
+    if (s[j] === "(") out.push(m.index);
+  }
+  return out;
+}
+
+function asyncFunctionName(s: string, body: AsyncBody): string {
+  const before = s.slice(Math.max(0, body.asyncIndex - 80), body.start);
+  const method = /([A-Za-z_$][\w$]*)\s*:\s*async\b[^{]*$/.exec(before);
+  if (method) return method[1];
+  const decl = /\basync\s+function\s*\*?\s*([A-Za-z_$][\w$]*)/.exec(before);
+  if (decl) return decl[1];
+  return "(anonymous)";
+}
+
+/** Async functions/methods that `await invoke(...)` (also `await invoke<T>(...)`) and call `set(`, with no `isCurrent(` in the same function. Comments are ignored. */
+export function findUnguardedAsyncStoreInvokes(source: string): AsyncStoreSite[] {
+  const s = stripComments(source);
+  const bodies = asyncBodies(s);
+  const sites: AsyncStoreSite[] = [];
+  const seen = new Set<number>();
+  for (const at of awaitInvokeIndexes(s, 0, s.length)) {
+    let inner: AsyncBody | undefined;
+    for (const b of bodies) {
+      if (b.start < at && at < b.end && (!inner || b.start > inner.start)) inner = b;
+    }
+    if (!inner || seen.has(inner.start)) continue;
+    seen.add(inner.start);
+    const body = s.slice(inner.start, inner.end + 1);
+    if (!/(^|[^\w$.])set\s*\(/.test(body)) continue;
+    if (/\bisCurrent\s*\(/.test(body)) continue;
+    sites.push({ name: asyncFunctionName(s, inner), line: lineNumberAt(source, inner.asyncIndex) });
+  }
+  return sites;
+}
+
+const storeSources = import.meta.glob<string>(["../stores/**/*.ts"], {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+// Shrink-only: lower or delete an entry when its site gets guarded or removed.
+const STORE_ASYNC_BASELINE: Record<string, { count: number; reason: string }> = {
+  "../stores/controller-store.ts#setActiveProfile": {
+    count: 1,
+    reason: "command reply; writes the caller's own args, applies no loaded list",
+  },
+  "../stores/discovery-store.ts#startScan": {
+    count: 1,
+    reason: "guarded by its own scanEpoch check instead of isCurrent",
+  },
+  "../stores/discovery-store.ts#stopScan": {
+    count: 1,
+    reason: "only clears scanning after stop; applies no reply data",
+  },
+  "../stores/hotkey-store.ts#setBinding": {
+    count: 1,
+    reason: "mutation reply; calls loadGuard.invalidate() so stale loads are dropped",
+  },
+  "../stores/hotkey-store.ts#clearBinding": {
+    count: 1,
+    reason: "mutation reply; calls loadGuard.invalidate() so stale loads are dropped",
+  },
+  "../stores/hotkey-store.ts#resetDefaults": {
+    count: 1,
+    reason: "mutation reply; calls loadGuard.invalidate() so stale loads are dropped",
+  },
+};
+
+function storeAsyncCounts(): Record<string, AsyncStoreSite[]> {
+  const found: Record<string, AsyncStoreSite[]> = {};
+  for (const [path, source] of Object.entries(storeSources)) {
+    if (path.endsWith(".test.ts")) continue;
+    for (const site of findUnguardedAsyncStoreInvokes(source)) {
+      const key = `${path}#${site.name}`;
+      (found[key] ??= []).push(site);
+    }
+  }
+  return found;
+}
+
+describe("async store methods that await invoke and set state are guarded against stale replies", () => {
+  const found = storeAsyncCounts();
+
+  it("adds no unguarded async store invoke beyond the baseline", () => {
+    const grew = Object.entries(found)
+      .filter(([key, sites]) => sites.length > (STORE_ASYNC_BASELINE[key]?.count ?? 0))
+      .map(
+        ([key, sites]) =>
+          `${key} (line ${sites.map((x) => x.line).join(", ")}): ${sites.length} > ${STORE_ASYNC_BASELINE[key]?.count ?? 0}`,
+      );
+    expect(
+      grew,
+      "Unguarded async store method awaits invoke(...) then set(...). Guard it with createLatestGuard() from src/lib/latest-request.ts (begin() before await, check isCurrent(token) after).",
+    ).toEqual([]);
+  });
+
+  it("lowers the baseline when unguarded async store invokes are removed", () => {
+    const shrank = Object.entries(STORE_ASYNC_BASELINE)
+      .filter(([key, entry]) => (found[key]?.length ?? 0) < entry.count)
+      .map(([key, entry]) => `${key}: ${found[key]?.length ?? 0} < ${entry.count}`);
+    expect(
+      shrank,
+      "Unguarded async store invokes were removed. Lower or delete these entries in STORE_ASYNC_BASELINE in src/lib/invoke-reply-guard.test.ts.",
+    ).toEqual([]);
+  });
+});
+
+describe("findUnguardedAsyncStoreInvokes", () => {
+  it("catches an unguarded await invoke(...) followed by set(", () => {
+    const source = [
+      "const store = {",
+      "  load: async () => {",
+      '    const v = await invoke("x");',
+      "    set((state) => {",
+      "      state.v = v;",
+      "    });",
+      "  },",
+      "};",
+    ].join("\n");
+    expect(findUnguardedAsyncStoreInvokes(source)).toEqual([{ name: "load", line: 2 }]);
+  });
+
+  it("catches a generic await invoke<T>(...) followed by set(", () => {
+    const source = [
+      "async function refresh() {",
+      '  const list = await invoke<string[]>("list");',
+      "  set({ list });",
+      "}",
+    ].join("\n");
+    expect(findUnguardedAsyncStoreInvokes(source)).toEqual([{ name: "refresh", line: 1 }]);
+  });
+
+  it("allows a method guarded with isCurrent(", () => {
+    const source = [
+      "  load: async () => {",
+      "    const token = guard.begin();",
+      '    const v = await invoke("x");',
+      "    if (!guard.isCurrent(token)) return;",
+      "    set({ v });",
+      "  },",
+    ].join("\n");
+    expect(findUnguardedAsyncStoreInvokes(source)).toEqual([]);
+  });
+
+  it("ignores commented-out await invoke(", () => {
+    const source = [
+      "  load: async () => {",
+      '    // const v = await invoke("x");',
+      '    /* const w = await invoke<T>("y"); */',
+      "    set({ done: true });",
+      "  },",
+    ].join("\n");
+    expect(findUnguardedAsyncStoreInvokes(source)).toEqual([]);
+  });
+
+  it("does not flag await invoke without set(, or set( without await invoke", () => {
+    const source = [
+      '  ping: async () => { await invoke("ping"); },',
+      "  reset: async () => { set({ v: 0 }); },",
+      '  sync: () => { invoke("x"); set({ v: 1 }); },',
+    ].join("\n");
+    expect(findUnguardedAsyncStoreInvokes(source)).toEqual([]);
+  });
+
+  it("does not treat member calls or setTimeout as set(", () => {
+    const source = [
+      "  load: async () => {",
+      '    const v = await invoke("x");',
+      "    cache.set(v);",
+      "    setTimeout(() => {}, 0);",
+      "  },",
+    ].join("\n");
+    expect(findUnguardedAsyncStoreInvokes(source)).toEqual([]);
+  });
+
+  it("reports only the unguarded sibling next to a guarded method", () => {
+    const source = [
+      "  load: async () => {",
+      "    const token = guard.begin();",
+      '    const v = await invoke<T>("x");',
+      "    if (!guard.isCurrent(token)) return;",
+      "    set({ v });",
+      "  },",
+      "  save: async () => {",
+      '    const v = await invoke("y");',
+      "    set({ v });",
+      "  },",
+    ].join("\n");
+    expect(findUnguardedAsyncStoreInvokes(source)).toEqual([{ name: "save", line: 7 }]);
+  });
+});
