@@ -9,6 +9,7 @@ import { VideoConnectionForm } from "./video-connection-form";
 import { ControlConnectionForm } from "./control-connection-form";
 import { VideoTestPreview } from "./video-test-preview";
 import { UvcImagePanel } from "../uvc/uvc-image-panel";
+import { CameraImportExport } from "./camera-import-export";
 import type { CameraSource } from "../../lib/constants";
 import { DEFAULTS } from "../../lib/constants";
 import { isUvcProtocol } from "../../lib/video-protocol";
@@ -381,6 +382,7 @@ export function CameraConfigPanel() {
     <div className="flex-1 min-h-0 w-full max-w-5xl mx-auto flex flex-col overflow-hidden">
       <div className="shrink-0 mb-4 flex items-center justify-between gap-3">
         <h1 className="text-lg font-semibold text-content-primary">Settings</h1>
+        <CameraImportExport />
       </div>
 
       {/* Camera Selector */}
