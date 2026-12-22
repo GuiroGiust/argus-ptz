@@ -15,13 +15,18 @@ fn resolve_uvc_identity(
     camera_id: Option<String>,
     device_name: Option<String>,
     device_index: Option<u32>,
-) -> Result<(String, u32), AppErrorDto> {
+) -> Result<(String, u32, Option<Uuid>), AppErrorDto> {
     let explicit_name = device_name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let Some(name) = explicit_name {
-        return Ok((name.to_string(), device_index.unwrap_or(0)));
+        let target = camera_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        return Ok((name.to_string(), device_index.unwrap_or(0), target));
     }
     if let Some(idx) = device_index {
         // Index-only (no name) — still valid for open-by-index.
@@ -30,7 +35,7 @@ fn resolve_uvc_identity(
             .map(|s| s.trim().is_empty())
             .unwrap_or(true)
         {
-            return Ok((String::new(), idx));
+            return Ok((String::new(), idx, None));
         }
     }
 
@@ -57,7 +62,7 @@ fn resolve_uvc_identity(
         cam.video.source_name.clone()
     };
     let index = device_index.unwrap_or(cam.uvc.device_index);
-    Ok((name, index))
+    Ok((name, index, Some(cam.id)))
 }
 
 #[tauri::command]
@@ -67,7 +72,7 @@ pub async fn get_uvc_image_caps(
     device_name: Option<String>,
     device_index: Option<u32>,
 ) -> CmdResult<UvcImageCaps> {
-    let (name, index) = resolve_uvc_identity(&state, camera_id, device_name, device_index)?;
+    let (name, index, _) = resolve_uvc_identity(&state, camera_id, device_name, device_index)?;
     tokio::task::spawn_blocking(move || uvc_image::get_image_caps(&name, index))
         .await
         .map_err(|e| AppErrorDto::from(AppError::Internal(format!("join: {e}"))))?
@@ -84,13 +89,34 @@ pub async fn set_uvc_image_prop(
     value: i32,
     auto: Option<bool>,
 ) -> CmdResult<UvcImageProp> {
-    let (name, index) = resolve_uvc_identity(&state, camera_id, device_name, device_index)?;
-    tokio::task::spawn_blocking(move || {
+    let (name, index, target_camera_id) =
+        resolve_uvc_identity(&state, camera_id, device_name, device_index)?;
+    let updated = tokio::task::spawn_blocking(move || {
         uvc_image::set_image_prop(&name, index, &prop_id, value, auto)
     })
     .await
     .map_err(|e| AppErrorDto::from(AppError::Internal(format!("join: {e}"))))?
-    .map_err(AppErrorDto::from)
+    .map_err(AppErrorDto::from)?;
+
+    // Only a successful device set is remembered; a record failure never fails the set.
+    if let Some(id) = target_camera_id {
+        match state.camera_manager.write() {
+            Ok(mut mgr) => {
+                if let Err(e) = mgr.record_uvc_image_prop(
+                    &id,
+                    updated.id.clone(),
+                    updated.value,
+                    Some(updated.auto).or(auto),
+                ) {
+                    tracing::warn!(error = %e, camera_id = %id, "uvc image prop set on device but not recorded");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, camera_id = %id, "camera_manager lock poisoned; uvc image prop not recorded");
+            }
+        }
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]
@@ -159,7 +185,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(got, ("Explicit Cam".to_string(), 3));
+        assert_eq!((got.0, got.1), ("Explicit Cam".to_string(), 3));
+        assert_eq!(got.2, Some(id));
     }
 
     #[test]
@@ -168,7 +195,8 @@ mod tests {
 
         let got = resolve_uvc_identity(&state, None, Some("  Solo  ".into()), None).unwrap();
 
-        assert_eq!(got, ("Solo".to_string(), 0));
+        assert_eq!((got.0, got.1), ("Solo".to_string(), 0));
+        assert_eq!(got.2, None);
     }
 
     #[test]
@@ -176,14 +204,14 @@ mod tests {
         let (state, _tmp) = loaded_state();
 
         let blank = resolve_uvc_identity(&state, Some("   ".into()), None, Some(4)).unwrap();
-        assert_eq!(blank, (String::new(), 4));
+        assert_eq!((blank.0, blank.1, blank.2), (String::new(), 4, None));
 
         let empty =
             resolve_uvc_identity(&state, Some(String::new()), Some("  ".into()), Some(7)).unwrap();
-        assert_eq!(empty, (String::new(), 7));
+        assert_eq!((empty.0, empty.1, empty.2), (String::new(), 7, None));
 
         let missing = resolve_uvc_identity(&state, None, None, Some(2)).unwrap();
-        assert_eq!(missing, (String::new(), 2));
+        assert_eq!((missing.0, missing.1, missing.2), (String::new(), 2, None));
     }
 
     #[test]
@@ -193,7 +221,8 @@ mod tests {
 
         let got = resolve_uvc_identity(&state, Some(id.to_string()), None, Some(9)).unwrap();
 
-        assert_eq!(got, ("UvcCam".to_string(), 9));
+        assert_eq!((got.0, got.1), ("UvcCam".to_string(), 9));
+        assert_eq!(got.2, Some(id));
     }
 
     #[test]
@@ -236,27 +265,44 @@ mod tests {
             .unwrap()
             .set_active_camera(uvc_id)
             .unwrap();
-        assert_eq!(
-            resolve_uvc_identity(&state, None, None, None).unwrap(),
-            ("UvcCam".to_string(), 5)
-        );
+        let active = resolve_uvc_identity(&state, None, None, None).unwrap();
+        assert_eq!((active.0, active.1), ("UvcCam".to_string(), 5));
+        assert_eq!(active.2, Some(uvc_id));
 
         let control_id = add_camera(&state, "   ", 6, "CtrlCam", "SrcCam");
-        assert_eq!(
-            resolve_uvc_identity(&state, Some(control_id.to_string()), None, None).unwrap(),
-            ("CtrlCam".to_string(), 6)
-        );
+        let by_control = resolve_uvc_identity(&state, Some(control_id.to_string()), None, None).unwrap();
+        assert_eq!((by_control.0, by_control.1), ("CtrlCam".to_string(), 6));
+        assert_eq!(by_control.2, Some(control_id));
 
         let source_id = add_camera(&state, "", 7, "  ", "SrcCam");
-        assert_eq!(
-            resolve_uvc_identity(
-                &state,
-                Some(source_id.to_string()),
-                Some(String::new()),
-                None
-            )
-            .unwrap(),
-            ("SrcCam".to_string(), 7)
-        );
+        let by_source = resolve_uvc_identity(
+            &state,
+            Some(source_id.to_string()),
+            Some(String::new()),
+            None,
+        )
+        .unwrap();
+        assert_eq!((by_source.0, by_source.1), ("SrcCam".to_string(), 7));
+        assert_eq!(by_source.2, Some(source_id));
+    }
+
+    #[test]
+    fn explicit_name_with_unusable_camera_id_has_no_target() {
+        let (state, _tmp) = loaded_state();
+
+        let bad =
+            resolve_uvc_identity(&state, Some("not-a-uuid".into()), Some("Cam".into()), None)
+                .unwrap();
+        assert_eq!((bad.0, bad.1, bad.2), ("Cam".to_string(), 0, None));
+
+        let unknown = Uuid::new_v4();
+        let kept = resolve_uvc_identity(
+            &state,
+            Some(unknown.to_string()),
+            Some("Cam".into()),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(kept.2, Some(unknown));
     }
 }

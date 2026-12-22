@@ -250,6 +250,26 @@ impl CameraManager {
         Ok(())
     }
 
+    /// Remember the last-set UVC image prop for a camera and persist it.
+    /// A failed write keeps the in-memory change (spec §8.4), like other mutators.
+    pub fn record_uvc_image_prop(
+        &mut self,
+        id: &Uuid,
+        prop_id: String,
+        value: i32,
+        auto: Option<bool>,
+    ) -> Result<(), AppError> {
+        let cam = self
+            .cameras
+            .get_mut(id)
+            .ok_or_else(|| AppError::CameraNotFound(id.to_string()))?;
+        cam.uvc_image
+            .get_or_insert_with(Default::default)
+            .insert(prop_id, crate::models::camera::UvcImageSetting { value, auto });
+        self.save();
+        Ok(())
+    }
+
     pub fn remove_camera(&mut self, id: &Uuid) -> Result<CameraSource, AppError> {
         let source = self
             .cameras
@@ -658,6 +678,7 @@ mod tests {
             preset_offset: (0.0, 0.0, 0.0),
             status: CameraConnectionStatus::Disconnected,
             is_active: false,
+            uvc_image: None,
         }
     }
 
@@ -1720,5 +1741,82 @@ mod tests {
             vec![(ids[0], "Connected".to_string())]
         );
         handle.abort();
+    }
+
+    #[test]
+    fn recording_a_prop_upserts_without_dropping_other_props() {
+        let (mut manager, _dir) = create_manager();
+        let source = create_test_source("UVC Image");
+        let id = source.id;
+        manager.add_camera(source).unwrap();
+
+        manager
+            .record_uvc_image_prop(&id, "brightness".into(), 10, None)
+            .unwrap();
+        manager
+            .record_uvc_image_prop(&id, "exposure".into(), -5, Some(true))
+            .unwrap();
+        manager
+            .record_uvc_image_prop(&id, "brightness".into(), 20, Some(false))
+            .unwrap();
+
+        let stored = manager
+            .get_camera(&id)
+            .unwrap()
+            .uvc_image
+            .as_ref()
+            .expect("uvc_image recorded");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(
+            stored.get("brightness"),
+            Some(&crate::models::camera::UvcImageSetting {
+                value: 20,
+                auto: Some(false),
+            })
+        );
+        assert_eq!(
+            stored.get("exposure"),
+            Some(&crate::models::camera::UvcImageSetting {
+                value: -5,
+                auto: Some(true),
+            })
+        );
+
+        let missing = Uuid::new_v4();
+        assert!(matches!(
+            manager.record_uvc_image_prop(&missing, "brightness".into(), 1, None),
+            Err(AppError::CameraNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn saved_uvc_image_settings_survive_reload_from_disk() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data_dir = dir.path().to_path_buf();
+        let source = create_test_source("UVC Reload");
+        let id = source.id;
+        {
+            let mut manager = CameraManager::load(data_dir.clone()).unwrap();
+            manager.add_camera(source).unwrap();
+            manager
+                .record_uvc_image_prop(&id, "brightness".into(), 42, None)
+                .unwrap();
+            manager
+                .record_uvc_image_prop(&id, "white_balance".into(), 4500, Some(true))
+                .unwrap();
+        }
+
+        let manager = CameraManager::load(data_dir).unwrap();
+        let stored = manager
+            .get_camera(&id)
+            .unwrap()
+            .uvc_image
+            .as_ref()
+            .expect("uvc_image reloaded");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored["brightness"].value, 42);
+        assert_eq!(stored["brightness"].auto, None);
+        assert_eq!(stored["white_balance"].value, 4500);
+        assert_eq!(stored["white_balance"].auto, Some(true));
     }
 }
