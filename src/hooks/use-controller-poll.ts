@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriEvent } from "./use-tauri-event";
 import { useControllerStore } from "../stores/controller-store";
@@ -10,6 +10,7 @@ import {
   resolveButtonCommand,
 } from "../lib/control-names";
 import { getErrorMessage } from "../lib/error-message";
+import { createLatestGuard } from "../lib/latest-request";
 import { EVENTS } from "../lib/constants";
 
 function extractVidPid(controllerId: string): string {
@@ -26,7 +27,6 @@ function isDerivedStateTarget(controllerId: string): boolean {
 
 /** Latest hydrate per controller. A newer active-profile event, including clear, wins. */
 const hydrateGenerationByController = new Map<string, number>();
-let controllerListGeneration = 0;
 
 function beginHydrate(controllerId: string): number {
   const generation = (hydrateGenerationByController.get(controllerId) ?? 0) + 1;
@@ -135,18 +135,21 @@ export function useControllerPoll() {
   const removeController = useControllerStore((s) => s.removeController);
   const updateAxisValues = useControllerStore((s) => s.updateAxisValues);
   const applyActiveProfileEvent = useControllerStore((s) => s.applyActiveProfileEvent);
+  const listGuardRef = useRef<ReturnType<typeof createLatestGuard> | null>(null);
+  listGuardRef.current ??= createLatestGuard();
+  const listGuard = listGuardRef.current;
 
   useEffect(() => {
     const fetchControllers = () => {
-      const generation = ++controllerListGeneration;
+      const token = listGuard.begin();
       invoke<ControllerInfo[]>("list_controllers")
         .then((list) => {
-          if (generation === controllerListGeneration) {
+          if (listGuard.isCurrent(token)) {
             setControllers(list);
           }
         })
         .catch((err) => {
-          if (generation === controllerListGeneration) {
+          if (listGuard.isCurrent(token)) {
             console.warn("[useControllerPoll] list_controllers failed", getErrorMessage(err));
           }
         });
@@ -154,18 +157,18 @@ export function useControllerPoll() {
 
     const stop = scheduleControllerList(fetchControllers);
     return () => {
-      controllerListGeneration++;
+      listGuard.invalidate();
       stop();
     };
-  }, [setControllers]);
+  }, [listGuard, setControllers]);
 
   useTauriEvent<ControllerInfo[]>("controller-list-changed", (payload) => {
-    controllerListGeneration++;
+    listGuard.invalidate();
     setControllers(payload);
   });
 
   useTauriEvent<ControllerInfo>("controller-disconnected", (payload) => {
-    controllerListGeneration++;
+    listGuard.invalidate();
     removeController(payload.id);
   });
 
