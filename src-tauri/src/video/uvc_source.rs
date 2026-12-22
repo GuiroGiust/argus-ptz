@@ -347,6 +347,95 @@ fn open_camera_resilient(
     open_camera_resilient_timed(mode_key, device_index, prefer_w, prefer_h, fps).map(|(c, w, h, _)| (c, w, h))
 }
 
+/// Per-device capture-thread session: `claimed` while a capture thread for the
+/// device is alive (including while it is still exiting), plus finished-later
+/// `JoinHandle`s whose source was dropped before the thread exited.
+#[derive(Default)]
+struct DeviceSession {
+    claimed: bool,
+    handles: Vec<JoinHandle<()>>,
+}
+
+static DEVICE_SESSIONS: OnceLock<Mutex<HashMap<String, DeviceSession>>> = OnceLock::new();
+
+fn device_sessions() -> std::sync::MutexGuard<'static, HashMap<String, DeviceSession>> {
+    DEVICE_SESSIONS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Join every finished handle in `handles`; unfinished ones stay tracked.
+fn reap_finished(handles: &mut Vec<JoinHandle<()>>) {
+    let mut i = 0;
+    while i < handles.len() {
+        if handles[i].is_finished() {
+            let _ = handles.swap_remove(i).join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Keep `handle` tracked in `pending` unless it already finished (then join it).
+/// Never drops an unfinished handle, which would detach the thread.
+fn keep_or_join(handle: JoinHandle<()>, pending: &mut Vec<JoinHandle<()>>) {
+    if handle.is_finished() {
+        let _ = handle.join();
+    } else {
+        pending.push(handle);
+    }
+}
+
+/// Held by a capture thread for its whole lifetime; dropping it (normal exit,
+/// early return, error or panic) releases the device for the next open.
+struct DeviceSessionGuard {
+    key: String,
+}
+
+impl Drop for DeviceSessionGuard {
+    fn drop(&mut self) {
+        if let Some(session) = device_sessions().get_mut(&self.key) {
+            session.claimed = false;
+        }
+    }
+}
+
+/// Reap finished retained handles, then claim `key` unless a previous capture
+/// thread for it is still alive or exiting.
+fn claim_device_session(key: &str) -> Result<DeviceSessionGuard, AppError> {
+    let mut sessions = device_sessions();
+    let session = sessions.entry(key.to_string()).or_default();
+    reap_finished(&mut session.handles);
+    if session.claimed {
+        return Err(AppError::VideoError(format!(
+            "UVC device '{key}' is still in use by a previous capture thread that has not exited yet; try again shortly"
+        )));
+    }
+    session.claimed = true;
+    Ok(DeviceSessionGuard {
+        key: key.to_string(),
+    })
+}
+
+/// True when start was cancelled (timed out, stopped or dropped) meanwhile.
+fn start_cancelled(running: &AtomicBool) -> bool {
+    !running.load(Ordering::Acquire)
+}
+
+/// Track a handle whose source is gone; joined by a later claim once finished.
+fn retain_device_handle(key: &str, handle: JoinHandle<()>) {
+    if handle.is_finished() {
+        let _ = handle.join();
+        return;
+    }
+    device_sessions()
+        .entry(key.to_string())
+        .or_default()
+        .handles
+        .push(handle);
+}
+
 pub struct UvcVideoSource {
     camera_id: String,
     app_handle: Option<tauri::AppHandle>,
@@ -364,6 +453,10 @@ pub struct UvcVideoSource {
     _mode: CaptureMode,
     running: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    /// Capture handles that outlived a start timeout/error; joined once finished.
+    pending_joins: Vec<JoinHandle<()>>,
+    /// Session key of the last spawned capture thread.
+    session_key: Option<String>,
     ring: Arc<RingBuffer1<FramePacket>>,
     /// Caller already resolved name/index (start_video); skip the next query once.
     pre_resolved: bool,
@@ -393,6 +486,8 @@ impl UvcVideoSource {
             _mode: CaptureMode::Live,
             running: Arc::new(AtomicBool::new(false)),
             join: None,
+            pending_joins: Vec::new(),
+            session_key: None,
             ring,
             pre_resolved: false,
         }
@@ -430,6 +525,16 @@ impl VideoSource for UvcVideoSource {
             self.device_name = resolved_name.clone();
         }
 
+        let session_key =
+            super::uvc_device_gate::normalize_device_key(&resolved_name, resolved_index);
+        reap_finished(&mut self.pending_joins);
+        if let Some(prev) = self.join.take() {
+            keep_or_join(prev, &mut self.pending_joins);
+        }
+        // Refuses while a previous capture thread for this device is still exiting.
+        let session = claim_device_session(&session_key)?;
+        self.session_key = Some(session_key);
+
         self.running.store(true, Ordering::SeqCst);
 
         let running = self.running.clone();
@@ -454,6 +559,8 @@ impl VideoSource for UvcVideoSource {
         let join = thread::Builder::new()
             .name(thread_name.clone())
             .spawn(move || {
+                // Released when this thread exits, returns early or panics.
+                let _session = session;
                 let mut slot = acquire_uvc_slot();
                 let active = UVC_ACTIVE.load(Ordering::SeqCst);
                 let plan = negotiate_open_fps(
@@ -515,6 +622,12 @@ impl VideoSource for UvcVideoSource {
                             return;
                         }
                     };
+                if start_cancelled(&running) {
+                    // Start timed out / was stopped while opening: close the device
+                    // and exit without streaming (guard releases the device key).
+                    tracing::info!("[{thread_name}] start cancelled during open; closing device");
+                    return;
+                }
                 set_slot_fps(&mut slot, opened_fps);
                 let mut camera: Option<Camera> = Some(cam0);
                 device_gate.set_video_holding(true);
@@ -767,7 +880,10 @@ impl VideoSource for UvcVideoSource {
                 }
                 device_gate.set_video_holding(false);
             })
-            .map_err(|e| AppError::VideoError(format!("Failed to spawn thread: {e}")))?;
+            .map_err(|e| {
+                self.running.store(false, Ordering::SeqCst);
+                AppError::VideoError(format!("Failed to spawn thread: {e}"))
+            })?;
 
         // Multi-cam downshift waits ~800ms, sometimes twice, before the open ack.
         match rx.recv_timeout(Duration::from_secs(8)) {
@@ -777,10 +893,12 @@ impl VideoSource for UvcVideoSource {
             }
             Ok(Err(e)) => {
                 self.running.store(false, Ordering::SeqCst);
+                keep_or_join(join, &mut self.pending_joins);
                 Err(e)
             }
             Err(_) => {
                 self.running.store(false, Ordering::SeqCst);
+                keep_or_join(join, &mut self.pending_joins);
                 Err(AppError::VideoError(
                     "Timeout waiting for camera to open".into(),
                 ))
@@ -796,13 +914,18 @@ impl VideoSource for UvcVideoSource {
             while !join.is_finished() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
             }
-            if !join.is_finished() {
+            if join.is_finished() {
+                let _ = join.join();
+            } else {
                 tracing::warn!(
-                    "[uvc-{}] Capture thread did not finish within 3s",
+                    "[uvc-{}] Capture thread did not finish within 3s; keeping its handle tracked",
                     self.camera_id
                 );
+                // Keep the handle so the thread is never detached; joined later.
+                self.join = Some(join);
             }
         }
+        reap_finished(&mut self.pending_joins);
         Ok(())
     }
 
@@ -842,6 +965,22 @@ impl VideoSource for UvcVideoSource {
 impl Drop for UvcVideoSource {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        let handles = self
+            .join
+            .take()
+            .into_iter()
+            .chain(self.pending_joins.drain(..));
+        for handle in handles {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else if let Some(key) = &self.session_key {
+                retain_device_handle(key, handle);
+            } else {
+                // Unreachable: a handle only exists after start set the key.
+                // Leak rather than drop, which would detach the thread.
+                std::mem::forget(handle);
+            }
+        }
     }
 }
 
@@ -990,5 +1129,172 @@ mod tests {
         assert_eq!(plan.fps, 30);
         assert!(!plan.publish_cap);
         assert!(!plan.wait_for_peers);
+    }
+
+    fn wait_until(mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(cond(), "condition not met within 5s");
+    }
+
+    fn session_claimed(key: &str) -> bool {
+        device_sessions().get(key).is_some_and(|s| s.claimed)
+    }
+
+    fn session_handle_count(key: &str) -> usize {
+        device_sessions().get(key).map_or(0, |s| s.handles.len())
+    }
+
+    #[test]
+    fn exiting_session_blocks_reopen_until_guard_drops() {
+        let key = "test-exiting-blocks-reopen";
+        let guard = claim_device_session(key).expect("first claim");
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let lingering = thread::spawn(move || {
+            let _guard = guard;
+            let _ = release_rx.recv();
+        });
+
+        let err = claim_device_session(key)
+            .err()
+            .expect("reopen must be refused");
+        assert!(err.to_string().contains("has not exited yet"), "{err}");
+        // A different device is unaffected.
+        drop(claim_device_session("test-exiting-blocks-reopen-other").expect("other device"));
+
+        release_tx.send(()).unwrap();
+        lingering.join().unwrap();
+        let guard = claim_device_session(key).expect("reopen after exit");
+        drop(guard);
+        assert!(!session_claimed(key));
+    }
+
+    #[test]
+    fn finished_retained_handle_is_joined_on_next_claim() {
+        let key = "test-retained-handle-joined";
+        let guard = claim_device_session(key).expect("first claim");
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        // Thread exits (guard dropped) but stays alive until released, like a
+        // capture thread still tearing down the device.
+        let lingering = thread::spawn(move || {
+            drop(guard);
+            let _ = release_rx.recv();
+        });
+        wait_until(|| !session_claimed(key));
+        retain_device_handle(key, lingering);
+        assert_eq!(session_handle_count(key), 1);
+        release_tx.send(()).unwrap();
+        wait_until(|| {
+            device_sessions()
+                .get(key)
+                .is_some_and(|s| s.handles.iter().all(|h| h.is_finished()))
+        });
+
+        let guard = claim_device_session(key).expect("reopen after exit");
+        assert_eq!(
+            session_handle_count(key),
+            0,
+            "finished handle must be joined"
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn cancelled_start_after_open_releases_device() {
+        let key = "test-cancelled-after-open";
+        let guard = claim_device_session(key).expect("claim");
+        let running = Arc::new(AtomicBool::new(true));
+        let thread_running = running.clone();
+        let (opened_tx, opened_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let capture = thread::spawn(move || {
+            let _guard = guard;
+            // "device opened"
+            opened_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            if start_cancelled(&thread_running) {
+                return false; // close device, exit without streaming
+            }
+            true
+        });
+
+        opened_rx.recv().unwrap();
+        // Start timed out while the thread was opening.
+        running.store(false, Ordering::SeqCst);
+        go_tx.send(()).unwrap();
+        assert!(!capture.join().unwrap(), "cancelled start must not stream");
+        assert!(!session_claimed(key));
+        drop(claim_device_session(key).expect("device free after cancelled start"));
+    }
+
+    #[test]
+    fn panic_in_session_releases_device() {
+        let key = "test-panic-releases";
+        let guard = claim_device_session(key).expect("claim");
+        let panicking = thread::spawn(move || {
+            let _guard = guard;
+            panic!("capture thread panic");
+        });
+        assert!(panicking.join().is_err());
+        assert!(!session_claimed(key));
+        drop(claim_device_session(key).expect("device free after panic"));
+    }
+
+    #[test]
+    fn keep_or_join_retains_unfinished_handle() {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let _ = release_rx.recv();
+        });
+        let mut pending = Vec::new();
+        keep_or_join(handle, &mut pending);
+        assert_eq!(pending.len(), 1, "unfinished handle must stay tracked");
+
+        release_tx.send(()).unwrap();
+        wait_until(|| pending[0].is_finished());
+        reap_finished(&mut pending);
+        assert!(pending.is_empty());
+
+        let finished = thread::spawn(|| {});
+        wait_until(|| finished.is_finished());
+        keep_or_join(finished, &mut pending);
+        assert!(pending.is_empty(), "finished handle is joined, not stored");
+    }
+
+    #[test]
+    fn source_drop_retains_unfinished_capture_handle() {
+        let key = "test-drop-retains-handle";
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let _ = release_rx.recv();
+        });
+        let ring = Arc::new(RingBuffer1::new());
+        let uvc = UvcSettings {
+            device_index: 0,
+            device_name: String::new(),
+            width: 640,
+            height: 480,
+            frame_rate: 30,
+        };
+        let mut source = UvcVideoSource::new("test-cam".into(), None, uvc, ring);
+        source.session_key = Some(key.to_string());
+        source.pending_joins.push(handle);
+        drop(source);
+        assert_eq!(
+            session_handle_count(key),
+            1,
+            "drop must not detach the thread"
+        );
+
+        release_tx.send(()).unwrap();
+        wait_until(|| {
+            device_sessions()
+                .get(key)
+                .is_some_and(|s| s.handles.iter().all(|h| h.is_finished()))
+        });
+        drop(claim_device_session(key).expect("claim reaps"));
+        assert_eq!(session_handle_count(key), 0);
     }
 }
