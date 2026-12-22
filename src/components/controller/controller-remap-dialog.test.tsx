@@ -561,3 +561,315 @@ describe("ControllerRemapDialog byte map escape", () => {
     }
   });
 });
+
+
+function makeControllerProfile(name: string): {
+  name: string;
+  controller_id: string;
+  mappings: [];
+  pan_curve: "Linear";
+  tilt_curve: "Linear";
+  zoom_curve: "Linear";
+  pan_bezier: { x1: number; y1: number; x2: number; y2: number };
+  tilt_bezier: { x1: number; y1: number; x2: number; y2: number };
+  zoom_bezier: { x1: number; y1: number; x2: number; y2: number };
+  pan_axis: string;
+  tilt_axis: string;
+  zoom_axis: string;
+  pan_tilt_speed_axis: string;
+  zoom_speed_axis: string;
+  invert_pan: boolean;
+  invert_tilt: boolean;
+  invert_zoom: boolean;
+  pan_dead_zone: number;
+  tilt_dead_zone: number;
+  zoom_dead_zone: number;
+  pan_tilt_speed_dead_zone: number;
+  pan_tilt_speed_curve: "Linear";
+  pan_tilt_speed_bezier: { x1: number; y1: number; x2: number; y2: number };
+  zoom_speed_dead_zone: number;
+  zoom_speed_curve: "Linear";
+  zoom_speed_bezier: { x1: number; y1: number; x2: number; y2: number };
+} {
+  return {
+    name,
+    controller_id: "054C:09CC:test",
+    mappings: [],
+    pan_curve: "Linear",
+    tilt_curve: "Linear",
+    zoom_curve: "Linear",
+    pan_bezier: { x1: 0, y1: 0, x2: 1, y2: 1 },
+    tilt_bezier: { x1: 0, y1: 0, x2: 1, y2: 1 },
+    zoom_bezier: { x1: 0, y1: 0, x2: 1, y2: 1 },
+    pan_axis: "",
+    tilt_axis: "",
+    zoom_axis: "",
+    pan_tilt_speed_axis: "",
+    zoom_speed_axis: "",
+    invert_pan: false,
+    invert_tilt: false,
+    invert_zoom: false,
+    pan_dead_zone: 0.15,
+    tilt_dead_zone: 0.15,
+    zoom_dead_zone: 0.15,
+    pan_tilt_speed_dead_zone: 0,
+    pan_tilt_speed_curve: "Linear",
+    pan_tilt_speed_bezier: { x1: 0, y1: 0, x2: 1, y2: 1 },
+    zoom_speed_dead_zone: 0,
+    zoom_speed_curve: "Linear",
+    zoom_speed_bezier: { x1: 0, y1: 0, x2: 1, y2: 1 },
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function profileNameInput(): HTMLInputElement {
+  const el = screen.getByPlaceholderText("My Profile");
+  if (!(el instanceof HTMLInputElement)) throw new Error("not input");
+  return el;
+}
+
+function loadNameFromInvokeArgs(args: unknown): string | null {
+  if (typeof args !== "object" || args === null || !("name" in args)) return null;
+  const name = (args as { name?: unknown }).name;
+  return typeof name === "string" ? name : null;
+}
+
+describe("ControllerRemapDialog open hydrate race", () => {
+  it("late auto-hydrate does not overwrite a profile name edited after open", async () => {
+    const d = deferred<ReturnType<typeof makeControllerProfile>>();
+    vi.mocked(invoke).mockImplementation((command: string, args?: unknown) => {
+      if (command === "load_controller_profile") {
+        const name = loadNameFromInvokeArgs(args);
+        if (name === "Broadcast") return d.promise;
+      }
+      if (command === "load_vendor_profile") return Promise.resolve(null);
+      return Promise.resolve([]);
+    });
+    useControllerStore.setState({
+      activeProfileId: "Broadcast",
+      controllers: [makeController()],
+      profiles: ["Broadcast", "Studio"],
+    });
+
+    useUiStore.getState().openRemapDialog();
+    render(<ControllerRemapDialog />);
+
+    fireEvent.change(profileNameInput(), { target: { value: "My Edit" } });
+    await act(async () => {
+      d.resolve(makeControllerProfile("Broadcast"));
+      await d.promise;
+    });
+
+    expect(profileNameInput().value).toBe("My Edit");
+  });
+
+  it("late auto-hydrate does not undo New", async () => {
+    const d = deferred<ReturnType<typeof makeControllerProfile>>();
+    vi.mocked(invoke).mockImplementation((command: string, args?: unknown) => {
+      if (command === "load_controller_profile") {
+        const name = loadNameFromInvokeArgs(args);
+        if (name === "Broadcast") return d.promise;
+      }
+      if (command === "load_vendor_profile") return Promise.resolve(null);
+      return Promise.resolve([]);
+    });
+    useControllerStore.setState({
+      activeProfileId: "Broadcast",
+      controllers: [makeController()],
+      profiles: ["Broadcast", "Studio"],
+    });
+
+    useUiStore.getState().openRemapDialog();
+    render(<ControllerRemapDialog />);
+
+    fireEvent.click(screen.getByRole("button", { name: "New" }));
+    await act(async () => {
+      d.resolve(makeControllerProfile("Broadcast"));
+      await d.promise;
+    });
+
+    expect(profileNameInput().value).toBe("");
+  });
+
+  it("late auto-hydrate does not replace a profile loaded via Load", async () => {
+    const auto = deferred<ReturnType<typeof makeControllerProfile>>();
+    vi.mocked(invoke).mockImplementation((command: string, args?: unknown) => {
+      if (command === "load_controller_profile") {
+        const name = loadNameFromInvokeArgs(args);
+        if (name === "Broadcast") return auto.promise;
+        if (name === "Studio") return Promise.resolve(makeControllerProfile("Studio"));
+      }
+      if (command === "load_vendor_profile") return Promise.resolve(null);
+      return Promise.resolve([]);
+    });
+    useControllerStore.setState({
+      activeProfileId: "Broadcast",
+      controllers: [makeController()],
+      profiles: ["Broadcast", "Studio"],
+    });
+
+    useUiStore.getState().openRemapDialog();
+    render(<ControllerRemapDialog />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Studio" }));
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      auto.resolve(makeControllerProfile("Broadcast"));
+      await auto.promise;
+    });
+
+    expect(profileNameInput().value).toBe("Studio");
+  });
+
+  it("stale Load does not overwrite an edit made after clicking Load", async () => {
+    const studio = deferred<ReturnType<typeof makeControllerProfile>>();
+    vi.mocked(invoke).mockImplementation((command: string, args?: unknown) => {
+      if (command === "load_controller_profile") {
+        const name = loadNameFromInvokeArgs(args);
+        if (name === "Studio") return studio.promise;
+      }
+      if (command === "load_vendor_profile") return Promise.resolve(null);
+      return Promise.resolve([]);
+    });
+    useControllerStore.setState({
+      activeProfileId: null,
+      controllers: [makeController()],
+      profiles: ["Broadcast", "Studio"],
+    });
+
+    useUiStore.getState().openRemapDialog();
+    render(<ControllerRemapDialog />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    fireEvent.click(screen.getByRole("button", { name: "Studio" }));
+    fireEvent.change(profileNameInput(), { target: { value: "My Edit" } });
+
+    await act(async () => {
+      studio.resolve(makeControllerProfile("Studio"));
+      await studio.promise;
+    });
+
+    expect(profileNameInput().value).toBe("My Edit");
+  });
+
+  it("late auto-hydrate after close and reopen does not clobber the reopened form", async () => {
+    const first = deferred<ReturnType<typeof makeControllerProfile>>();
+    const second = deferred<ReturnType<typeof makeControllerProfile>>();
+    let broadcastCalls = 0;
+    vi.mocked(invoke).mockImplementation((command: string, args?: unknown) => {
+      if (command === "load_controller_profile") {
+        const name = loadNameFromInvokeArgs(args);
+        if (name === "Broadcast") {
+          broadcastCalls += 1;
+          return broadcastCalls === 1 ? first.promise : second.promise;
+        }
+      }
+      if (command === "load_vendor_profile") return Promise.resolve(null);
+      return Promise.resolve([]);
+    });
+    useControllerStore.setState({
+      activeProfileId: "Broadcast",
+      controllers: [makeController()],
+      profiles: ["Broadcast", "Studio"],
+    });
+
+    useUiStore.getState().openRemapDialog();
+    const view = render(<ControllerRemapDialog />);
+
+    act(() => {
+      useUiStore.getState().closeRemapDialog();
+    });
+    view.rerender(<ControllerRemapDialog />);
+
+    act(() => {
+      useUiStore.getState().openRemapDialog();
+    });
+    view.rerender(<ControllerRemapDialog />);
+
+    await act(async () => {
+      second.resolve(makeControllerProfile("Broadcast"));
+      await second.promise;
+    });
+    expect(profileNameInput().value).toBe("Broadcast");
+
+    await act(async () => {
+      first.resolve(makeControllerProfile("Old"));
+      await first.promise;
+    });
+
+    expect(profileNameInput().value).toBe("Broadcast");
+  });
+
+  it("late auto-hydrate after unmount is ignored cleanly", async () => {
+    const d = deferred<ReturnType<typeof makeControllerProfile>>();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(invoke).mockImplementation((command: string, args?: unknown) => {
+      if (command === "load_controller_profile") {
+        const name = loadNameFromInvokeArgs(args);
+        if (name === "Broadcast") return d.promise;
+      }
+      if (command === "load_vendor_profile") return Promise.resolve(null);
+      return Promise.resolve([]);
+    });
+    useControllerStore.setState({
+      activeProfileId: "Broadcast",
+      controllers: [makeController()],
+      profiles: ["Broadcast", "Studio"],
+    });
+
+    useUiStore.getState().openRemapDialog();
+    const view = render(<ControllerRemapDialog />);
+    view.unmount();
+
+    await act(async () => {
+      d.resolve(makeControllerProfile("Broadcast"));
+      await d.promise;
+    });
+
+    const actWarnings = consoleError.mock.calls.filter((call) =>
+      call.some((arg) => String(arg).includes("not wrapped in act")),
+    );
+    expect(actWarnings).toHaveLength(0);
+    consoleError.mockRestore();
+  });
+
+  it("open with active profile hydrates the form when untouched", async () => {
+    const d = deferred<ReturnType<typeof makeControllerProfile>>();
+    vi.mocked(invoke).mockImplementation((command: string, args?: unknown) => {
+      if (command === "load_controller_profile") {
+        const name = loadNameFromInvokeArgs(args);
+        if (name === "Broadcast") return d.promise;
+      }
+      if (command === "load_vendor_profile") return Promise.resolve(null);
+      return Promise.resolve([]);
+    });
+    useControllerStore.setState({
+      activeProfileId: "Broadcast",
+      controllers: [makeController()],
+      profiles: ["Broadcast", "Studio"],
+    });
+
+    useUiStore.getState().openRemapDialog();
+    render(<ControllerRemapDialog />);
+
+    await act(async () => {
+      d.resolve(makeControllerProfile("Broadcast"));
+      await d.promise;
+    });
+
+    expect(profileNameInput().value).toBe("Broadcast");
+  });
+});

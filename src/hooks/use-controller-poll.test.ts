@@ -792,6 +792,129 @@ describe("useControllerPoll", () => {
     expect(state.vendorAxisRests).toEqual({ zoom: 0.4 });
   });
 
+  it("drops a list_controllers reply that resolves after controller-list-changed", async () => {
+    const replies: ReturnType<typeof defer<ControllerInfo[]>>[] = [];
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_controllers") {
+        const d = defer<ControllerInfo[]>();
+        replies.push(d);
+        return d.promise;
+      }
+      return Promise.resolve(undefined);
+    });
+
+    renderHook(() => useControllerPoll());
+    await flush();
+    await advance(LIST_REFRESH_MS);
+
+    expect(invoked("list_controllers")).toHaveLength(1);
+    expect(replies).toHaveLength(1);
+
+    await emit("controller-list-changed", [pad]);
+    await settle(replies[0].resolve, []);
+
+    expect(useControllerStore.getState().controllers).toEqual([pad]);
+  });
+
+  it("drops a list_controllers reply that resolves after controller-disconnected", async () => {
+    useControllerStore.setState({ controllers: [pad, otherPad] });
+    const replies: ReturnType<typeof defer<ControllerInfo[]>>[] = [];
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_controllers") {
+        const d = defer<ControllerInfo[]>();
+        replies.push(d);
+        return d.promise;
+      }
+      return Promise.resolve(undefined);
+    });
+
+    renderHook(() => useControllerPoll());
+    await flush();
+    await advance(LIST_REFRESH_MS);
+
+    expect(invoked("list_controllers")).toHaveLength(1);
+    expect(replies).toHaveLength(1);
+
+    await emit("controller-disconnected", pad);
+    await settle(replies[0].resolve, [pad, otherPad]);
+
+    expect(useControllerStore.getState().controllers).toEqual([otherPad]);
+  });
+
+  it("ignores an older list_controllers reply that resolves after a newer one", async () => {
+    const replies: ReturnType<typeof defer<ControllerInfo[]>>[] = [];
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_controllers") {
+        const d = defer<ControllerInfo[]>();
+        replies.push(d);
+        return d.promise;
+      }
+      return Promise.resolve(undefined);
+    });
+
+    renderHook(() => useControllerPoll());
+    await flush();
+    await advance(LIST_REFRESH_MS);
+
+    expect(replies).toHaveLength(1);
+
+    act(() => {
+      useUiStore.getState().setActiveNav("controller");
+    });
+    await flush();
+
+    expect(replies).toHaveLength(2);
+
+    await settle(replies[1].resolve, [pad, otherPad]);
+    await settle(replies[0].resolve, []);
+
+    expect(useControllerStore.getState().controllers).toEqual([pad, otherPad]);
+  });
+
+  it("ignores a list_controllers reply that resolves after unmount", async () => {
+    const replies: ReturnType<typeof defer<ControllerInfo[]>>[] = [];
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_controllers") {
+        const d = defer<ControllerInfo[]>();
+        replies.push(d);
+        return d.promise;
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const { unmount } = renderHook(() => useControllerPoll());
+    await flush();
+    await advance(LIST_REFRESH_MS);
+
+    expect(replies).toHaveLength(1);
+
+    unmount();
+    await settle(replies[0].resolve, [pad]);
+
+    expect(useControllerStore.getState().controllers).toEqual([]);
+  });
+
+  it("applies list_controllers when no list event arrived in flight", async () => {
+    const replies: ReturnType<typeof defer<ControllerInfo[]>>[] = [];
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_controllers") {
+        const d = defer<ControllerInfo[]>();
+        replies.push(d);
+        return d.promise;
+      }
+      return Promise.resolve(undefined);
+    });
+
+    renderHook(() => useControllerPoll());
+    await flush();
+    await advance(LIST_REFRESH_MS);
+
+    expect(replies).toHaveLength(1);
+    await settle(replies[0].resolve, [pad]);
+
+    expect(useControllerStore.getState().controllers).toEqual([pad]);
+  });
+
   it("leaves the controller list unchanged when list_controllers rejects", async () => {
     useControllerStore.setState({ controllers: [pad] });
     h.invoke.mockImplementation(async (cmd: string) => {
