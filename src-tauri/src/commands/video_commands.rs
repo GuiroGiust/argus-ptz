@@ -345,18 +345,17 @@ fn active_lease_keys(session: &VideoSession) -> Vec<String> {
 }
 
 /// Which request key a resolution/mode call belongs to. An explicit lease id wins when it
-/// is an active subscriber; otherwise (also when omitted) the sole active subscriber owns
-/// it, and with several subscribers it goes to the shared fallback key.
-fn target_request_key(active: &[String], lease_id: Option<&str>) -> String {
+/// is an active subscriber; a lease id that is not active (stale or departed) yields None
+/// so the request is ignored. When omitted, the sole active subscriber owns it, and with
+/// several subscribers it goes to the shared fallback key.
+fn target_request_key(active: &[String], lease_id: Option<&str>) -> Option<String> {
     if let Some(id) = lease_id {
-        if active.iter().any(|k| k == id) {
-            return id.to_string();
-        }
+        return active.iter().any(|k| k == id).then(|| id.to_string());
     }
-    match active {
-        [only] if lease_id.is_none() => only.clone(),
+    Some(match active {
+        [only] => only.clone(),
         _ => SHARED_REQUEST_KEY.to_string(),
-    }
+    })
 }
 
 /// Pure aggregation.
@@ -441,7 +440,9 @@ fn record_desired(
 ) {
     {
         let mut map = lease_requests().lock().unwrap_or_else(|e| e.into_inner());
-        let key = target_request_key(&active_lease_keys(session), lease_id);
+        let Some(key) = target_request_key(&active_lease_keys(session), lease_id) else {
+            return;
+        };
         requests_entry(&mut map, camera_id, session)
             .entry(key)
             .or_default()
@@ -458,7 +459,9 @@ fn record_mode(
 ) {
     {
         let mut map = lease_requests().lock().unwrap_or_else(|e| e.into_inner());
-        let key = target_request_key(&active_lease_keys(session), lease_id);
+        let Some(key) = target_request_key(&active_lease_keys(session), lease_id) else {
+            return;
+        };
         requests_entry(&mut map, camera_id, session)
             .entry(key)
             .or_default()
@@ -2857,6 +2860,32 @@ mod reconnect_lifecycle_tests {
         let (_b, _) = new.subscribe(silent_channel(), "main");
         apply_aggregate(cam, &mut new);
         assert_eq!(served(&rec), (None, false));
+        forget_camera_requests(cam);
+    }
+
+    #[test]
+    fn per_lease_departed_lease_id_is_ignored() {
+        let cam = "plq-departed";
+        let (mut session, rec) = recording_session();
+        let (a, _) = session.subscribe(silent_channel(), "main");
+        let (b, _) = session.subscribe(silent_channel(), "popout");
+        request(cam, &mut session, &a, (640, 360), CaptureMode::Thumbnail);
+        request(cam, &mut session, &b, (1280, 720), CaptureMode::Live);
+        assert_eq!(session.unsubscribe(&b), Some(1));
+        apply_aggregate(cam, &mut session);
+        // Late updates from the departed lease must not land on the shared key.
+        let bk = lease_key(&b);
+        record_desired(cam, &mut session, Some(&bk), 1920, 1080);
+        record_mode(cam, &mut session, Some(&bk), CaptureMode::Live);
+        assert_eq!(served(&rec).0, Some((640, 360)));
+        assert!(mode_is_thumbnail(&rec));
+        // Unknown lease id with several subscribers is ignored too.
+        let (c, _) = session.subscribe(silent_channel(), "popout");
+        record_desired(cam, &mut session, Some("vl-unknown"), 3840, 2160);
+        record_mode(cam, &mut session, Some("vl-unknown"), CaptureMode::Live);
+        assert_eq!(served(&rec).0, Some((640, 360)));
+        assert!(mode_is_thumbnail(&rec));
+        let _ = c;
         forget_camera_requests(cam);
     }
 }
