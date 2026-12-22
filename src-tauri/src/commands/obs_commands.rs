@@ -13,8 +13,11 @@ pub async fn get_obs_settings(state: State<'_, AppState>) -> CmdResult<ObsSettin
 
 #[tauri::command]
 pub async fn set_obs_settings(state: State<'_, AppState>, settings: ObsSettings) -> CmdResult<()> {
-    state.obs_service.set_settings(settings).await;
-    Ok(())
+    state
+        .obs_service
+        .set_settings(settings)
+        .await
+        .map_err(|e| AppErrorDto::from(crate::models::AppError::Internal(e)))
 }
 
 #[tauri::command]

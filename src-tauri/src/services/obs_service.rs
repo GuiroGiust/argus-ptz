@@ -71,8 +71,57 @@ impl Default for ObsService {
     }
 }
 
+/// Backup path for a corrupt settings file: <file>.corrupt-<unix_secs>,
+/// with a -<n> suffix when that name is taken (same scheme as hotkeys).
+fn corrupt_obs_backup_path(path: &Path) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let base = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(OBS_SETTINGS_FILE);
+    let mut candidate = parent.join(format!("{base}.corrupt-{secs}"));
+    let mut n = 1u32;
+    while candidate.exists() && n < 10_000 {
+        candidate = parent.join(format!("{base}.corrupt-{secs}-{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// Move a corrupt settings file aside so the next save cannot overwrite it.
+/// A failed rename leaves the file as-is; defaults are loaded either way.
+fn quarantine_corrupt_obs_settings(path: &Path) {
+    let backup = corrupt_obs_backup_path(path);
+    match std::fs::rename(path, &backup) {
+        Ok(()) => tracing::warn!(
+            path = %backup.display(),
+            "Quarantined corrupt ObsSettings.json; loading defaults"
+        ),
+        Err(e) => tracing::warn!(
+            path = %path.display(),
+            error = %e,
+            "Failed to quarantine corrupt ObsSettings.json; keeping file, loading defaults"
+        ),
+    }
+}
+
 fn load_obs_settings_file(path: &Path) -> Option<ObsSettings> {
-    let data = std::fs::read_to_string(path).ok()?;
+    let data = match std::fs::read_to_string(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "Failed to read OBS settings");
+            quarantine_corrupt_obs_settings(path);
+            return None;
+        }
+    };
     match serde_json::from_str::<ObsSettings>(&data) {
         Ok(s) => {
             tracing::info!(path = %path.display(), "Loaded OBS settings from disk");
@@ -80,6 +129,7 @@ fn load_obs_settings_file(path: &Path) -> Option<ObsSettings> {
         }
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "Failed to parse OBS settings");
+            quarantine_corrupt_obs_settings(path);
             None
         }
     }
@@ -90,7 +140,7 @@ fn save_obs_settings_file(path: &Path, settings: &ObsSettings) -> Result<(), Str
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    crate::models::hotkeys::write_atomic(path, &json).map_err(|e| e.to_string())
 }
 
 impl ObsService {
@@ -109,16 +159,19 @@ impl ObsService {
         self.settings.lock().await.clone()
     }
 
-    pub async fn set_settings(&self, settings: ObsSettings) {
+    /// Update in-memory settings, then persist. Memory keeps the new settings
+    /// even when the disk write fails; the error is returned so callers can show it.
+    pub async fn set_settings(&self, settings: ObsSettings) -> Result<(), String> {
         *self.settings.lock().await = settings.clone();
         let path = self.persist_path.lock().ok().and_then(|g| g.clone());
         if let Some(path) = path {
             if let Err(e) = save_obs_settings_file(&path, &settings) {
                 tracing::warn!(path = %path.display(), error = %e, "Failed to save OBS settings");
-            } else {
-                tracing::debug!(path = %path.display(), "OBS settings saved");
+                return Err(e);
             }
+            tracing::debug!(path = %path.display(), "OBS settings saved");
         }
+        Ok(())
     }
 
     /// Switch OBS scene for a camera if mapping exists and OBS is enabled.
@@ -675,7 +728,7 @@ mod tests {
         settings
             .scene_by_camera
             .insert("cam-b".into(), "Scene B".into());
-        svc.set_settings(settings).await;
+        let _ = svc.set_settings(settings).await;
 
         let svc_a = Arc::clone(&svc);
         let select_a =
@@ -728,7 +781,7 @@ mod tests {
         settings
             .scene_by_camera
             .insert("cam-a".into(), "Scene A".into());
-        svc.set_settings(settings).await;
+        let _ = svc.set_settings(settings).await;
 
         let started = Instant::now();
         let select = tokio::time::timeout(
@@ -779,7 +832,7 @@ mod tests {
         settings
             .scene_by_camera
             .insert("cam-a".into(), "Scene A".into());
-        svc.set_settings(settings).await;
+        let _ = svc.set_settings(settings).await;
         svc.on_camera_selected("cam-a", "Cam A")
             .await
             .expect("disabled select is ok");
@@ -787,7 +840,7 @@ mod tests {
         let mut settings = svc.get_settings().await;
         settings.enabled = true;
         settings.scene_by_camera.clear();
-        svc.set_settings(settings).await;
+        let _ = svc.set_settings(settings).await;
         svc.on_camera_selected("cam-a", "Cam A")
             .await
             .expect("unmapped select is ok");
@@ -797,5 +850,140 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(accepts.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    fn corrupt_backups(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("ObsSettings.json.corrupt-"))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn assert_default_settings(s: &ObsSettings) {
+        let d = ObsSettings::default_local();
+        assert_eq!(s.enabled, d.enabled);
+        assert_eq!(s.host, d.host);
+        assert_eq!(s.port, d.port);
+        assert_eq!(s.password, d.password);
+        assert!(s.scene_by_camera.is_empty());
+    }
+
+    #[tokio::test]
+    async fn corrupt_obs_settings_file_is_quarantined_and_defaults_loaded() {
+        let bad_inputs: [&[u8]; 2] = [b"{not json", &[0xff, 0xfe, 0x7b]];
+        for bad in bad_inputs {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(OBS_SETTINGS_FILE);
+            std::fs::write(&path, bad).expect("write corrupt");
+
+            let svc = ObsService::default();
+            svc.init_persist(dir.path().to_path_buf()).await;
+
+            assert_default_settings(&svc.get_settings().await);
+            assert!(!path.exists(), "corrupt file must be moved aside");
+            let backups = corrupt_backups(dir.path());
+            assert_eq!(backups.len(), 1, "expected one backup, got {backups:?}");
+            assert_eq!(std::fs::read(&backups[0]).expect("read backup"), bad);
+        }
+    }
+
+    #[tokio::test]
+    async fn after_quarantine_save_writes_fresh_file_and_backup_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(OBS_SETTINGS_FILE);
+        std::fs::write(&path, "{not json").expect("write corrupt");
+
+        let svc = ObsService::default();
+        svc.init_persist(dir.path().to_path_buf()).await;
+        let backups = corrupt_backups(dir.path());
+        assert_eq!(backups.len(), 1);
+
+        let mut settings = ObsSettings::default_local();
+        settings.enabled = true;
+        settings.host = "10.0.0.9".into();
+        svc.set_settings(settings)
+            .await
+            .expect("save after quarantine");
+
+        let fresh = load_obs_settings_file(&path).expect("fresh file loads");
+        assert!(fresh.enabled);
+        assert_eq!(fresh.host, "10.0.0.9");
+        assert!(backups[0].exists(), "backup must be kept");
+        assert_eq!(
+            std::fs::read_to_string(&backups[0]).expect("read backup"),
+            "{not json"
+        );
+        assert_eq!(corrupt_backups(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn obs_settings_save_is_atomic_and_leaves_no_tmp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(OBS_SETTINGS_FILE);
+        let mut first = ObsSettings::default_local();
+        first.host = "10.0.0.1".into();
+        save_obs_settings_file(&path, &first).expect("first save");
+        let mut second = ObsSettings::default_local();
+        second.enabled = true;
+        second.host = "10.0.0.2".into();
+        save_obs_settings_file(&path, &second).expect("second save");
+
+        let expected = serde_json::to_string_pretty(&second).expect("serialize");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), expected);
+        assert!(!path.with_extension("json.tmp").exists(), "tmp left behind");
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![OBS_SETTINGS_FILE.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn failed_obs_settings_save_returns_err_and_keeps_memory_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A regular file where the data dir should be: create_dir_all fails.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").expect("write blocker");
+
+        let svc = ObsService::default();
+        svc.init_persist(blocker.clone()).await;
+        let mut settings = ObsSettings::default_local();
+        settings.enabled = true;
+        settings.host = "10.0.0.7".into();
+
+        let result = svc.set_settings(settings).await;
+        assert!(result.is_err(), "save under a file must fail");
+        let kept = svc.get_settings().await;
+        assert!(
+            kept.enabled,
+            "in-memory settings must be kept on save failure"
+        );
+        assert_eq!(kept.host, "10.0.0.7");
+    }
+
+    #[tokio::test]
+    async fn valid_obs_settings_file_is_not_quarantined() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(OBS_SETTINGS_FILE);
+        let mut settings = ObsSettings::default_local();
+        settings.enabled = true;
+        settings.host = "10.0.0.2".into();
+        save_obs_settings_file(&path, &settings).expect("save");
+
+        let svc = ObsService::default();
+        svc.init_persist(dir.path().to_path_buf()).await;
+
+        let loaded = svc.get_settings().await;
+        assert!(loaded.enabled);
+        assert_eq!(loaded.host, "10.0.0.2");
+        assert!(path.exists());
+        assert!(corrupt_backups(dir.path()).is_empty());
     }
 }
