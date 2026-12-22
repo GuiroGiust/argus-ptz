@@ -621,17 +621,14 @@ describe("CameraFeed per-lease capture mode", () => {
   const modeCalls = () =>
     h.invoke.mock.calls.filter(([cmd]) => cmd === "set_camera_capture_mode");
 
-  it("sends the capture mode without a lease before start_video resolves, then with the lease", async () => {
+  it("sends no capture mode before start_video resolves, then sends it with the lease", async () => {
     const start = deferred<string>();
     h.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) =>
       cmd === "start_video" ? start.promise : h.defaultInvoke(cmd, args),
     );
 
     const view = await render({ cameraId: "cam", status: "Streaming" });
-    expect(modeCalls().length).toBeGreaterThan(0);
-    for (const [, args] of modeCalls()) {
-      expect(args).toEqual({ cameraId: "cam", mode: "Live" });
-    }
+    expect(modeCalls()).toHaveLength(0);
 
     await act(async () => {
       start.resolve("vl-42");
@@ -746,6 +743,53 @@ describe("CameraFeed video identity restart", () => {
 
     expect(startCalls("cam-ident")).toHaveLength(1);
     expect(stopCalls("cam-ident")).toHaveLength(0);
+    await view.unmount();
+  });
+});
+
+describe("CameraFeed video identity appears after mount", () => {
+  afterEach(() => {
+    useCameraStore.setState({ cameras: [] });
+  });
+
+  it("does not restart when the camera first shows up in the store", async () => {
+    useCameraStore.setState({ cameras: [] });
+    const view = await render({ cameraId: "cam-ident", status: "Streaming" });
+    expect(startCalls("cam-ident")).toHaveLength(1);
+
+    const loaded: CameraSource = {
+      id: "cam-ident",
+      source_name: "Studio",
+      video: { protocol: "Ndi", source_name: "NDI-A", url: "" },
+      control: {
+        protocol: "ViscaUdp",
+        ip_address: "10.0.0.8",
+        port: 1259,
+        serial_port: "",
+        default_pan_tilt_speed: 10,
+        default_zoom_speed: 5,
+      },
+      uvc: { device_index: 0, device_name: "Cam A", width: 1920, height: 1080, frame_rate: 30 },
+      presets: [],
+      preset_offset: [0, 0, 0],
+      status: "Streaming",
+      is_active: true,
+    };
+    await act(async () => {
+      useCameraStore.setState({ cameras: [loaded] });
+    });
+    await flush();
+    expect(startCalls("cam-ident")).toHaveLength(1);
+    expect(stopCalls("cam-ident")).toHaveLength(0);
+
+    await act(async () => {
+      useCameraStore.setState({
+        cameras: [{ ...loaded, video: { protocol: "Ndi", source_name: "NDI-B", url: "" } }],
+      });
+    });
+    await flush();
+    expect(stopCalls("cam-ident")).toHaveLength(1);
+    expect(startCalls("cam-ident")).toHaveLength(2);
     await view.unmount();
   });
 });

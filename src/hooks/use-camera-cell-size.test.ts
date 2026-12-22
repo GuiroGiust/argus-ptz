@@ -227,27 +227,32 @@ describe("useCameraCellSize per-lease requests", () => {
     expect(h.invoke).toHaveBeenCalledWith("set_camera_desired_resolution", desired("vl-3"));
   });
 
-  it("omits leaseId while no lease is active", () => {
+  it("holds the request without invoking while the lease is explicitly null", () => {
     renderCell({ multiTile: true, leaseId: null });
+
+    expect(h.invoke).not.toHaveBeenCalled();
+  });
+
+  it("still sends without leaseId when the caller does not pass leaseId", () => {
+    renderCell({ multiTile: true });
 
     expect(h.invoke).toHaveBeenCalledWith("set_camera_desired_resolution", desired());
   });
 
   it("re-sends the last desired resolution when the lease becomes active and when it changes", () => {
     const { rerender } = renderCell({ multiTile: true, leaseId: null });
-    expect(h.invoke).toHaveBeenCalledTimes(1);
-    expect(h.invoke).toHaveBeenLastCalledWith("set_camera_desired_resolution", desired());
+    expect(h.invoke).not.toHaveBeenCalled();
 
     rerender({ multiTile: true, leaseId: "vl-5" });
-    expect(h.invoke).toHaveBeenCalledTimes(2);
+    expect(h.invoke).toHaveBeenCalledTimes(1);
     expect(h.invoke).toHaveBeenLastCalledWith("set_camera_desired_resolution", desired("vl-5"));
 
     rerender({ multiTile: true, leaseId: "vl-6" });
-    expect(h.invoke).toHaveBeenCalledTimes(3);
+    expect(h.invoke).toHaveBeenCalledTimes(2);
     expect(h.invoke).toHaveBeenLastCalledWith("set_camera_desired_resolution", desired("vl-6"));
 
     rerender({ multiTile: true, leaseId: "vl-6" });
-    expect(h.invoke).toHaveBeenCalledTimes(3);
+    expect(h.invoke).toHaveBeenCalledTimes(2);
   });
 
   it("re-sends a debounced single-tile resize with the lease once it is active", () => {
@@ -257,15 +262,10 @@ describe("useCameraCellSize per-lease requests", () => {
       observer.emit(el, 700, 500);
     });
     advance(300);
-    expect(h.invoke).toHaveBeenCalledTimes(1);
-    expect(h.invoke).toHaveBeenLastCalledWith("set_camera_desired_resolution", {
-      cameraId: "cam-1",
-      width: 640,
-      height: 480,
-    });
+    expect(h.invoke).not.toHaveBeenCalled();
 
     rerender({ leaseId: "vl-9" });
-    expect(h.invoke).toHaveBeenCalledTimes(2);
+    expect(h.invoke).toHaveBeenCalledTimes(1);
     expect(h.invoke).toHaveBeenLastCalledWith("set_camera_desired_resolution", {
       cameraId: "cam-1",
       width: 640,
@@ -289,5 +289,21 @@ describe("useCameraCellSize per-lease requests", () => {
       height: 480,
       leaseId: "vl-2",
     });
+  });
+});
+
+describe("useCameraCellSize stale request cleanup", () => {
+  it("does not re-send the stale multi-tile cap after multiTile turns off before the lease arrives", () => {
+    const { rerender } = renderCell({ multiTile: true, leaseId: null });
+    expect(h.invoke).not.toHaveBeenCalled();
+
+    rerender({ multiTile: false, leaseId: null });
+    rerender({ multiTile: false, leaseId: "vl-7" });
+
+    expect(h.invoke).not.toHaveBeenCalledWith(
+      "set_camera_desired_resolution",
+      expect.objectContaining({ width: 640, height: 360 }),
+    );
+    expect(h.invoke).not.toHaveBeenCalled();
   });
 });

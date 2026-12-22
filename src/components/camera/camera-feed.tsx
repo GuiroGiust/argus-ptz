@@ -113,6 +113,18 @@ export function CameraFeed({
   const videoIdentity = useCameraStore((s) =>
     videoIdentityKey(s.cameras.find((c) => c.id === cameraId)),
   );
+  // Bumped only when one known video identity is replaced by a different known one.
+  // "" means the camera is not in the store yet (e.g. pop-out before cameras load).
+  const [identityEpoch, setIdentityEpoch] = useState(0);
+  const prevIdentityRef = useRef({ cameraId, key: videoIdentity });
+  useEffect(() => {
+    const prev = prevIdentityRef.current;
+    prevIdentityRef.current = { cameraId, key: videoIdentity };
+    if (prev.cameraId !== cameraId) return;
+    if (prev.key !== "" && videoIdentity !== "" && prev.key !== videoIdentity) {
+      setIdentityEpoch((n) => n + 1);
+    }
+  }, [cameraId, videoIdentity]);
 
   useCameraCellSize(containerRef, {
     cameraId,
@@ -295,7 +307,7 @@ export function CameraFeed({
       // Ended (video-error): backend already dropped it. Rejected start: no lease, no stop.
       if (!session.ended && lease !== null) releaseLease(cameraId, lease);
     };
-  }, [cameraId, sessionEpoch, syncCanvasSize, clearCanvas, videoIdentity]);
+  }, [cameraId, sessionEpoch, syncCanvasSize, clearCanvas, identityEpoch]);
 
   // ── Recovery: restart the session once when the backend reports Error -> Connected ──
   useEffect(() => {
@@ -324,11 +336,11 @@ export function CameraFeed({
 
   // ── Mode only: Live ↔ Thumbnail without tearing down the session ──
   useEffect(() => {
-    if (!cameraId) return;
+    // Wait for this viewer's lease so the mode is recorded for it, not the shared fallback.
+    if (!cameraId || !leaseId) return;
     // multiTile stays Live (full rate); only PiP sidebar / idle thumbs use Thumbnail.
     const mode = lowResPreview && !multiTile ? "Thumbnail" : "Live";
-    const args = leaseId ? { cameraId, mode, leaseId } : { cameraId, mode };
-    invoke("set_camera_capture_mode", args).catch(() => {});
+    invoke("set_camera_capture_mode", { cameraId, mode, leaseId }).catch(() => {});
   }, [cameraId, lowResPreview, multiTile, leaseId]);
 
   const showGreen = health === "live" && status !== "Error";

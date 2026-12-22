@@ -81,7 +81,7 @@ export function useCameraCellSize(
     enabled = true,
     lowResPreview = false,
     multiTile = false,
-    leaseId = null,
+    leaseId,
   }: UseCameraCellSizeOptions,
 ) {
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -94,7 +94,10 @@ export function useCameraCellSize(
 
   const send = (w: number, h: number) => {
     const lease = leaseIdRef.current;
-    lastSentRef.current = { cameraId, w, h, lease };
+    lastSentRef.current = { cameraId, w, h, lease: lease ?? null };
+    // Explicit null: this viewer is still waiting for start_video. Hold the request
+    // and let the lease effect send it once the lease is active.
+    if (lease === null) return;
     const args = lease
       ? { cameraId, width: w, height: h, leaseId: lease }
       : { cameraId, width: w, height: h };
@@ -133,6 +136,7 @@ export function useCameraCellSize(
     return () => {
       observer.disconnect();
       if (debounceRef.current !== undefined) clearTimeout(debounceRef.current);
+      lastSentRef.current = null;
     };
   }, [cameraId, isActive, enabled, lowResPreview, multiTile, elementRef]);
 
