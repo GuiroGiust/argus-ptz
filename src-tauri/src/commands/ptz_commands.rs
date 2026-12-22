@@ -1,7 +1,9 @@
 use tauri::{Emitter, State};
 use uuid::Uuid;
 
-use crate::models::{AppError, AppErrorDto, CameraProtocol, CameraSource, PtzPose};
+use crate::models::{
+    AppError, AppErrorDto, CameraConnectionStatus, CameraProtocol, CameraSource, PtzPose,
+};
 use crate::services::CameraManager;
 use crate::state::{AppState, ManualPtzOverride};
 
@@ -390,8 +392,10 @@ fn import_cameras_json(mgr: &mut CameraManager, json: &str) -> CmdResult<usize> 
         .map_err(|e| AppErrorDto::from(AppError::Internal(format!("Failed to parse: {e}"))))?;
 
     let mut added_count = 0;
-    for source in sources {
+    for mut source in sources {
         let id = source.id;
+        source.is_active = false;
+        source.status = CameraConnectionStatus::Disconnected;
         match mgr.add_camera(source) {
             Ok(()) => added_count += 1,
             Err(err) => {
@@ -525,5 +529,100 @@ mod tests {
             );
             assert_eq!(mgr.camera_count(), 1);
         }
+    }
+
+    #[test]
+    fn import_clears_is_active_on_imported_cameras() {
+        let (mut mgr, _dir) = create_manager();
+        let mut imported = create_test_source("Imported");
+        imported.is_active = true;
+        let id = imported.id;
+
+        assert_eq!(
+            import_cameras_json(&mut mgr, &to_json(&[imported])).unwrap(),
+            1
+        );
+        assert!(!mgr.get_camera(&id).unwrap().is_active);
+    }
+
+    #[test]
+    fn import_resets_imported_status_to_disconnected() {
+        let (mut mgr, _dir) = create_manager();
+        let mut streaming = create_test_source("Streaming");
+        streaming.status = CameraConnectionStatus::Streaming;
+        let mut connected = create_test_source("Connected");
+        connected.status = CameraConnectionStatus::Connected;
+        let (s_id, c_id) = (streaming.id, connected.id);
+
+        assert_eq!(
+            import_cameras_json(&mut mgr, &to_json(&[streaming, connected])).unwrap(),
+            2
+        );
+        assert!(matches!(
+            mgr.get_camera(&s_id).unwrap().status,
+            CameraConnectionStatus::Disconnected
+        ));
+        assert!(matches!(
+            mgr.get_camera(&c_id).unwrap().status,
+            CameraConnectionStatus::Disconnected
+        ));
+    }
+
+    #[test]
+    fn import_does_not_change_the_active_camera() {
+        let (mut mgr, _dir) = create_manager();
+        let active = create_test_source("Active");
+        let a_id = active.id;
+        mgr.add_camera(active).unwrap();
+        mgr.set_active_camera(a_id).unwrap();
+
+        let mut imported = create_test_source("Imported");
+        imported.is_active = true;
+        imported.status = CameraConnectionStatus::Streaming;
+        let b_id = imported.id;
+
+        assert_eq!(
+            import_cameras_json(&mut mgr, &to_json(&[imported])).unwrap(),
+            1
+        );
+        assert_eq!(mgr.get_active_camera_id(), Some(a_id));
+        assert!(mgr.get_camera(&a_id).unwrap().is_active);
+        assert!(!mgr.get_camera(&b_id).unwrap().is_active);
+        assert!(matches!(
+            mgr.get_camera(&b_id).unwrap().status,
+            CameraConnectionStatus::Disconnected
+        ));
+    }
+
+    #[test]
+    fn import_keeps_presets_and_offset() {
+        let (mut mgr, _dir) = create_manager();
+        let mut imported = create_test_source("Imported");
+        imported.is_active = true;
+        imported.presets = vec![crate::models::CameraPreset {
+            id: Uuid::new_v4(),
+            number: 1,
+            name: "P1".to_string(),
+            pan: 1.0,
+            tilt: 2.0,
+            zoom: 3.0,
+            focus: 4.0,
+        }];
+        imported.preset_offset = (1.5, -2.0, 0.5);
+        let id = imported.id;
+        let expected_presets = serde_json::to_value(&imported.presets).unwrap();
+
+        assert_eq!(
+            import_cameras_json(&mut mgr, &to_json(&[imported])).unwrap(),
+            1
+        );
+        let stored = mgr.get_camera(&id).unwrap();
+        assert_eq!(stored.id, id);
+        assert_eq!(stored.source_name, "Imported");
+        assert_eq!(
+            serde_json::to_value(&stored.presets).unwrap(),
+            expected_presets
+        );
+        assert_eq!(stored.preset_offset, (1.5, -2.0, 0.5));
     }
 }
