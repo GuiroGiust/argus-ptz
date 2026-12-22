@@ -446,3 +446,105 @@ describe("PresetGrid add preset name", () => {
     expect(input.value).toBe("");
   });
 });
+
+describe("PresetGrid camera switch", () => {
+  function switchTo(id: string | null) {
+    if (id && !cameraState.cameras.some((camera) => camera.id === id)) {
+      cameraState.cameras = [
+        ...cameraState.cameras,
+        {
+          id,
+          presets: [preset({ id: `${id}-p1` })],
+          preset_offset: [0, 0, 0],
+          control: { protocol: "Uvc" },
+        },
+      ];
+    }
+    cameraState.activeCameraId = id;
+    act(() => {
+      probe.emit();
+    });
+  }
+
+  async function failDelete() {
+    tauri.deletePreset.mockRejectedValueOnce({
+      code: "Internal",
+      message: "preset delete failed",
+      detail: null,
+    });
+    fireEvent.click(screen.getByTitle("Delete preset"));
+    await settle();
+  }
+
+  it("switching the active camera clears the preset error", async () => {
+    seedPresets(preset());
+    render(<PresetGrid />);
+    await failDelete();
+    expect(screen.getByText("preset delete failed")).toBeTruthy();
+
+    switchTo("cam-2");
+
+    expect(screen.queryByText("preset delete failed")).toBeNull();
+  });
+
+  it("switching the active camera clears the typed preset name", () => {
+    seedPresets(preset());
+    render(<PresetGrid />);
+    const input = screen.getByLabelText<HTMLInputElement>("New preset name");
+    fireEvent.change(input, { target: { value: "Door" } });
+    expect(input.value).toBe("Door");
+
+    switchTo("cam-2");
+
+    expect(screen.getByLabelText<HTMLInputElement>("New preset name").value).toBe("");
+  });
+
+  it("a failed delete that resolves after a camera switch does not show its error on the new camera", async () => {
+    seedPresets(preset());
+    let rejectDelete!: (reason: unknown) => void;
+    tauri.deletePreset.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectDelete = reject;
+        }),
+    );
+    render(<PresetGrid />);
+    fireEvent.click(screen.getByTitle("Delete preset"));
+
+    switchTo("cam-2");
+
+    await act(async () => {
+      rejectDelete({ code: "Internal", message: "preset delete failed", detail: null });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(tauri.deletePreset).toHaveBeenCalledWith("cam-1", 1);
+    expect(screen.queryByText("preset delete failed")).toBeNull();
+  });
+
+  it("re-render with the same active camera keeps the typed name", () => {
+    seedPresets(preset());
+    render(<PresetGrid />);
+    const input = screen.getByLabelText<HTMLInputElement>("New preset name");
+    fireEvent.change(input, { target: { value: "Door" } });
+
+    act(() => {
+      probe.emit();
+    });
+
+    expect(screen.getByLabelText<HTMLInputElement>("New preset name").value).toBe("Door");
+  });
+
+  it("switching away and back through no selection still clears the error", async () => {
+    seedPresets(preset());
+    render(<PresetGrid />);
+    await failDelete();
+    expect(screen.getByText("preset delete failed")).toBeTruthy();
+
+    switchTo(null);
+    switchTo("cam-2");
+
+    expect(screen.queryByText("preset delete failed")).toBeNull();
+  });
+});
