@@ -114,6 +114,11 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
   const [mouseZoom, setMouseZoom] = useState(0);
   const [mouseActive, setMouseActive] = useState(false);
   const [ptzError, setPtzError] = useState<string | null>(null);
+
+  // The panel stays mounted across camera switches; drop the previous camera's error.
+  useEffect(() => {
+    setPtzError(null);
+  }, [activeCameraId]);
   const [livePose, setLivePose] = useState<LivePose | null>(null);
   const livePoseRef = useRef<LivePose | null>(null);
   const splitRowRef = useRef<HTMLDivElement>(null);
@@ -194,7 +199,9 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
       if (!canPtz) return;
       setPtzError(null);
       mouseAxesRef.current = { pan: p, tilt: t, zoom: z };
+      const startedOn = useCameraStore.getState().activeCameraId;
       void setManualPtzAxes(p, t, z).catch((err) => {
+        if (useCameraStore.getState().activeCameraId !== startedOn) return;
         setPtzError(getErrorMessage(err));
       });
     },
@@ -223,7 +230,9 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
     // stale axes armed; the head stop is only valid while this camera can PTZ.
     void clearManualPtzAxes().catch(() => {});
     if (!canPtz) return;
+    const startedOn = useCameraStore.getState().activeCameraId;
     void sendPtzStop().catch((err) => {
+      if (useCameraStore.getState().activeCameraId !== startedOn) return;
       setPtzError(getErrorMessage(err));
     });
   }, [canPtz, clearManualPtzAxes, sendPtzStop, getErrorMessage]);
@@ -233,7 +242,9 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
     (action: string) => {
       if (!canPtz) return;
       setPtzError(null);
+      const startedOn = useCameraStore.getState().activeCameraId;
       void dispatchButtonAction(action).catch((err) => {
+        if (useCameraStore.getState().activeCameraId !== startedOn) return;
         setPtzError(getErrorMessage(err));
       });
     },

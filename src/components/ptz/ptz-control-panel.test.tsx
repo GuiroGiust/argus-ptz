@@ -500,3 +500,65 @@ describe("PtzControlPanel", () => {
     }
   });
 });
+
+describe("PtzControlPanel camera switch", () => {
+  function switchTo(id: string) {
+    act(() => {
+      const cameras = useCameraStore.getState().cameras;
+      useCameraStore.setState({
+        cameras: [...cameras, { ...camera("ViscaUdp"), id, source_name: "Stage B" }],
+        activeCameraId: id,
+      });
+    });
+  }
+
+  it("switching the active camera clears the ptz error", async () => {
+    const svg = await renderLive();
+    tauri.setManualPtzAxes.mockRejectedValueOnce({ code: "Internal" });
+
+    dragStick(svg, "down", 0.4, 0.2);
+    await settle(0);
+    expect(screen.getByTitle("Unknown error")).toBeTruthy();
+
+    switchTo("cam-2");
+    await settle(0);
+
+    expect(screen.queryByTitle("Unknown error")).toBeNull();
+  });
+
+  it("a move rejection that lands after a camera switch is not shown on the new camera", async () => {
+    const svg = await renderLive();
+    let rejectMove!: (reason: unknown) => void;
+    tauri.setManualPtzAxes.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectMove = reject;
+        }),
+    );
+
+    dragStick(svg, "down", 0.4, 0.2);
+    expect(tauri.setManualPtzAxes).toHaveBeenCalledTimes(1);
+
+    switchTo("cam-2");
+    await settle(0);
+
+    await act(async () => {
+      rejectMove({ code: "Internal" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await settle(0);
+
+    expect(screen.queryByTitle("Unknown error")).toBeNull();
+  });
+
+  it("a move rejection on the same camera still shows", async () => {
+    const svg = await renderLive();
+    tauri.setManualPtzAxes.mockRejectedValueOnce({ code: "Internal" });
+
+    dragStick(svg, "down", 0.4, 0.2);
+    await settle(0);
+
+    expect(screen.getByTitle("Unknown error").textContent).toBe("Unknown error");
+  });
+});
