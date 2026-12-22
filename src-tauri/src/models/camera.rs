@@ -53,6 +53,8 @@ pub struct CameraSource {
     pub uvc: UvcSettings,
     pub presets: Vec<CameraPreset>,
     pub preset_offset: (f64, f64, f64),
+    /// Runtime-only: never restored from disk, import, or IPC payloads.
+    #[serde(skip_deserializing)]
     pub status: CameraConnectionStatus,
     pub is_active: bool,
     /// Last-set UVC image props by prop id. Absent in older saved files.
@@ -672,12 +674,37 @@ mod serde_compat {
             uvc_image: None,
         };
         let value = serde_json::to_value(&source).expect("serialize CameraSource");
-        let back: CameraSource =
+        let mut back: CameraSource =
             serde_json::from_value(value.clone()).expect("deserialize CameraSource");
+        // status is runtime-only and is not deserialized.
+        assert!(matches!(back.status, CameraConnectionStatus::Disconnected));
+        back.status = source.status.clone();
         assert_eq!(
             serde_json::to_value(&back).expect("re-serialize CameraSource"),
             value
         );
+    }
+
+    #[test]
+    fn camera_source_status_is_not_deserialized_but_is_serialized() {
+        let source = CameraSource {
+            status: CameraConnectionStatus::Streaming,
+            is_active: true,
+            ..Default::default()
+        };
+        let mut value = serde_json::to_value(&source).expect("serialize CameraSource");
+        assert_eq!(value["status"], "Streaming");
+
+        for status in ["Streaming", "Connected"] {
+            value["status"] = status.into();
+            let back: CameraSource =
+                serde_json::from_value(value.clone()).expect("deserialize CameraSource");
+            assert!(matches!(back.status, CameraConnectionStatus::Disconnected));
+            assert!(
+                back.is_active,
+                "is_active is persisted and still deserialized"
+            );
+        }
     }
 
     fn control_with(protocol: CameraProtocol, name: &str, index: u32) -> ControlConnectionSettings {
