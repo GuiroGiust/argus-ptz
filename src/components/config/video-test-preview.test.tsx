@@ -257,7 +257,8 @@ describe("VideoTestPreview lifecycle", () => {
     const view = await renderPreview();
     await view.rerender(false);
     await view.rerender(true);
-    expect(starts).toBe(2);
+    // Serialized: B waits for A's start+stop to settle.
+    expect(starts).toBe(1);
     const stopsBefore = stopCalls().length;
 
     await act(async () => {
@@ -265,9 +266,87 @@ describe("VideoTestPreview lifecycle", () => {
     });
     await flush();
 
-    expect(stopCalls().length).toBe(stopsBefore);
+    expect(starts).toBe(2);
+    expect(stopCalls().length).toBeGreaterThanOrEqual(stopsBefore + 1);
+    const stopAfterRestart = stopCalls().length;
 
     await view.unmount();
-    expect(stopCalls()).toHaveLength(stopsBefore + 1);
+    expect(stopCalls().length).toBe(stopAfterRestart + 1);
+  });
+
+  it("serializes a restart while start A is pending", async () => {
+    const first = deferred<void>();
+    let starts = 0;
+    h.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_video_preview") {
+        starts += 1;
+        return starts === 1 ? first.promise : undefined;
+      }
+      return undefined;
+    });
+
+    const stopA = deferred<void>();
+    h.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_video_preview") {
+        starts += 1;
+        return starts === 1 ? first.promise : undefined;
+      }
+      if (cmd === "stop_video_preview") return stopA.promise;
+      return undefined;
+    });
+
+    const view = await renderPreview();
+    await view.rerender(false);
+    await view.rerender(true);
+
+    expect(starts).toBe(1);
+
+    await act(async () => {
+      first.resolve();
+    });
+    await flush();
+
+    // A's stop is still pending: B must not start yet.
+    expect(stopCalls()).toHaveLength(1);
+    expect(starts).toBe(1);
+
+    await act(async () => {
+      stopA.resolve();
+    });
+    await flush();
+    expect(starts).toBe(2);
+    const cmds = h.invoke.mock.calls.map(([cmd]) => cmd);
+    expect(cmds.indexOf("stop_video_preview")).toBeLessThan(
+      cmds.lastIndexOf("start_video_preview"),
+    );
+
+    await view.unmount();
+    expect(stopCalls().length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("does not start B when B unmounts while waiting for A", async () => {
+    const first = deferred<void>();
+    let starts = 0;
+    h.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_video_preview") {
+        starts += 1;
+        return starts === 1 ? first.promise : undefined;
+      }
+      return undefined;
+    });
+
+    const view = await renderPreview();
+    await view.rerender(false);
+    await view.rerender(true);
+    await view.rerender(false); // cancel B while it waits for A
+    expect(starts).toBe(1);
+
+    await act(async () => {
+      first.resolve();
+    });
+    await flush();
+
+    expect(starts).toBe(1);
+    expect(stopCalls().length).toBeGreaterThanOrEqual(1);
   });
 });

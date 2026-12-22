@@ -12,9 +12,9 @@ const PREVIEW_W = 320;
 const PREVIEW_H = 180;
 const PREVIEW_FPS = 10;
 
-// Identifies the latest preview effect run so a late start resolution cannot
-// stop a newer run's backend session.
-let previewRun = 0;
+// Serializes preview start/stop across effect runs so a late start from an
+// older run cannot overlap a newer run's backend session.
+let previewQueue: Promise<void> = Promise.resolve();
 
 interface VideoTestPreviewProps {
   deviceIndex: number;
@@ -100,18 +100,30 @@ export function VideoTestPreview({
   useEffect(() => {
     if (!active) return;
 
-    const run = ++previewRun;
     let cancelled = false;
-    let startSettled = false;
     let startOk = false;
+    let turnReleased = false;
     firstFrameRef.current = false;
     let decodeGen = 0;
     let jpegDecodeBusy = false;
     const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
     onStatusRef.current?.("Opening device…", "info");
 
-    function stopPreview() {
-      api.stopVideoPreview().catch((err) => {
+    let releaseTurn!: () => void;
+    const turnDone = new Promise<void>((res) => {
+      releaseTurn = res;
+    });
+    const previousTurn = previewQueue;
+    previewQueue = previousTurn.catch(() => {}).then(() => turnDone);
+
+    function finishTurn() {
+      if (turnReleased) return;
+      turnReleased = true;
+      releaseTurn();
+    }
+
+    function stopPreview(): Promise<void> {
+      return api.stopVideoPreview().catch((err) => {
         console.error(
           "[VideoTestPreview] stop failed",
           getErrorMessage(err),
@@ -177,38 +189,46 @@ export function VideoTestPreview({
       }
     };
 
-    api
-      .startVideoPreview(
-        deviceIndex,
-        PREVIEW_W,
-        PREVIEW_H,
-        PREVIEW_FPS,
-        channel,
-        deviceName,
-      )
-      .then(() => {
-        startSettled = true;
-        startOk = true;
-        if (cancelled) {
-          if (run === previewRun) stopPreview();
-          return;
-        }
-        if (!firstFrameRef.current) {
-          onStatusRef.current?.("Waiting for frames…", "info");
-        }
-      })
-      .catch((err) => {
-        startSettled = true;
-        if (cancelled) return;
-        const msg = getErrorMessage(err);
-        console.error("[VideoTestPreview]", err);
-        onStatusRef.current?.(
-          msg.includes("in use") || msg.includes("busy")
-            ? `Device busy — stop grid feed or free the camera. (${msg})`
-            : `Preview failed: ${msg}`,
-          "err",
-        );
-      });
+    void previousTurn.catch(() => {}).then(() => {
+      if (cancelled) {
+        finishTurn();
+        return;
+      }
+      return api
+        .startVideoPreview(
+          deviceIndex,
+          PREVIEW_W,
+          PREVIEW_H,
+          PREVIEW_FPS,
+          channel,
+          deviceName,
+        )
+        .then(() => {
+          startOk = true;
+          if (cancelled) {
+            void stopPreview().finally(finishTurn);
+            return;
+          }
+          if (!firstFrameRef.current) {
+            onStatusRef.current?.("Waiting for frames…", "info");
+          }
+        })
+        .catch((err) => {
+          if (cancelled) {
+            finishTurn();
+            return;
+          }
+          const msg = getErrorMessage(err);
+          console.error("[VideoTestPreview]", err);
+          onStatusRef.current?.(
+            msg.includes("in use") || msg.includes("busy")
+              ? `Device busy — stop grid feed or free the camera. (${msg})`
+              : `Preview failed: ${msg}`,
+            "err",
+          );
+          finishTurn();
+        });
+    });
 
     return () => {
       cancelled = true;
@@ -218,9 +238,11 @@ export function VideoTestPreview({
         prevBitmapRef.current.close();
         prevBitmapRef.current = null;
       }
-      // If start is still pending, .then above stops it once it resolves;
-      // a rejected start has nothing to stop.
-      if (startSettled && startOk) stopPreview();
+      // Waiting/in-flight runs release themselves; a successful live start
+      // releases only after its stop settles.
+      if (startOk) {
+        void stopPreview().finally(finishTurn);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- api methods are stable invoke wrappers
   }, [active, deviceIndex, deviceName]);
