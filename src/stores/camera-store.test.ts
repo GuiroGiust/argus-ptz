@@ -479,6 +479,33 @@ describe("camera store", () => {
     expect(useCameraStore.getState().error).not.toBe("[object Object]");
   });
 
+  it("removeCamera returns false and keeps the camera when remove_camera rejects", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1" })],
+      activeCameraId: "cam-1",
+    });
+    h.invoke.mockRejectedValue(dto);
+
+    const removed = await useCameraStore.getState().removeCamera("cam-1");
+
+    expect(removed).toBe(false);
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-1"]);
+    expect(useCameraStore.getState().error).toBe(dto.message);
+  });
+
+  it("removeCamera returns true on success", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", is_active: true }), camera({ id: "cam-2" })],
+      activeCameraId: "cam-1",
+    });
+    h.invoke.mockResolvedValue(undefined);
+
+    const removed = await useCameraStore.getState().removeCamera("cam-1");
+
+    expect(removed).toBe(true);
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-2"]);
+  });
+
   it("removeCamera drops the camera and clears it as active", async () => {
     useCameraStore.setState({
       cameras: [camera({ id: "cam-1", is_active: true }), camera({ id: "cam-2" })],

@@ -55,7 +55,11 @@ const cameraBag = vi.hoisted(() => {
         notify();
       }
     }),
-    removeCamera: vi.fn(async (_id: string) => {}),
+    removeCamera: vi.fn(async (id: string): Promise<boolean> => {
+      state.cameras = state.cameras.filter((camera) => camera.id !== id);
+      notify();
+      return true;
+    }),
     clearActiveCamera: vi.fn(async () => {
       await tauri.clearActiveCamera();
       state.activeCameraId = null;
@@ -630,6 +634,46 @@ describe("CameraConfigPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     expect(tauri.stopVideoPreview).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("video-preview")).toBeNull();
+  });
+
+  it("failed delete keeps the camera selected and its edits", async () => {
+    const cam = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    cameraBag.state.cameras = [cam];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: cam.id } });
+    fireEvent.change(screen.getByPlaceholderText("My Camera"), {
+      target: { value: "Unsaved name" },
+    });
+    cameraBag.state.removeCamera.mockImplementationOnce(async () => {
+      cameraBag.state.error = "camera is busy";
+      return false;
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await flush();
+
+    expect(cameraBag.state.removeCamera).toHaveBeenCalledWith(cam.id);
+    expect(cameraSelect().value).toBe(cam.id);
+    expect((screen.getByPlaceholderText("My Camera") as HTMLInputElement).value).toBe(
+      "Unsaved name",
+    );
+    expect(screen.queryByRole("button", { name: "Add Camera" })).toBeNull();
+  });
+
+  it("successful delete resets to a new blank form", async () => {
+    const cam = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    cameraBag.state.cameras = [cam];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: cam.id } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await flush();
+
+    expect(cameraBag.state.removeCamera).toHaveBeenCalledWith(cam.id);
+    expect(cameraSelect().value).toBe("");
+    expect((screen.getByPlaceholderText("My Camera") as HTMLInputElement).value).toBe("");
+    expect(screen.getByRole("button", { name: "Add Camera" })).toBeTruthy();
   });
 
   it("a second control test result is not cleared by the first test timer", async () => {

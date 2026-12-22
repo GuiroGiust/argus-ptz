@@ -23,7 +23,7 @@ interface CameraActions {
   cancelCamerasLoad: () => void;
   addCamera: (source: CameraSource) => Promise<CameraSource | null>;
   updateCamera: (source: CameraSource) => Promise<void>;
-  removeCamera: (id: string) => Promise<void>;
+  removeCamera: (id: string) => Promise<boolean>;
   selectActiveCamera: (id: string) => Promise<void>;
   /** Rejects on IPC failure; the caller reports it (store.error is not touched). */
   clearActiveCamera: () => Promise<void>;
@@ -323,10 +323,12 @@ export const useCameraStore = create<CameraStore>()(
       try {
         await api.removeCamera(id);
         get().removeCameraLocal(id);
+        return true;
       } catch (err) {
         set((state) => {
           state.error = api.getErrorMessage(err);
         });
+        return false;
       }
     },
 
