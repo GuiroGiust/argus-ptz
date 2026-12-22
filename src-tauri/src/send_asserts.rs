@@ -248,13 +248,13 @@ fn video_command_futures_are_send() {
     prove!(
         |state: State<'_, AppState>, camera_id: String, width: u32, height: u32| {
             crate::commands::video_commands::set_camera_desired_resolution(
-                state, camera_id, width, height,
+                state, camera_id, width, height, None,
             )
         }
     );
     prove!(
         |state: State<'_, AppState>, camera_id: String, mode: String| {
-            crate::commands::video_commands::set_camera_capture_mode(state, camera_id, mode)
+            crate::commands::video_commands::set_camera_capture_mode(state, camera_id, mode, None)
         }
     );
     prove!(|app: AppHandle,

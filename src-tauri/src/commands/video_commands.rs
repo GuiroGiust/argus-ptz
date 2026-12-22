@@ -1381,6 +1381,7 @@ pub async fn set_camera_desired_resolution(
     camera_id: String,
     width: u32,
     height: u32,
+    lease_id: Option<String>,
 ) -> CmdResult<()> {
     let mut vm = state
         .video_manager
@@ -1388,7 +1389,7 @@ pub async fn set_camera_desired_resolution(
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     if let Some(session) = vm.get_mut(&camera_id) {
-        record_desired(&camera_id, session, None, width, height);
+        record_desired(&camera_id, session, lease_id.as_deref(), width, height);
     }
     Ok(())
 }
@@ -1398,6 +1399,7 @@ pub async fn set_camera_capture_mode(
     state: State<'_, AppState>,
     camera_id: String,
     mode: String,
+    lease_id: Option<String>,
 ) -> CmdResult<()> {
     let mode_enum = match mode.as_str() {
         "Thumbnail" => CaptureMode::Thumbnail,
@@ -1410,7 +1412,7 @@ pub async fn set_camera_capture_mode(
         .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
     if let Some(session) = vm.get_mut(&camera_id) {
-        record_mode(&camera_id, session, None, mode_enum);
+        record_mode(&camera_id, session, lease_id.as_deref(), mode_enum);
     }
     Ok(())
 }
