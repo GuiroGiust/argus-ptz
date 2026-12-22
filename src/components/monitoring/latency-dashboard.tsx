@@ -20,6 +20,10 @@ const HISTORY_MAX = 60;
 const THRESH_OK = 50;
 const THRESH_WARN = 100;
 
+function formatMs(value: number | null): string {
+  return value != null ? value.toFixed(1) : "—";
+}
+
 export function LatencyDashboard() {
   const activeCamera = useCameraStore((s) =>
     s.cameras.find((c) => c.id === s.activeCameraId),
@@ -32,7 +36,7 @@ export function LatencyDashboard() {
   const [enabled, setEnabled] = useState(false);
   const [history, setHistory] = useState<number[]>([]);
   const historyCameraIdRef = useRef<string | null>(null);
-  const [stats, setStats] = useState({ min: 0, max: 0, avg: 0, last: null as number | null });
+  const [last, setLast] = useState<number | null>(null);
   const [message, setMessage] = useState("Idle");
   const [error, setError] = useState<string | null>(null);
   const runningQueryGuardRef = useRef(createLatestGuard());
@@ -52,6 +56,8 @@ export function LatencyDashboard() {
     };
   }, [isLatencyMonitorRunning]);
 
+  // The backend's min/max/avg span the whole monitor run, across camera
+  // switches, so the tiles are derived from this camera's chart history.
   useTauriEvent<LatencySample>(EVENTS.LATENCY_SAMPLE, (s) => {
     const activeId = useCameraStore.getState().activeCameraId;
     if (activeId == null || s.camera_id !== activeId) return;
@@ -61,16 +67,12 @@ export function LatencyDashboard() {
     historyCameraIdRef.current = s.camera_id;
 
     setMessage(s.message);
-    setStats({
-      min: s.min_ms,
-      max: s.max_ms,
-      avg: s.avg_ms,
-      last: s.rtt_ms,
-    });
-    if (s.rtt_ms != null && s.ok) {
+    const rtt = s.ok ? s.rtt_ms : null;
+    setLast(rtt);
+    if (rtt != null) {
       setHistory((h) => {
         const base = cameraChanged ? [] : h;
-        const next = [...base, s.rtt_ms as number];
+        const next = [...base, rtt];
         return next.length > HISTORY_MAX ? next.slice(-HISTORY_MAX) : next;
       });
     } else if (cameraChanged) {
@@ -87,12 +89,23 @@ export function LatencyDashboard() {
       if (!next) {
         historyCameraIdRef.current = null;
         setHistory([]);
+        setLast(null);
         setMessage("Stopped");
       }
     } catch (e) {
       setError(getErrorMessage(e));
     }
   }, [enabled, toggleLatencyMonitor, getErrorMessage]);
+
+  const derived = useMemo(() => {
+    if (history.length === 0) return { min: null, max: null, avg: null };
+    const sum = history.reduce((acc, v) => acc + v, 0);
+    return {
+      min: Math.min(...history),
+      max: Math.max(...history),
+      avg: sum / history.length,
+    };
+  }, [history]);
 
   const width = 320;
   const height = 100;
@@ -106,11 +119,11 @@ export function LatencyDashboard() {
     .join(" ");
 
   const lastColor =
-    stats.last == null
+    last == null
       ? "text-content-secondary"
-      : stats.last <= THRESH_OK
+      : last <= THRESH_OK
         ? "text-green-400"
-        : stats.last <= THRESH_WARN
+        : last <= THRESH_WARN
           ? "text-yellow-400"
           : "text-red-400";
 
@@ -135,10 +148,10 @@ export function LatencyDashboard() {
       </div>
 
       <div className="grid grid-cols-4 gap-2 text-center">
-        <Stat label="Last" value={stats.last != null ? `${stats.last.toFixed(1)}` : "—"} className={lastColor} />
-        <Stat label="Min" value={stats.min ? stats.min.toFixed(1) : "—"} />
-        <Stat label="Max" value={stats.max ? stats.max.toFixed(1) : "—"} />
-        <Stat label="Avg" value={stats.avg ? stats.avg.toFixed(1) : "—"} />
+        <Stat label="Last" value={formatMs(last)} className={lastColor} />
+        <Stat label="Min" value={formatMs(derived.min)} />
+        <Stat label="Max" value={formatMs(derived.max)} />
+        <Stat label="Avg" value={formatMs(derived.avg)} />
       </div>
 
       <svg
