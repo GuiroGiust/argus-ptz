@@ -35,11 +35,49 @@ fn load_last_used_profiles(app: &AppHandle) -> HashMap<String, String> {
         Ok(p) => p,
         Err(_) => return HashMap::new(),
     };
-    let json = match std::fs::read_to_string(&path) {
-        Ok(j) => j,
-        Err(_) => return HashMap::new(),
+    load_last_used_profiles_from_path(&path)
+}
+
+fn quarantine_corrupt(path: &std::path::Path, reason: &str) {
+    match crate::models::persist::quarantine_corrupt_file(path, "last_used_profiles.json") {
+        Ok(backup) => tracing::warn!(
+            path = %backup.display(),
+            "Quarantined unreadable last_used_profiles.json ({reason})"
+        ),
+        Err(e) => tracing::warn!(
+            path = %path.display(),
+            "Failed to quarantine corrupt last_used_profiles.json: {e} ({reason})"
+        ),
+    }
+}
+
+/// Load the mapping at the given path. A missing file yields an empty map; an
+/// unreadable or corrupt file is renamed aside first, matching
+/// controller_commands::load_last_used_profiles_from_path, so the next save
+/// does not silently overwrite the other controllers' entries.
+fn load_last_used_profiles_from_path(path: &std::path::Path) -> HashMap<String, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            quarantine_corrupt(path, &format!("read error: {e}"));
+            return HashMap::new();
+        }
     };
-    serde_json::from_str(&json).unwrap_or_default()
+    let json = match String::from_utf8(bytes) {
+        Ok(json) => json,
+        Err(e) => {
+            quarantine_corrupt(path, &format!("invalid UTF-8: {e}"));
+            return HashMap::new();
+        }
+    };
+    match serde_json::from_str(&json) {
+        Ok(mapping) => mapping,
+        Err(e) => {
+            quarantine_corrupt(path, &format!("parse error: {e}"));
+            HashMap::new()
+        }
+    }
 }
 
 /// Get the last used profile name for a controller (key = `VID:PID`).
@@ -841,5 +879,65 @@ mod tests {
         record_input(&mut w, t);
         assert_eq!(w.total(), 1);
         assert!(w.percentile(95.0).unwrap() >= 5.0);
+    }
+
+    fn last_used_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("argus_win_lup_{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("last_used_profiles.json")
+    }
+
+    /// Every file in dir other than the original mapping file.
+    fn other_files(dir: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some("last_used_profiles.json"))
+            .collect()
+    }
+
+    #[test]
+    fn missing_last_used_profiles_returns_empty_without_backup() {
+        let path = last_used_path("missing");
+        let dir = path.parent().unwrap();
+        assert!(super::load_last_used_profiles_from_path(&path).is_empty());
+        assert!(!path.exists());
+        assert!(other_files(dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_last_used_profiles_is_quarantined_and_returns_empty() {
+        for (label, contents) in [
+            ("corrupt_json", b"{not json".to_vec()),
+            ("corrupt_utf8", vec![0xff, 0xfe, 0xfd]),
+        ] {
+            let path = last_used_path(label);
+            let dir = path.parent().unwrap();
+            std::fs::write(&path, &contents).unwrap();
+            assert!(super::load_last_used_profiles_from_path(&path).is_empty());
+            assert!(!path.exists(), "corrupt file should be renamed away");
+            let backups = other_files(dir);
+            assert_eq!(backups.len(), 1, "expected one backup: {backups:?}");
+            assert_eq!(std::fs::read(&backups[0]).unwrap(), contents);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn valid_last_used_profiles_is_loaded_without_quarantine() {
+        let path = last_used_path("valid");
+        let dir = path.parent().unwrap();
+        let contents = r#"{"1234:5678":"Studio A"}"#;
+        std::fs::write(&path, contents).unwrap();
+        let mapping = super::load_last_used_profiles_from_path(&path);
+        assert_eq!(
+            mapping.get("1234:5678").map(String::as_str),
+            Some("Studio A")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        assert!(other_files(dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
