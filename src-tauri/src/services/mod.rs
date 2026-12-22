@@ -15,6 +15,7 @@ pub mod patrol_service;
 pub mod pid_controller;
 pub mod preset_math;
 mod ptz_controller;
+pub mod tracking_geometry;
 
 pub use button_action_service::ButtonActionService;
 pub use camera_manager::{CameraManager, PersistReport};
