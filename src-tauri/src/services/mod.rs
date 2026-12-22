@@ -11,6 +11,8 @@ pub mod latency_monitor;
 pub mod latency_window;
 pub mod obs_service;
 pub mod patrol_service;
+#[cfg_attr(not(test), expect(dead_code))] // standalone until EPIC-006 tracking wires it in
+pub mod pid_controller;
 pub mod preset_math;
 mod ptz_controller;
 
