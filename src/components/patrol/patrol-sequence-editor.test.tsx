@@ -459,4 +459,71 @@ describe("PatrolSequenceEditor", () => {
     fireEvent.click(startButton());
     expect(tauri.startPatrol).toHaveBeenCalledTimes(2);
   });
+  function deferMountQuery(): () => (value: boolean) => void {
+    let resolveQuery: (value: boolean) => void = () => {};
+    tauri.isPatrolRunning.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveQuery = resolve;
+        }),
+    );
+    return () => resolveQuery;
+  }
+
+  async function renderWithPendingQuery() {
+    await act(async () => {
+      render(<PatrolSequenceEditor />);
+    });
+  }
+
+  it("late is_patrol_running false after Start keeps Stop shown", async () => {
+    const query = deferMountQuery();
+    await renderWithPendingQuery();
+    addStep();
+    fireEvent.click(startButton());
+    expect(await screen.findByRole("button", { name: "Stop" })).toBeTruthy();
+
+    await act(async () => {
+      query()(false);
+    });
+
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start patrol" })).toBeNull();
+  });
+
+  it("late is_patrol_running true after stopped progress keeps Start shown", async () => {
+    const query = deferMountQuery();
+    await renderWithPendingQuery();
+    addStep();
+    await act(async () => {
+      patrolEvents.handler?.({
+        camera_id: "cam-1",
+        preset_number: 0,
+        step_index: 0,
+        step_count: 1,
+        running: false,
+        message: "Patrol stopped",
+      });
+    });
+    expect(startButton()).toBeTruthy();
+
+    await act(async () => {
+      query()(true);
+    });
+
+    expect(startButton()).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
+  it("mount query applies when no newer state arrived", async () => {
+    const query = deferMountQuery();
+    await renderWithPendingQuery();
+    addStep();
+
+    await act(async () => {
+      query()(true);
+    });
+
+    expect(await screen.findByRole("button", { name: "Stop" })).toBeTruthy();
+  });
 });

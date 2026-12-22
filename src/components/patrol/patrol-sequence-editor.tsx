@@ -4,6 +4,7 @@ import { useTauri } from "../../hooks/use-tauri";
 import { useTauriEvent } from "../../hooks/use-tauri-event";
 import { useCameraStore } from "../../stores/camera-store";
 import { EVENTS } from "../../lib/constants";
+import { createLatestGuard } from "../../lib/latest-request";
 
 export interface PatrolStepUi {
   preset_number: number;
@@ -37,6 +38,7 @@ export function PatrolSequenceEditor() {
   const [error, setError] = useState<string | null>(null);
   const startingRef = useRef(false);
   const mountedRef = useRef(true);
+  const runningQueryGuardRef = useRef(createLatestGuard());
   const prevActiveCameraIdRef = useRef<string | null | undefined>(undefined);
 
   const hasMissingStep = steps.some(
@@ -64,17 +66,21 @@ export function PatrolSequenceEditor() {
 
   useEffect(() => {
     let cancelled = false;
+    const guard = runningQueryGuardRef.current;
+    const token = guard.begin();
     void isPatrolRunning()
       .then((isRunning) => {
-        if (!cancelled) setRunning(isRunning);
+        if (!cancelled && guard.isCurrent(token)) setRunning(isRunning);
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
+      guard.invalidate();
     };
   }, [isPatrolRunning]);
 
   useTauriEvent<PatrolProgress>(EVENTS.PATROL_PROGRESS, (p) => {
+    runningQueryGuardRef.current.invalidate();
     setProgress(p);
     setRunning(p.running);
   });
@@ -114,7 +120,10 @@ export function PatrolSequenceEditor() {
           dwell_secs: Math.min(300, Math.max(1, s.dwell_secs)),
         })),
       );
-      if (mountedRef.current) setRunning(true);
+      if (mountedRef.current) {
+        runningQueryGuardRef.current.invalidate();
+        setRunning(true);
+      }
     } catch (e) {
       if (mountedRef.current) setError(getErrorMessage(e));
     } finally {
@@ -126,7 +135,10 @@ export function PatrolSequenceEditor() {
   const handleStop = useCallback(async () => {
     try {
       await stopPatrol();
-      if (mountedRef.current) setRunning(false);
+      if (mountedRef.current) {
+        runningQueryGuardRef.current.invalidate();
+        setRunning(false);
+      }
     } catch (e) {
       if (mountedRef.current) setError(getErrorMessage(e));
     }
