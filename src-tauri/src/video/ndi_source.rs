@@ -8,8 +8,10 @@ use std::thread::JoinHandle;
 use std::sync::Mutex;
 #[cfg(windows)]
 use std::thread;
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 #[cfg(windows)]
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(any(windows, test))]
 use image::codecs::jpeg::JpegEncoder;
@@ -91,6 +93,7 @@ pub(crate) enum FrameToFree {
     Video,
     Audio,
     Metadata,
+    Error,
     None,
 }
 
@@ -101,12 +104,39 @@ pub(crate) fn frame_to_free(frame_type: i32) -> FrameToFree {
         1 => FrameToFree::Video,
         2 => FrameToFree::Audio,
         3 => FrameToFree::Metadata,
+        4 => FrameToFree::Error,
         _ => FrameToFree::None,
     }
 }
 
 #[cfg(any(windows, test))]
 const MAX_CONSECUTIVE_ERRORS: u32 = 30;
+
+#[cfg(windows)]
+const NO_VIDEO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Tracks how long the capture loop has gone without a video frame.
+#[cfg(any(windows, test))]
+struct NoVideoWatch {
+    since: Instant,
+    timeout: Duration,
+}
+
+#[cfg(any(windows, test))]
+impl NoVideoWatch {
+    fn new(now: Instant, timeout: Duration) -> Self {
+        Self { since: now, timeout }
+    }
+
+    fn on_video(&mut self, now: Instant) {
+        self.since = now;
+    }
+
+    /// true once no video frame has arrived for `timeout`.
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= self.timeout
+    }
+}
 
 #[cfg(any(windows, test))]
 #[derive(Default)]
@@ -146,8 +176,10 @@ fn apply_desired_bgra(bgra: Vec<u8>, w: u32, h: u32, dw: u32, dh: u32) -> (u32, 
     if tw >= w && th >= h {
         return (w, h, bgra);
     }
-    let scaled = scale_rgba(&bgra, w, h, tw, th);
-    (tw, th, scaled)
+    match scale_rgba(&bgra, w, h, tw, th) {
+        Some(s) => (tw, th, s),
+        None => (w, h, bgra),
+    }
 }
 
 #[cfg(windows)]
@@ -281,6 +313,7 @@ fn capture_loop(
 ) {
     let mut last_push = Instant::now() - Duration::from_secs(1);
     let mut tracker = FailureTracker::default();
+    let mut no_video = NoVideoWatch::new(Instant::now(), NO_VIDEO_TIMEOUT);
     while running.load(Ordering::SeqCst) {
         let thumbnail = mode.load(Ordering::Relaxed) != 0;
         let min_interval = if thumbnail {
@@ -311,6 +344,7 @@ fn capture_loop(
         match frame {
             Ok(Some((w, h, bgra))) => {
                 tracker.on_success();
+                no_video.on_video(Instant::now());
                 let dw = desired_w.load(Ordering::Relaxed);
                 let dh = desired_h.load(Ordering::Relaxed);
                 let (w, h, bgra) = apply_desired_bgra(bgra, w, h, dw, dh);
@@ -342,7 +376,16 @@ fn capture_loop(
                     Err(e) => tracing::warn!(%e, "NDI JPEG encode failed"),
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if no_video.expired(Instant::now()) {
+                    if running.load(Ordering::SeqCst) {
+                        if let Some(sink) = on_failure.as_ref() {
+                            sink("NDI: no video for 10 s");
+                        }
+                    }
+                    break;
+                }
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "NDI capture error");
                 if tracker.on_error() {
@@ -409,7 +452,7 @@ pub fn list_ndi_sources() -> Result<Vec<String>, AppError> {
 mod tests {
     use super::{
         apply_desired_bgra, bgra_to_jpeg, downscale_bgra, frame_to_free, FailureTracker,
-        FrameToFree, NdiVideoSource,
+        FrameToFree, NdiVideoSource, NoVideoWatch,
     };
     use crate::video::frame::{FramePacket, RingBuffer1};
     use crate::video::traits::VideoSource;
@@ -420,6 +463,7 @@ mod tests {
     use std::io::Cursor;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     fn source() -> NdiVideoSource {
         NdiVideoSource::new(
@@ -434,10 +478,24 @@ mod tests {
         assert_eq!(frame_to_free(1), FrameToFree::Video);
         assert_eq!(frame_to_free(2), FrameToFree::Audio);
         assert_eq!(frame_to_free(3), FrameToFree::Metadata);
+        assert_eq!(frame_to_free(4), FrameToFree::Error);
         assert_eq!(frame_to_free(0), FrameToFree::None);
-        assert_eq!(frame_to_free(4), FrameToFree::None);
         assert_eq!(frame_to_free(100), FrameToFree::None);
         assert_eq!(frame_to_free(-1), FrameToFree::None);
+    }
+
+    #[test]
+    fn no_video_watch_expires_and_resets_on_video() {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(50);
+        let mut watch = NoVideoWatch::new(start, timeout);
+
+        assert!(!watch.expired(start + Duration::from_millis(49)));
+        assert!(watch.expired(start + Duration::from_millis(50)));
+
+        watch.on_video(start + Duration::from_millis(40));
+        assert!(!watch.expired(start + Duration::from_millis(80)));
+        assert!(watch.expired(start + Duration::from_millis(90)));
     }
 
     #[test]

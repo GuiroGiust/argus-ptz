@@ -372,6 +372,9 @@ impl NdiReceiver {
                     }
                     return Ok(None);
                 }
+                FrameToFree::Error => {
+                    return Err(AppError::VideoError("NDI receive error".into()));
+                }
                 FrameToFree::None => return Ok(None),
                 FrameToFree::Video => {}
             }
