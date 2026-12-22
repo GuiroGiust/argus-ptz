@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use libloading::{Library, Symbol};
 
 use crate::models::AppError;
+use crate::video::ndi_source::{frame_to_free, FrameToFree};
 
 pub type FindInstance = *mut c_void;
 pub type RecvInstance = *mut c_void;
@@ -42,7 +43,6 @@ struct RecvCreateV3 {
 const COLOR_BGRX_BGRA: i32 = 0;
 /// Highest quality bandwidth.
 const BANDWIDTH_HIGHEST: i32 = 100;
-const FRAME_TYPE_VIDEO: i32 = 1;
 
 #[repr(C)]
 pub struct VideoFrameV2 {
@@ -96,6 +96,8 @@ type FnRecvCaptureV2 = unsafe extern "C" fn(
     u32,
 ) -> i32;
 type FnRecvFreeVideoV2 = unsafe extern "C" fn(RecvInstance, *const VideoFrameV2);
+type FnRecvFreeAudioV2 = unsafe extern "C" fn(RecvInstance, *const AudioFrameV2);
+type FnRecvFreeMetadata = unsafe extern "C" fn(RecvInstance, *const MetadataFrame);
 type FnRecvPtzIsSupported = unsafe extern "C" fn(RecvInstance) -> bool;
 type FnRecvPtzPanTiltSpeed = unsafe extern "C" fn(RecvInstance, f32, f32) -> bool;
 type FnRecvPtzZoomSpeed = unsafe extern "C" fn(RecvInstance, f32) -> bool;
@@ -127,6 +129,8 @@ struct NdiApi {
     recv_connect: FnRecvConnect,
     recv_capture_v2: FnRecvCaptureV2,
     recv_free_video_v2: FnRecvFreeVideoV2,
+    recv_free_audio_v2: Option<FnRecvFreeAudioV2>,
+    recv_free_metadata: Option<FnRecvFreeMetadata>,
     ptz: Option<NdiPtzApi>,
 }
 
@@ -203,6 +207,10 @@ unsafe fn load_from_path(path: &Path) -> Result<NdiApi, String> {
     let recv_free_video_v2: Symbol<FnRecvFreeVideoV2> = lib
         .get(b"NDIlib_recv_free_video_v2\0")
         .map_err(|e| e.to_string())?;
+    let recv_free_audio_v2: Option<Symbol<FnRecvFreeAudioV2>> =
+        lib.get(b"NDIlib_recv_free_audio_v2\0").ok();
+    let recv_free_metadata: Option<Symbol<FnRecvFreeMetadata>> =
+        lib.get(b"NDIlib_recv_free_metadata\0").ok();
 
     let ptz = (|| -> Option<NdiPtzApi> {
         let is_supported: Symbol<FnRecvPtzIsSupported> =
@@ -238,6 +246,8 @@ unsafe fn load_from_path(path: &Path) -> Result<NdiApi, String> {
         recv_connect: *recv_connect,
         recv_capture_v2: *recv_capture_v2,
         recv_free_video_v2: *recv_free_video_v2,
+        recv_free_audio_v2: recv_free_audio_v2.map(|s| *s),
+        recv_free_metadata: recv_free_metadata.map(|s| *s),
         ptz,
         _lib: lib,
     };
@@ -327,6 +337,17 @@ impl NdiReceiver {
 
     /// Capture one video frame (timeout ms). Returns BGRA bytes + size.
     pub fn capture_bgra(&self, timeout_ms: u32) -> Result<Option<(u32, u32, Vec<u8>)>, AppError> {
+        struct VideoFrameGuard<'a> {
+            free: FnRecvFreeVideoV2,
+            recv: RecvInstance,
+            frame: &'a VideoFrameV2,
+        }
+        impl Drop for VideoFrameGuard<'_> {
+            fn drop(&mut self) {
+                unsafe { (self.free)(self.recv, self.frame) }
+            }
+        }
+
         unsafe {
             let mut video = std::mem::zeroed::<VideoFrameV2>();
             let mut audio = std::mem::zeroed::<AudioFrameV2>();
@@ -338,23 +359,61 @@ impl NdiReceiver {
                 &mut meta,
                 timeout_ms,
             );
-            if ty != FRAME_TYPE_VIDEO {
-                return Ok(None);
+            match frame_to_free(ty) {
+                FrameToFree::Audio => {
+                    if let Some(free) = self.api.recv_free_audio_v2 {
+                        (free)(self.recv, &audio as *const AudioFrameV2);
+                    }
+                    return Ok(None);
+                }
+                FrameToFree::Metadata => {
+                    if let Some(free) = self.api.recv_free_metadata {
+                        (free)(self.recv, &meta as *const MetadataFrame);
+                    }
+                    return Ok(None);
+                }
+                FrameToFree::None => return Ok(None),
+                FrameToFree::Video => {}
             }
+            let _guard = VideoFrameGuard {
+                free: self.api.recv_free_video_v2,
+                recv: self.recv,
+                frame: &video,
+            };
             if video.p_data.is_null() || video.xres <= 0 || video.yres <= 0 {
-                (self.api.recv_free_video_v2)(self.recv, &video);
                 return Ok(None);
             }
             let w = video.xres as u32;
             let h = video.yres as u32;
-            let stride = video.line_stride_in_bytes as usize;
-            let mut bgra = vec![0u8; (w * h * 4) as usize];
-            for y in 0..h as usize {
-                let src = video.p_data.add(y * stride);
-                let dst = y * (w as usize) * 4;
-                std::ptr::copy_nonoverlapping(src, bgra[dst..].as_mut_ptr(), (w as usize) * 4);
+            let row_bytes = match (w as usize).checked_mul(4) {
+                Some(n) => n,
+                None => return Ok(None),
+            };
+            let stride = if video.line_stride_in_bytes <= 0 {
+                row_bytes
+            } else {
+                video.line_stride_in_bytes as usize
+            };
+            if stride < row_bytes {
+                return Ok(None);
             }
-            (self.api.recv_free_video_v2)(self.recv, &video);
+            let total = match (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+            {
+                Some(n) => n,
+                None => return Ok(None),
+            };
+            let mut bgra = vec![0u8; total];
+            for y in 0..h as usize {
+                let row = match y.checked_mul(stride) {
+                    Some(n) => n,
+                    None => return Ok(None),
+                };
+                let src = video.p_data.add(row);
+                let dst = y * row_bytes;
+                std::ptr::copy_nonoverlapping(src, bgra[dst..].as_mut_ptr(), row_bytes);
+            }
             Ok(Some((w, h, bgra)))
         }
     }
