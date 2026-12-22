@@ -33,19 +33,42 @@ fn profiles_dir(app: &AppHandle) -> CmdResult<PathBuf> {
     Ok(dir)
 }
 
-#[tauri::command]
-pub async fn save_controller_profile(app: AppHandle, profile: ControllerProfile) -> CmdResult<()> {
-    let dir = profiles_dir(&app)?;
-    fs::create_dir_all(&dir)
+/// Write the profile to the profiles dir as a sanitized file name.
+///
+/// Different names can sanitize to the same file (e.g. "Studio A" and
+/// "studio-a"). If the target file already holds a parseable profile whose
+/// trimmed name differs, refuse instead of silently overwriting it. An
+/// unreadable or unparseable existing file is overwritten as before.
+fn save_profile_to_dir(dir: &std::path::Path, profile: &ControllerProfile) -> CmdResult<()> {
+    fs::create_dir_all(dir)
         .map_err(|e| AppError::Internal(format!("Failed to create profiles dir: {e}")))?;
 
-    let mut path = dir;
-    path.push(format!("{}.json", sanitize_name(&profile.name)));
+    let path = dir.join(format!("{}.json", sanitize_name(&profile.name)));
+
+    if let Some(existing) = fs::read_to_string(&path)
+        .ok()
+        .and_then(|json| serde_json::from_str::<ControllerProfile>(&json).ok())
+    {
+        if existing.name.trim() != profile.name.trim() {
+            return Err(AppError::Internal(format!(
+                "A different profile '{}' already uses this file name; choose another name",
+                existing.name.trim()
+            ))
+            .into());
+        }
+    }
 
     let json = serde_json::to_string_pretty(&profile)
         .map_err(|e| AppError::Internal(format!("Serialization error: {e}")))?;
     write_atomic(&path, &json)
         .map_err(|e| AppError::Internal(format!("Failed to write profile: {e}")))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_controller_profile(app: AppHandle, profile: ControllerProfile) -> CmdResult<()> {
+    let dir = profiles_dir(&app)?;
+    save_profile_to_dir(&dir, &profile)?;
 
     // Register the controller display name so connect/disconnect sounds play
     let state = app.state::<AppState>();
@@ -350,7 +373,8 @@ pub async fn clear_active_profile(
 
 #[cfg(test)]
 mod tests {
-    use super::{stable_controller_key, write_atomic};
+    use super::{sanitize_name, save_profile_to_dir, stable_controller_key, write_atomic};
+    use crate::models::ControllerProfile;
     use std::path::{Path, PathBuf};
 
     fn scratch_file(label: &str) -> PathBuf {
@@ -436,5 +460,81 @@ mod tests {
     #[test]
     fn stable_key_uppercases() {
         assert_eq!(stable_controller_key("054c:09cc_0"), "054C:09CC");
+    }
+
+    fn profile(name: &str, controller_id: &str) -> ControllerProfile {
+        ControllerProfile {
+            name: name.into(),
+            controller_id: controller_id.into(),
+            ..ControllerProfile::default()
+        }
+    }
+
+    fn profiles_dir_for(label: &str) -> PathBuf {
+        scratch_file(label).parent().unwrap().to_path_buf()
+    }
+
+    fn read_saved(dir: &Path, name: &str) -> ControllerProfile {
+        let path = dir.join(format!("{}.json", sanitize_name(name)));
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn save_rejects_different_profile_with_same_sanitized_name() {
+        let dir = profiles_dir_for("collision_reject");
+        save_profile_to_dir(&dir, &profile("Studio A", "a")).unwrap();
+
+        let err = save_profile_to_dir(&dir, &profile("studio-a", "b")).unwrap_err();
+        assert!(
+            err.message.contains(
+                "A different profile 'Studio A' already uses this file name; choose another name"
+            ),
+            "unexpected message: {}",
+            err.message
+        );
+
+        let saved = read_saved(&dir, "Studio A");
+        assert_eq!(saved.name, "Studio A");
+        assert_eq!(saved.controller_id, "a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_same_name_overwrites() {
+        let dir = profiles_dir_for("collision_same");
+        // Seed studio_a.json with a padded stored name so the trimmed-equal path is hit.
+        let seeded = serde_json::to_string_pretty(&profile(" Studio A ", "a")).unwrap();
+        std::fs::write(dir.join("studio_a.json"), seeded).unwrap();
+
+        save_profile_to_dir(&dir, &profile("Studio A", "b")).unwrap();
+        assert_eq!(read_saved(&dir, "Studio A").controller_id, "b");
+
+        save_profile_to_dir(&dir, &profile("Studio A", "c")).unwrap();
+        assert_eq!(read_saved(&dir, "Studio A").controller_id, "c");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_new_name_writes_file() {
+        let dir = profiles_dir_for("collision_new");
+        save_profile_to_dir(&dir, &profile("Fresh", "a")).unwrap();
+        assert!(dir.join("fresh.json").exists());
+        assert_eq!(read_saved(&dir, "Fresh").name, "Fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_over_unreadable_existing_file_still_writes() {
+        let dir = profiles_dir_for("collision_unreadable");
+        let path = dir.join("studio_a.json");
+
+        std::fs::write(&path, "{not json").unwrap();
+        save_profile_to_dir(&dir, &profile("Studio A", "a")).unwrap();
+        assert_eq!(read_saved(&dir, "Studio A").name, "Studio A");
+
+        std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+        save_profile_to_dir(&dir, &profile("Studio A", "b")).unwrap();
+        assert_eq!(read_saved(&dir, "Studio A").controller_id, "b");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
