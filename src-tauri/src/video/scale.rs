@@ -55,23 +55,32 @@ pub fn fit_inside(fw: u32, fh: u32, dw: u32, dh: u32) -> (u32, u32) {
 
 /// Nearest-neighbor downscale of RGBA8 pixel data.
 /// `src` length must equal `sw * sh * 4`.
-/// Returns `Vec<u8>` of length `dw * dh * 4`.
-pub fn scale_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    assert_eq!(
-        src.len(),
-        (sw * sh * 4) as usize,
-        "scale_rgba: src length mismatch"
-    );
-    assert!(
-        dw <= sw && dh <= sh,
-        "scale_rgba: only downscale, got {sw}x{sh} -> {dw}x{dh}"
-    );
-
-    if sw == dw && sh == dh {
-        return src.to_vec();
+/// Returns `Some(Vec<u8>)` of length `dw * dh * 4` on a valid downscale, or `None`
+/// when scaling is not possible / not a downscale (caller should pass through).
+pub fn scale_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Option<Vec<u8>> {
+    let expected = (sw as usize)
+        .checked_mul(sh as usize)
+        .and_then(|n| n.checked_mul(4))?;
+    if src.len() != expected {
+        return None;
+    }
+    if sw < 2 || sh < 2 {
+        return None;
+    }
+    if dw == 0 || dh == 0 {
+        return None;
+    }
+    if dw > sw || dh > sh {
+        return None;
+    }
+    if dw == sw && dh == sh {
+        return None;
     }
 
-    let mut dst = vec![0u8; (dw * dh * 4) as usize];
+    let dst_len = (dw as usize)
+        .checked_mul(dh as usize)
+        .and_then(|n| n.checked_mul(4))?;
+    let mut dst = vec![0u8; dst_len];
     let src_row = (sw * 4) as usize;
     let dst_row = (dw * 4) as usize;
 
@@ -91,7 +100,7 @@ pub fn scale_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
         }
     }
 
-    dst
+    Some(dst)
 }
 
 /// Encode RGBA8 pixels as a baseline JPEG. JPEG has no alpha, so alpha is
@@ -139,7 +148,7 @@ pub fn decode_scale_jpeg(
     let rgba = img.to_rgba8();
     let (iw, ih) = rgba.dimensions();
     let (tw, th) = fit_inside(iw, ih, dw, dh);
-    let scaled = scale_rgba(rgba.as_raw(), iw, ih, tw, th);
+    let scaled = scale_rgba(rgba.as_raw(), iw, ih, tw, th)?;
     let out = encode_jpeg(&scaled, tw, th, quality).ok()?;
     Some((tw, th, out))
 }
@@ -247,17 +256,16 @@ mod tests {
     }
 
     #[test]
-    fn scale_same_size_returns_copy() {
+    fn scale_same_size_returns_none() {
         let src = make_rgba(4, 4);
-        let dst = scale_rgba(&src, 4, 4, 4, 4);
-        assert_eq!(dst.len(), 4 * 4 * 4);
-        assert_eq!(dst, src);
+        let result = std::panic::catch_unwind(|| scale_rgba(&src, 4, 4, 4, 4));
+        assert!(matches!(result, Ok(None)));
     }
 
     #[test]
     fn scale_down_2x() {
         let src = make_rgba(8, 8);
-        let dst = scale_rgba(&src, 8, 8, 4, 4);
+        let dst = scale_rgba(&src, 8, 8, 4, 4).expect("downscale");
         assert_eq!(dst.len(), 4 * 4 * 4);
         // Corner pixel should match
         let idx_src = 0;
@@ -269,36 +277,83 @@ mod tests {
     #[test]
     fn scale_down_non_power_of_two() {
         let src = make_rgba(10, 10);
-        let dst = scale_rgba(&src, 10, 10, 6, 6);
+        let dst = scale_rgba(&src, 10, 10, 6, 6).expect("downscale");
         assert_eq!(dst.len(), 6 * 6 * 4);
     }
 
     #[test]
     fn scale_down_width_only() {
         let src = make_rgba(8, 4);
-        let dst = scale_rgba(&src, 8, 4, 4, 4);
+        let dst = scale_rgba(&src, 8, 4, 4, 4).expect("downscale");
         assert_eq!(dst.len(), 4 * 4 * 4);
     }
 
     #[test]
     fn output_length_correct() {
         let src = make_rgba(640, 480);
-        let dst = scale_rgba(&src, 640, 480, 320, 180);
+        let dst = scale_rgba(&src, 640, 480, 320, 180).expect("downscale");
         assert_eq!(dst.len(), 320 * 180 * 4);
     }
 
     #[test]
-    fn zero_dim_returns_empty() {
+    fn zero_dim_returns_none() {
         let src = make_rgba(4, 4);
-        let dst = scale_rgba(&src, 4, 4, 0, 0);
-        assert!(dst.is_empty());
+        let result = std::panic::catch_unwind(|| scale_rgba(&src, 4, 4, 0, 0));
+        assert!(matches!(result, Ok(None)));
     }
 
     #[test]
-    fn upscale_asserts() {
+    fn upscale_returns_none() {
         let src = make_rgba(4, 4);
         let result = std::panic::catch_unwind(|| scale_rgba(&src, 4, 4, 8, 8));
-        assert!(result.is_err());
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn src_width_less_than_two_returns_none() {
+        let src = make_rgba(1, 10);
+        let result = std::panic::catch_unwind(|| scale_rgba(&src, 1, 10, 1, 4));
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn src_height_less_than_two_returns_none() {
+        let src = make_rgba(10, 1);
+        let result = std::panic::catch_unwind(|| scale_rgba(&src, 10, 1, 4, 1));
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn zero_by_zero_returns_none() {
+        let src: Vec<u8> = vec![];
+        let result = std::panic::catch_unwind(|| scale_rgba(&src, 0, 0, 2, 2));
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn one_by_one_returns_none() {
+        let src = make_rgba(1, 1);
+        let result = std::panic::catch_unwind(|| scale_rgba(&src, 1, 1, 2, 2));
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn target_larger_or_equal_returns_none() {
+        let src = make_rgba(4, 4);
+        let same = std::panic::catch_unwind(|| scale_rgba(&src, 4, 4, 4, 4));
+        assert!(matches!(same, Ok(None)));
+        let larger = std::panic::catch_unwind(|| scale_rgba(&src, 4, 4, 8, 8));
+        assert!(matches!(larger, Ok(None)));
+        let one_axis_larger = std::panic::catch_unwind(|| scale_rgba(&make_rgba(8, 4), 8, 4, 4, 8));
+        assert!(matches!(one_axis_larger, Ok(None)));
+    }
+
+    #[test]
+    fn src_length_mismatch_returns_none() {
+        let src = make_rgba(4, 4);
+        let short = &src[..src.len() - 1];
+        let result = std::panic::catch_unwind(|| scale_rgba(short, 4, 4, 2, 2));
+        assert!(matches!(result, Ok(None)));
     }
 
     fn decoded_dims(jpeg: &[u8]) -> (u32, u32) {
