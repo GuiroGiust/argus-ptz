@@ -727,6 +727,7 @@ mod tests {
             preset_offset: (0.0, 0.0, 0.0),
             status: CameraConnectionStatus::Disconnected,
             is_active: false,
+            uvc_image: None,
         };
         {
             let mut mgr = state.camera_manager.write().unwrap();

@@ -36,6 +36,14 @@ pub enum CurveType {
 
 // ── Core Structs ──
 
+/// Last-set UVC image property for a camera (EPIC-007 7.1.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UvcImageSetting {
+    pub value: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraSource {
     pub id: Uuid,
@@ -47,6 +55,9 @@ pub struct CameraSource {
     pub preset_offset: (f64, f64, f64),
     pub status: CameraConnectionStatus,
     pub is_active: bool,
+    /// Last-set UVC image props by prop id. Absent in older saved files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uvc_image: Option<std::collections::BTreeMap<String, UvcImageSetting>>,
 }
 
 impl Default for CameraSource {
@@ -61,6 +72,7 @@ impl Default for CameraSource {
             preset_offset: (0.0, 0.0, 0.0),
             status: CameraConnectionStatus::Disconnected,
             is_active: false,
+            uvc_image: None,
         }
     }
 }
@@ -657,6 +669,7 @@ mod serde_compat {
             preset_offset: (0.25, -0.5, 1.0),
             status: CameraConnectionStatus::Streaming,
             is_active: true,
+            uvc_image: None,
         };
         let value = serde_json::to_value(&source).expect("serialize CameraSource");
         let back: CameraSource =
@@ -725,5 +738,58 @@ mod serde_compat {
                 serde_json::to_value(&control).expect("original control json")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod uvc_image_serde {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn camera_source_without_uvc_image_field_deserializes() {
+        let mut value = serde_json::to_value(CameraSource::default()).expect("serialize default");
+        assert!(value.get("uvc_image").is_none(), "unset uvc_image is skipped");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("uvc_image");
+        let back: CameraSource = serde_json::from_value(value).expect("legacy json");
+        assert_eq!(back.uvc_image, None);
+
+        let legacy: CameraSource =
+            serde_json::from_str(r#"{"id":"11111111-1111-4111-8111-111111111111","source_name":"Old","video":{"protocol":"","source_name":"","url":""},"control":{"protocol":"Unknown","ip_address":"","port":0,"serial_port":"","default_pan_tilt_speed":0.0,"default_zoom_speed":0.0},"uvc":{"device_index":0,"width":0,"height":0,"frame_rate":0},"presets":[],"preset_offset":[0.0,0.0,0.0],"status":"Disconnected","is_active":false}"#)
+                .expect("old saved camera");
+        assert_eq!(legacy.uvc_image, None);
+    }
+
+    #[test]
+    fn uvc_image_settings_round_trip_through_json() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "brightness".to_string(),
+            UvcImageSetting {
+                value: 10,
+                auto: None,
+            },
+        );
+        map.insert(
+            "exposure".to_string(),
+            UvcImageSetting {
+                value: -5,
+                auto: Some(true),
+            },
+        );
+        let source = CameraSource {
+            uvc_image: Some(map.clone()),
+            ..CameraSource::default()
+        };
+        let json = serde_json::to_string(&source).expect("serialize");
+        let back: CameraSource = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.uvc_image, Some(map));
+
+        let value = serde_json::to_value(&source).expect("to_value");
+        assert!(value["uvc_image"]["brightness"].get("auto").is_none());
+        assert_eq!(value["uvc_image"]["exposure"]["auto"], true);
     }
 }
