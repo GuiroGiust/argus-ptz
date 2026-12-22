@@ -63,6 +63,22 @@ beforeEach(() => {
   });
 });
 
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 describe("controller store", () => {
   it("setActiveProfile invokes set_active_profile and stores the ids", async () => {
     h.invoke.mockResolvedValue(undefined);
@@ -110,6 +126,52 @@ describe("controller store", () => {
 
     expect(h.invoke).toHaveBeenCalledWith("list_controller_profiles");
     expect(useControllerStore.getState().profiles).toEqual(["Default"]);
+  });
+
+  it("refreshProfiles drops an older reply that resolves after a newer one", async () => {
+    const first = deferred<string[]>();
+    const second = deferred<string[]>();
+    h.invoke.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+
+    const p1 = useControllerStore.getState().refreshProfiles();
+    const p2 = useControllerStore.getState().refreshProfiles();
+
+    second.resolve(["Default", "Saved"]);
+    await p2;
+    expect(useControllerStore.getState().profiles).toEqual(["Default", "Saved"]);
+
+    first.resolve(["Default"]);
+    await p1;
+    expect(useControllerStore.getState().profiles).toEqual(["Default", "Saved"]);
+  });
+
+  it("refreshProfiles applies the reply when it is the latest request", async () => {
+    useControllerStore.setState({ profiles: ["Old"] });
+    const only = deferred<string[]>();
+    h.invoke.mockImplementationOnce(() => only.promise);
+
+    const p = useControllerStore.getState().refreshProfiles();
+    only.resolve(["Default", "Saved"]);
+    await p;
+
+    expect(h.invoke).toHaveBeenCalledWith("list_controller_profiles");
+    expect(useControllerStore.getState().profiles).toEqual(["Default", "Saved"]);
+  });
+
+  it("refreshProfiles ignores an older rejection after a newer reply", async () => {
+    const first = deferred<string[]>();
+    const second = deferred<string[]>();
+    h.invoke.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+
+    const p1 = useControllerStore.getState().refreshProfiles();
+    const p2 = useControllerStore.getState().refreshProfiles();
+
+    second.resolve(["Default", "Saved"]);
+    await p2;
+
+    first.reject(dto);
+    await expect(p1).resolves.toBeUndefined();
+    expect(useControllerStore.getState().profiles).toEqual(["Default", "Saved"]);
   });
 
   it("removeController clears active profile state for that controller", () => {

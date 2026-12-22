@@ -9,6 +9,9 @@ import type {
   RawReportPayload,
   VendorProfile,
 } from "../lib/constants";
+import { createLatestGuard } from "../lib/latest-request";
+
+const profilesRefreshGuard = createLatestGuard();
 
 interface ControllerState {
   controllers: ControllerInfo[];
@@ -199,10 +202,17 @@ export const useControllerStore = create<ControllerStore>()(
       }),
 
     refreshProfiles: async () => {
-      const profiles: string[] = await invoke("list_controller_profiles");
-      set((state) => {
-        state.profiles = profiles;
-      });
+      const token = profilesRefreshGuard.begin();
+      try {
+        const profiles: string[] = await invoke("list_controller_profiles");
+        if (!profilesRefreshGuard.isCurrent(token)) return;
+        set((state) => {
+          state.profiles = profiles;
+        });
+      } catch (error) {
+        if (!profilesRefreshGuard.isCurrent(token)) return;
+        throw error;
+      }
     },
 
     updateRawReport: (payload) =>
