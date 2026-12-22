@@ -278,3 +278,66 @@ describe("LatencyDashboard camera history", () => {
     expect(lastValue().textContent).toBe("61.0");
   });
 });
+
+describe("LatencyDashboard stale running query", () => {
+  function deferMountQuery(): () => (value: boolean) => void {
+    let resolveQuery: (value: boolean) => void = () => {};
+    tauri.isLatencyMonitorRunning.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveQuery = resolve;
+        }),
+    );
+    return () => resolveQuery;
+  }
+
+  async function clickToggle(name: "Start" | "Stop") {
+    fireEvent.click(screen.getByRole("button", { name }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  it("late is_latency_monitor_running false after Start keeps Stop shown", async () => {
+    const query = deferMountQuery();
+    await renderDash();
+    await clickToggle("Start");
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+
+    await act(async () => {
+      query()(false);
+    });
+
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+  });
+
+  it("late is_latency_monitor_running true after Stop keeps Start shown", async () => {
+    const query = deferMountQuery();
+    await renderDash();
+    await clickToggle("Start");
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    await clickToggle("Stop");
+    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
+
+    await act(async () => {
+      query()(true);
+    });
+
+    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
+  it("mount query still sets enabled when the user has not toggled", async () => {
+    const query = deferMountQuery();
+    await renderDash();
+    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
+
+    await act(async () => {
+      query()(true);
+    });
+
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+  });
+});
