@@ -77,7 +77,7 @@ Add a row when a mistake repeats. A rule with no enforcer is a wish; fix it at t
 |------|-------------|
 | Tauri event listeners go through `useTauriEvent` (unlisten a listener that resolves after unmount) | `src/lib/tauri-listen-owner.test.ts` (`npm test`; legacy list may only shrink) |
 | No std lock held across `.await` | `#![deny(clippy::await_holding_lock)]` in `src-tauri/src/lib.rs` |
-| Lint and type suppressions (`#[allow(..)]`, `eslint-disable`, `@ts-ignore` / `@ts-expect-error`) in `src/` and `src-tauri/src/` can only shrink; fix the warning or delete dead code, and lower the baseline when you remove one | `src/lib/suppression-ratchet.test.ts` (`npm test`; per-file count) |
+| Lint and type suppressions (`#[allow(..)]`, `#[expect(..)]`, `eslint-disable`, `@ts-ignore` / `@ts-expect-error`) in `src/` and `src-tauri/src/` can only shrink; fix the warning or delete dead code, and lower the baseline when you remove one | `src/lib/suppression-ratchet.test.ts` (`npm test`; per-file count) |
 | `nokhwa::query` runs only in `list_uvc_devices_blocking` (async wrappers `list_uvc_devices` / `resolve_uvc_device` use `spawn_blocking`) | `clippy.toml` `disallowed-methods` + `#![deny(clippy::disallowed_methods)]` in `src-tauri/src/lib.rs` |
 | Camera-list events are applied to the camera store only by `useCameraEvents`; other windows read `useCameraStore` instead of keeping a second camera list | `src/lib/camera-event-owner.test.ts` (`npm test`) |
 | Caught errors become text only through `getErrorMessage(err)` (`src/lib/error-message.ts`), never `String(err)` or `` `${err}` `` (Tauri rejects with an AppErrorDto object, which prints "[object Object]") | `src/lib/error-message-owner.test.ts` (`npm test`) |
