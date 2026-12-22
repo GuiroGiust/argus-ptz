@@ -228,7 +228,7 @@ impl VideoSource for NdiVideoSource {
             thread::Builder::new()
                 .name(format!("ndi-{}", &camera_id[..8.min(camera_id.len())]))
                 .spawn(move || {
-                    capture_loop(
+                    capture_loop(CaptureLoopArgs {
                         handle,
                         running,
                         ring,
@@ -237,7 +237,7 @@ impl VideoSource for NdiVideoSource {
                         desired_w,
                         desired_h,
                         on_failure,
-                    );
+                    });
                 })
                 .map_err(|e| AppError::VideoError(format!("NDI thread spawn failed: {e}")))?,
         );
@@ -301,7 +301,7 @@ impl VideoSource for NdiVideoSource {
 }
 
 #[cfg(windows)]
-fn capture_loop(
+struct CaptureLoopArgs {
     handle: Arc<Mutex<NdiHandle>>,
     running: Arc<AtomicBool>,
     ring: Arc<RingBuffer1<FramePacket>>,
@@ -310,7 +310,20 @@ fn capture_loop(
     desired_w: Arc<AtomicU32>,
     desired_h: Arc<AtomicU32>,
     on_failure: Option<crate::video::uvc_source::CaptureFailureSink>,
-) {
+}
+
+#[cfg(windows)]
+fn capture_loop(args: CaptureLoopArgs) {
+    let CaptureLoopArgs {
+        handle,
+        running,
+        ring,
+        camera_id,
+        mode,
+        desired_w,
+        desired_h,
+        on_failure,
+    } = args;
     let mut last_push = Instant::now() - Duration::from_secs(1);
     let mut tracker = FailureTracker::default();
     let mut no_video = NoVideoWatch::new(Instant::now(), NO_VIDEO_TIMEOUT);
