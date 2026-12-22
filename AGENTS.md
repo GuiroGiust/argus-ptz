@@ -44,7 +44,7 @@ Load the matching skill before deep implementation.
 | TypeScript check | `tsc --noEmit` | No npm script — run manually |
 | Frontend unit tests | `npm test` | Vitest pure tests under `src/**/*.test.ts` |
 
-No frontend test framework. After Rust changes: `cargo clippy`. After TS changes: `tsc --noEmit`.
+After Rust changes: `cargo clippy --all-targets -- -D warnings` and `cargo test --lib`. After TS changes: `npx tsc --noEmit` and `npm test` (guard tests live in `src/lib/*-owner.test.ts` and `src/lib/*-ratchet.test.ts`).
 
 ## Architecture (Not Obvious from Filenames)
 
@@ -77,5 +77,11 @@ Add a row when a mistake repeats. A rule with no enforcer is a wish; fix it at t
 |------|-------------|
 | Tauri event listeners go through `useTauriEvent` (unlisten a listener that resolves after unmount) | `src/lib/tauri-listen-owner.test.ts` (`npm test`; legacy list may only shrink) |
 | No std lock held across `.await` | `#![deny(clippy::await_holding_lock)]` in `src-tauri/src/lib.rs` |
-| Lint and type suppressions (`#[allow(..)]`, `eslint-disable`, `@ts-ignore` / `@ts-expect-error`) in `src/` and `src-tauri/src/` can only shrink; fix the warning or delete dead code, and lower the baseline when you remove one | `src/lib/suppression-ratchet.test.ts` (`npm test`; per-file count) |
+| Lint and type suppressions (`#[allow(..)]`, `#[expect(..)]`, `eslint-disable`, `@ts-ignore` / `@ts-expect-error`) in `src/` and `src-tauri/src/` can only shrink; fix the warning or delete dead code, and lower the baseline when you remove one | `src/lib/suppression-ratchet.test.ts` (`npm test`; per-file count) |
 | `nokhwa::query` runs only in `list_uvc_devices_blocking` (async wrappers `list_uvc_devices` / `resolve_uvc_device` use `spawn_blocking`) | `clippy.toml` `disallowed-methods` + `#![deny(clippy::disallowed_methods)]` in `src-tauri/src/lib.rs` |
+| Camera-list events are applied to the camera store only by `useCameraEvents`; other windows read `useCameraStore` instead of keeping a second camera list | `src/lib/camera-event-owner.test.ts` (`npm test`) |
+| Caught errors become text only through `getErrorMessage(err)` (`src/lib/error-message.ts`), never `String(err)` or `` `${err}` `` (Tauri rejects with an AppErrorDto object, which prints "[object Object]") | `src/lib/error-message-owner.test.ts` (`npm test`) |
+| Every theme color built from a CSS variable in `tailwind.config.js` wraps it as `color-mix(in srgb, var(--x) calc(<alpha-value> * 100%), transparent)` so Tailwind `/NN` opacity modifiers emit CSS | `src/lib/tailwind-theme-alpha.test.ts` (`npm test`) |
+| Every `invoke("...")` names a command registered in `generate_handler!`, and `EVENTS`/`COMMANDS` in `src/lib/constants.ts` match Rust `events.rs`/`lib.rs` | `src/lib/ipc-contract.test.ts` (`npm test`) |
+| Before adding a helper, list, listener, or emit path, reuse the existing owner (search for the nearest existing one); do not copy a component's local state pattern into a second window | review (judgment; the owner tests above catch the known cases) |
+| Do not commit screenshots, videos, or other binaries outside `src-tauri/icons/`, and do not add one-off scripts that depend on tools installed outside the repo (e.g. `/tmp/...`) | review (judgment) |

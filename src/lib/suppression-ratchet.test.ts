@@ -13,7 +13,7 @@ const sources = {
 };
 
 const SUPPRESSION =
-  /#!?\[[^\]\n]*\ballow\(|eslint-disable|@ts-(?:ignore|expect-error|nocheck)/g;
+  /#!?\[[^\]\n]*\b(?:allow|expect)\(|eslint-disable|@ts-(?:ignore|expect-error|nocheck)/g;
 
 // Shrink-only. Per-file count of lint and type suppressions at the time this ratchet landed.
 // Lower a number when you remove a suppression. Raising one needs a human's approval, a reason
@@ -23,7 +23,8 @@ const BASELINE: Record<string, number> = {
   "../../src-tauri/src/commands/monitoring_memory.rs": 2,
   "../../src-tauri/src/commands/video_commands.rs": 1,
   "../../src-tauri/src/models/mod.rs": 1,
-  "../../src-tauri/src/services/mod.rs": 1,
+  // +1: temporary EPIC-006-PID #[cfg_attr(not(test), expect(dead_code))] until US-006-2 2.2+ wires it in.
+  "../../src-tauri/src/services/mod.rs": 2,
   "../../src-tauri/src/transports/mod.rs": 8,
   "../../src-tauri/src/transports/traits.rs": 1,
   "../../src-tauri/src/transports/uvc_control.rs": 6,
@@ -51,13 +52,21 @@ function counts(): Record<string, number> {
 describe("lint and type suppressions only shrink", () => {
   const found = counts();
 
+  it("catches #[expect(..)] and cfg_attr expect attributes", () => {
+    expect("#[expect(dead_code)]".match(SUPPRESSION)).not.toBeNull();
+    expect(
+      "#[cfg_attr(not(test), expect(dead_code))]".match(SUPPRESSION),
+    ).not.toBeNull();
+    expect('value.expect("msg")'.match(SUPPRESSION)).toBeNull();
+  });
+
   it("adds none beyond the baseline", () => {
     const grew = Object.entries(found)
       .filter(([path, n]) => n > (BASELINE[path] ?? 0))
       .map(([path, n]) => `${path}: ${n} > ${BASELINE[path] ?? 0}`);
     expect(
       grew,
-      "New #[allow(..)], eslint-disable, or @ts-ignore. Fix the warning, or delete the dead code it hides, instead of suppressing it.",
+      "New #[allow(..)] / #[expect(..)], eslint-disable, or @ts-ignore. Fix the warning, or delete the dead code it hides, instead of suppressing it.",
     ).toEqual([]);
   });
 
