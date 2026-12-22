@@ -23,7 +23,8 @@ const BASELINE: Record<string, number> = {
   "../../src-tauri/src/commands/monitoring_memory.rs": 2,
   "../../src-tauri/src/commands/video_commands.rs": 1,
   "../../src-tauri/src/models/mod.rs": 1,
-  "../../src-tauri/src/services/mod.rs": 1,
+  // +1: temporary EPIC-006-PID #[cfg_attr(not(test), expect(dead_code))] until US-006-2 2.2+ wires it in.
+  "../../src-tauri/src/services/mod.rs": 2,
   "../../src-tauri/src/transports/mod.rs": 8,
   "../../src-tauri/src/transports/traits.rs": 1,
   "../../src-tauri/src/transports/uvc_control.rs": 6,
