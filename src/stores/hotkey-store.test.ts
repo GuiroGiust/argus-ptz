@@ -81,3 +81,135 @@ describe("hotkey store errors", () => {
     expect(h.invoke).toHaveBeenCalledWith("reset_hotkey_defaults");
   });
 });
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const staleBindings: Record<string, HotkeyChord> = {
+  "Tilt Up": { ctrl: false, alt: true, shift: false, key: "KeyW" },
+};
+
+const mutatedBindings: Record<string, HotkeyChord> = {
+  "Pan Left": { ctrl: false, alt: false, shift: false, key: "KeyQ" },
+};
+
+/** Loads read from the given deferreds in call order; mutations resolve with mutatedBindings. */
+function routeInvokes(loads: Deferred<Record<string, HotkeyChord>>[]) {
+  let loadIndex = 0;
+  h.invoke.mockImplementation(async (cmd: string) => {
+    if (cmd === "get_hotkey_bindings") return loads[loadIndex++].promise;
+    if (cmd === "set_hotkey_binding") return { bindings: mutatedBindings, replaced_action: null };
+    return mutatedBindings;
+  });
+}
+
+function expectMutated() {
+  const s = useHotkeyStore.getState();
+  expect(s.bindings).toEqual(mutatedBindings);
+  expect(s.loaded).toBe(true);
+  expect(s.loading).toBe(false);
+  expect(s.error).toBeNull();
+}
+
+describe("hotkey store load race", () => {
+  it("late_load_reply_does_not_rewind_setBinding", async () => {
+    const load = deferred<Record<string, HotkeyChord>>();
+    routeInvokes([load]);
+
+    const loading = useHotkeyStore.getState().loadBindings();
+    expect(useHotkeyStore.getState().loading).toBe(true);
+
+    await useHotkeyStore.getState().setBinding("Pan Left", chord);
+    expectMutated();
+
+    load.resolve(staleBindings);
+    await loading;
+    expectMutated();
+  });
+
+  it("late_load_error_does_not_rewind_setBinding_to_defaults", async () => {
+    const load = deferred<Record<string, HotkeyChord>>();
+    routeInvokes([load]);
+
+    const loading = useHotkeyStore.getState().loadBindings();
+    await useHotkeyStore.getState().setBinding("Pan Left", chord);
+    expectMutated();
+
+    load.reject(dto);
+    await loading;
+    expectMutated();
+    expect(useHotkeyStore.getState().bindings).not.toEqual(defaultHotkeyBindings());
+  });
+
+  it("late_load_reply_does_not_rewind_clearBinding_or_resetDefaults", async () => {
+    for (const mutate of [
+      () => useHotkeyStore.getState().clearBinding("Pan Left"),
+      () => useHotkeyStore.getState().resetDefaults(),
+    ]) {
+      useHotkeyStore.setState({ bindings: defaultHotkeyBindings(), loaded: false, loading: false, error: null });
+      const load = deferred<Record<string, HotkeyChord>>();
+      routeInvokes([load]);
+
+      const loading = useHotkeyStore.getState().loadBindings();
+      await mutate();
+      expectMutated();
+
+      load.resolve(staleBindings);
+      await loading;
+      expectMutated();
+    }
+  });
+
+  it("overlapping_loadBindings_keeps_latest_reply", async () => {
+    const first = deferred<Record<string, HotkeyChord>>();
+    const second = deferred<Record<string, HotkeyChord>>();
+    routeInvokes([first, second]);
+
+    const load1 = useHotkeyStore.getState().loadBindings();
+    const load2 = useHotkeyStore.getState().loadBindings();
+
+    second.resolve(mutatedBindings);
+    await load2;
+    expectMutated();
+
+    first.resolve(staleBindings);
+    await load1;
+    expectMutated();
+
+    const third = deferred<Record<string, HotkeyChord>>();
+    const fourth = deferred<Record<string, HotkeyChord>>();
+    routeInvokes([third, fourth]);
+    const load3 = useHotkeyStore.getState().loadBindings();
+    const load4 = useHotkeyStore.getState().loadBindings();
+    fourth.resolve(mutatedBindings);
+    await load4;
+    third.reject(dto);
+    await load3;
+    expectMutated();
+  });
+
+  it("normal_loadBindings_sets_bindings_loaded_and_clears_loading", async () => {
+    h.invoke.mockResolvedValue(loadedBindings);
+
+    await useHotkeyStore.getState().loadBindings();
+
+    const s = useHotkeyStore.getState();
+    expect(s.bindings).toEqual(loadedBindings);
+    expect(s.loaded).toBe(true);
+    expect(s.loading).toBe(false);
+    expect(s.error).toBeNull();
+  });
+});
