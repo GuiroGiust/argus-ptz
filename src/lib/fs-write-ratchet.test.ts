@@ -126,6 +126,22 @@ function countFsWrites(src: string): number {
   return productionCode(src).match(FS_WRITE)?.length ?? 0;
 }
 
+const CORRUPT = /\.corrupt-/g;
+const PERSIST_FILE = "../../src-tauri/src/models/persist.rs";
+
+function countCorruptLiterals(src: string): number {
+  return productionCode(src).match(CORRUPT)?.length ?? 0;
+}
+
+/** Non-persist Rust files whose non-test code contains a `.corrupt-` literal. persist.rs owns quarantine naming. */
+function corruptOffenders(files: Record<string, string>): string[] {
+  return Object.entries(files)
+    .filter(([path]) => path !== PERSIST_FILE)
+    .map(([path, src]) => ({ path, n: countCorruptLiterals(src) }))
+    .filter(({ n }) => n > 0)
+    .map(({ path, n }) => `${path}: ${n}`);
+}
+
 function counts(): Record<string, number> {
   const found: Record<string, number> = {};
   for (const [path, source] of Object.entries(sources)) {
@@ -190,6 +206,38 @@ describe("non-test fs::write( calls in src-tauri/src only shrink", () => {
     expect(
       shrank,
       "fs::write( calls were removed. Lower these numbers in BASELINE (or delete the entry) in src/lib/fs-write-ratchet.test.ts.",
+    ).toEqual([]);
+  });
+});
+
+describe("non-test .corrupt- quarantine literals live only in models/persist.rs", () => {
+  it("rejects .corrupt- in a non-persist file", () => {
+    const files = { "../../src-tauri/src/models/hotkeys.rs": 'let b = format!("{base}.corrupt-{secs}");' };
+    expect(corruptOffenders(files)).toEqual(["../../src-tauri/src/models/hotkeys.rs: 1"]);
+    expect(countCorruptLiterals('name.starts_with("HotkeyBindings.json.corrupt-")')).toBe(1);
+  });
+
+  it("ignores .corrupt- inside #[cfg(test)] modules", () => {
+    const src = '#[cfg(test)]\nmod tests {\n  fn t() { assert!(n.starts_with("x.json.corrupt-")); }\n}\n';
+    expect(countCorruptLiterals(src)).toBe(0);
+    expect(corruptOffenders({ "../../src-tauri/src/services/obs_service.rs": src })).toEqual([]);
+  });
+
+  it("ignores .corrupt- inside // and /* */ comments", () => {
+    expect(countCorruptLiterals("/// renamed aside with a .corrupt-<unix_secs>\nfn a() {}")).toBe(0);
+    expect(countCorruptLiterals("/* .corrupt- /* nested */ .corrupt- */\nfn a() {}")).toBe(0);
+  });
+
+  it("allows .corrupt- in src-tauri/src/models/persist.rs", () => {
+    expect(sources[PERSIST_FILE]).toBeDefined();
+    expect(countCorruptLiterals(sources[PERSIST_FILE] ?? "")).toBeGreaterThan(0);
+    expect(corruptOffenders({ [PERSIST_FILE]: 'let c = format!("{base}.corrupt-{secs}");' })).toEqual([]);
+  });
+
+  it("finds no .corrupt- outside persist.rs", () => {
+    expect(
+      corruptOffenders(sources),
+      "Non-test .corrupt- quarantine literal outside src-tauri/src/models/persist.rs. Use crate::models::persist (quarantine_corrupt_file / corrupt_backup_path) instead of building .corrupt- names yourself.",
     ).toEqual([]);
   });
 });
