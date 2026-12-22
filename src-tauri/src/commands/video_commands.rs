@@ -2088,7 +2088,8 @@ mod reconnect_lifecycle_tests {
             cam
         };
         cm.write().unwrap().update_camera(snapshot).unwrap();
-        assert_eq!(status(&cm, &id), "Disconnected");
+        // update_camera preserves the stored runtime status, so the stale snapshot is ignored.
+        assert_eq!(status(&cm, &id), "Connecting");
 
         assert!(!start_cancelled(&cm, &id, epoch));
         let (s, _ring, _cancel) = session();

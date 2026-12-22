@@ -233,6 +233,9 @@ impl CameraManager {
                 source.id
             )));
         }
+        // Runtime state is never taken from the caller (IPC, import, ...).
+        source.is_active = false;
+        source.status = CameraConnectionStatus::Disconnected;
         self.cameras.insert(source.id, source.clone());
         self.save();
         info!(id = %source.id, "Camera added");
@@ -246,6 +249,9 @@ impl CameraManager {
         };
         // Only record_uvc_image_prop writes uvc_image; full-record saves keep the stored value.
         source.uvc_image = existing.uvc_image.clone();
+        // Same for live runtime state: a config update must not clobber it.
+        source.is_active = existing.is_active;
+        source.status = existing.status.clone();
         self.cameras.insert(id, source);
         self.save();
         info!(id = %id, "Camera updated");
@@ -1171,6 +1177,7 @@ mod tests {
         {
             let mut manager = CameraManager::load(data_dir.clone()).unwrap();
             manager.add_camera(source).unwrap();
+            manager.set_active_camera(id).unwrap();
         }
         assert!(corrupt_backups(dir.path()).is_empty());
 
@@ -1858,5 +1865,64 @@ mod tests {
         manager.update_camera(incoming).unwrap();
 
         assert!(manager.get_camera(&id).unwrap().uvc_image.is_none());
+    }
+
+    #[test]
+    fn add_camera_clears_runtime_active_and_status() {
+        let (mut manager, _dir) = create_manager();
+        let a = create_test_source("A");
+        let a_id = a.id;
+        manager.add_camera(a).unwrap();
+        manager.set_active_camera(a_id).unwrap();
+
+        let mut b = create_test_source("B");
+        b.is_active = true;
+        b.status = CameraConnectionStatus::Streaming;
+        let b_id = b.id;
+        manager.add_camera(b).unwrap();
+
+        let stored = manager.get_camera(&b_id).unwrap();
+        assert!(!stored.is_active);
+        assert!(matches!(
+            stored.status,
+            CameraConnectionStatus::Disconnected
+        ));
+        assert_eq!(manager.get_active_camera_id(), Some(a_id));
+        assert!(manager.get_camera(&a_id).unwrap().is_active);
+    }
+
+    #[test]
+    fn update_camera_preserves_runtime_active_and_status() {
+        let (mut manager, _dir) = create_manager();
+        let a = create_test_source("A");
+        let a_id = a.id;
+        let c = create_test_source("C");
+        let c_id = c.id;
+        manager.add_camera(a).unwrap();
+        manager.add_camera(c).unwrap();
+        manager.set_active_camera(a_id).unwrap();
+        manager.update_camera_status(&a_id, CameraConnectionStatus::Streaming);
+
+        let mut renamed = manager.get_camera(&a_id).unwrap().clone();
+        renamed.source_name = "A renamed".into();
+        renamed.is_active = false;
+        renamed.status = CameraConnectionStatus::Disconnected;
+        manager.update_camera(renamed).unwrap();
+        let stored = manager.get_camera(&a_id).unwrap();
+        assert_eq!(stored.source_name, "A renamed");
+        assert!(stored.is_active);
+        assert!(matches!(stored.status, CameraConnectionStatus::Streaming));
+
+        let mut incoming = manager.get_camera(&c_id).unwrap().clone();
+        incoming.is_active = true;
+        incoming.status = CameraConnectionStatus::Connected;
+        manager.update_camera(incoming).unwrap();
+        let stored = manager.get_camera(&c_id).unwrap();
+        assert!(!stored.is_active);
+        assert!(matches!(
+            stored.status,
+            CameraConnectionStatus::Disconnected
+        ));
+        assert_eq!(manager.get_active_camera_id(), Some(a_id));
     }
 }
