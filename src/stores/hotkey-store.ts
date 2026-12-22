@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../lib/error-message";
 import type { HotkeyChord } from "../lib/hotkeys";
 import { canonicalizeChord, defaultHotkeyBindings } from "../lib/hotkeys";
+import { createLatestGuard } from "../lib/latest-request";
 
 interface SetHotkeyResult {
   bindings: Record<string, HotkeyChord>;
@@ -22,6 +23,9 @@ function normalizeBindings(
   }
   return out;
 }
+
+/** Stale get_hotkey_bindings replies/errors must not overwrite newer loads or mutations. */
+const loadGuard = createLatestGuard();
 
 interface HotkeyState {
   /** action → chord (only bound actions). */
@@ -66,18 +70,21 @@ export const useHotkeyStore = create<HotkeyStore>()(
       }),
 
     loadBindings: async () => {
+      const token = loadGuard.begin();
       set((state) => {
         state.loading = true;
         state.error = null;
       });
       try {
         const bindings = await invoke<Record<string, HotkeyChord>>("get_hotkey_bindings");
+        if (!loadGuard.isCurrent(token)) return;
         set((state) => {
           state.bindings = normalizeBindings(bindings);
           state.loaded = true;
           state.loading = false;
         });
       } catch (e) {
+        if (!loadGuard.isCurrent(token)) return;
         set((state) => {
           state.bindings = defaultHotkeyBindings();
           state.loaded = true;
@@ -92,9 +99,12 @@ export const useHotkeyStore = create<HotkeyStore>()(
         action,
         chord,
       });
+      loadGuard.invalidate();
       set((state) => {
         state.bindings = normalizeBindings(result.bindings);
         state.recordingAction = null;
+        state.loaded = true;
+        state.loading = false;
       });
       return result.replaced_action ?? null;
     },
@@ -103,17 +113,23 @@ export const useHotkeyStore = create<HotkeyStore>()(
       const bindings = await invoke<Record<string, HotkeyChord>>("clear_hotkey_binding", {
         action,
       });
+      loadGuard.invalidate();
       set((state) => {
         state.bindings = normalizeBindings(bindings);
         if (state.recordingAction === action) state.recordingAction = null;
+        state.loaded = true;
+        state.loading = false;
       });
     },
 
     resetDefaults: async () => {
       const bindings = await invoke<Record<string, HotkeyChord>>("reset_hotkey_defaults");
+      loadGuard.invalidate();
       set((state) => {
         state.bindings = normalizeBindings(bindings);
         state.recordingAction = null;
+        state.loaded = true;
+        state.loading = false;
       });
     },
   })),
