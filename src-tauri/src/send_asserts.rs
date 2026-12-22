@@ -276,5 +276,7 @@ fn video_command_futures_are_send() {
             on_frame,
         )
     });
-    prove!(|state: State<'_, AppState>| crate::commands::video_commands::stop_video_preview(state));
+    prove!(|state: State<'_, AppState>, token: Option<u64>| {
+        crate::commands::video_commands::stop_video_preview(state, token)
+    });
 }

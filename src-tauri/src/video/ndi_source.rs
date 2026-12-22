@@ -81,12 +81,6 @@ impl NdiVideoSource {
     }
 }
 
-// Keeps the builder referenced until video_commands wires the NDI failure sink.
-const _: fn(
-    NdiVideoSource,
-    crate::video::uvc_source::CaptureFailureSink,
-) -> NdiVideoSource = NdiVideoSource::with_failure_sink;
-
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrameToFree {
