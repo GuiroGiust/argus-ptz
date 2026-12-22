@@ -408,3 +408,41 @@ describe("PresetGrid save and delete", () => {
     expect(cameraState.fetchCameras).not.toHaveBeenCalled();
   });
 });
+
+describe("PresetGrid add preset name", () => {
+  it("failed add keeps the typed preset name", async () => {
+    seedPresets(preset());
+    tauri.savePreset.mockRejectedValueOnce({
+      code: "Internal",
+      message: "preset save failed",
+      detail: null,
+    });
+    render(<PresetGrid />);
+
+    const input = screen.getByLabelText<HTMLInputElement>("New preset name");
+    fireEvent.change(input, { target: { value: "Door" } });
+    fireEvent.click(screen.getByRole("button", { name: "+ Add" }));
+    await settle();
+
+    expect(tauri.savePreset).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe("Door");
+    expect(screen.getByText("preset save failed")).toBeTruthy();
+  });
+
+  it("successful add clears the typed preset name", async () => {
+    seedPresets(preset());
+    tauri.savePreset.mockResolvedValueOnce(undefined);
+    render(<PresetGrid />);
+
+    const input = screen.getByLabelText<HTMLInputElement>("New preset name");
+    fireEvent.change(input, { target: { value: "Door" } });
+    fireEvent.click(screen.getByRole("button", { name: "+ Add" }));
+    await settle();
+
+    expect(tauri.savePreset).toHaveBeenCalledWith(
+      "cam-1",
+      expect.objectContaining({ number: 2, name: "Door" }),
+    );
+    expect(input.value).toBe("");
+  });
+});

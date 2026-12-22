@@ -67,8 +67,8 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
   );
 
   const handleSaveSlot = useCallback(
-    async (number: number, name?: string) => {
-      if (!activeCameraId || !activeCamera || busy) return;
+    async (number: number, name?: string): Promise<boolean> => {
+      if (!activeCameraId || !activeCamera || busy) return false;
       setBusy(true);
       setError(null);
       try {
@@ -82,8 +82,10 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
           focus: existing?.focus ?? 0,
         });
         // save_preset emits camera-updated; use-camera-events upserts the camera.
+        return true;
       } catch (e) {
         setError(getErrorMessage(e));
+        return false;
       } finally {
         setBusy(false);
       }
@@ -106,8 +108,8 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
     if (!activeCameraId) return;
     const next =
       presets.length === 0 ? 1 : Math.max(...presets.map((p) => p.number)) + 1;
-    await handleSaveSlot(next, newName || `Preset ${next}`);
-    setNewName("");
+    const saved = await handleSaveSlot(next, newName || `Preset ${next}`);
+    if (saved) setNewName("");
   }, [activeCameraId, presets, handleSaveSlot, newName]);
 
   const handleDelete = useCallback(
