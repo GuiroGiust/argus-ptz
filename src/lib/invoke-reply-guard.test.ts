@@ -638,89 +638,61 @@ export interface ComponentReplySite {
   line: number;
 }
 
-const BT = String.fromCharCode(96);
-
 interface Span {
   start: number;
   end: number;
-  nameStart: number;
+  name: string;
 }
 
 const DECL_RE =
   /\b(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(|\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=|\b([A-Za-z_$][\w$]*)\s*:\s*(?:async\b|\()/g;
 
-function isQuote(ch: string | undefined): boolean {
-  return ch === "'" || ch === '"' || ch === BT;
+function isQuote(ch: string): boolean {
+  return ch === "'" || ch === '"' || ch.charCodeAt(0) === 96;
 }
 
+/** Named function/arrow/method bodies: block bodies, plus expression-bodied arrows up to ";". */
 function namedFunctionSpans(s: string): Span[] {
   const spans: Span[] = [];
-  const re = new RegExp(DECL_RE.source, "g");
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(s)) !== null) {
+  for (const m of s.matchAll(DECL_RE)) {
     let i = m.index + m[0].length;
     let paren = m[0].endsWith("(") ? 1 : 0;
     let arrow = false;
-    let arrowBody = -1;
-    let open = -1;
-    while (i < s.length) {
+    let body = -1;
+    for (; i < s.length; i += 1) {
       const ch = s[i];
       if (isQuote(ch)) {
-        i = skipString(s, i);
-        continue;
-      }
-      if (ch === "(") paren += 1;
-      if (ch === ")") {
-        paren -= 1;
-        if (paren < 0) break;
-      }
-      if (paren <= 0 && ch === ";") break;
-      if (ch === "=" && s[i + 1] === ">") {
+        i = skipString(s, i) - 1;
+      } else if (ch === "(") {
+        paren += 1;
+      } else if (ch === ")" && (paren -= 1) < 0) {
+        break;
+      } else if (paren <= 0 && ch === ";") {
+        break;
+      } else if (ch === "=" && s[i + 1] === ">") {
         arrow = true;
-        arrowBody = i + 2;
-      }
-      if (ch === "{" && (paren <= 0 || arrow)) {
-        open = i;
+        body = i + 2;
+      } else if (ch === "{" && (paren <= 0 || arrow)) {
+        const end = scanBalanced(s, i, "{", "}");
+        if (end !== -1) spans.push({ start: i, end, name: m[1] ?? m[2] ?? m[3] });
         break;
       }
-      i += 1;
     }
-    if (open === -1) {
-      if (!arrow) continue;
-      // Expression-bodied arrow: body runs to the ";" at the same depth.
-      let j = i;
-      let depth = 0;
-      while (j < s.length) {
-        const ch = s[j];
-        if (ch === "'" || ch === '"' || ch === BT) {
-          j = skipString(s, j);
-          continue;
-        }
-        if (ch === "(" || ch === "[" || ch === "{") depth += 1;
-        if (ch === ")" || ch === "]" || ch === "}") {
-          if (depth === 0) break;
-          depth -= 1;
-        }
-        if (ch === ";" && depth === 0) break;
-        j += 1;
-      }
-      spans.push({ start: arrowBody, end: j, nameStart: m.index });
-      continue;
+    if (!arrow || (i < s.length && s[i] === "{")) continue;
+    if (body === -1 || i <= body) continue;
+    // Expression body ends where the scan stopped (";" or enclosing close bracket).
+    let j = body;
+    let depth = 0;
+    for (; j < s.length; j += 1) {
+      const ch = s[j];
+      if (isQuote(ch)) j = skipString(s, j) - 1;
+      else if ("([{".includes(ch)) depth += 1;
+      else if (")]}".includes(ch) && (depth === 0 || (depth -= 1) < 0)) break;
+      else if (ch === ";" && depth === 0) break;
     }
-    const end = scanBalanced(s, open, "{", "}");
-    if (end === -1) continue;
-    spans.push({ start: open, end, nameStart: m.index });
+    spans.push({ start: body, end: j, name: m[1] ?? m[2] ?? m[3] });
   }
   return spans;
-}
-
-function spanName(s: string, span: Span): string {
-  const head = s.slice(span.nameStart, span.start);
-  const m =
-    /^(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)|^(?:const|let)\s+([A-Za-z_$][\w$]*)|^([A-Za-z_$][\w$]*)/.exec(
-      head,
-    );
-  return m ? (m[1] ?? m[2] ?? m[3]) : "(anonymous)";
 }
 
 function innermost<T extends { start: number; end: number }>(spans: T[], at: number): T | undefined {
@@ -735,13 +707,12 @@ const STATE_SETTER = "(?:set[A-Z]\\w*|upsert\\w*|apply[A-Z]\\w*|update[A-Z]\\w*|
 const SETTER_CALL = new RegExp("(^|[^\\w$.])" + STATE_SETTER + "\\s*\\(");
 const MEMBER_SETTER_CALL = new RegExp("\\." + STATE_SETTER + "\\s*\\(");
 const SETTER_REF = new RegExp("(^|\\.)" + STATE_SETTER + "$");
-const HELPER_GUARD = /\bisCurrent\s*\(|\bcancelled\b|\bmountedRef\b/;
-const GUARD = /\bisCurrent\s*\(|\bcancelled\b|\bmountedRef\b|\b\w*(?:Gen|Seq|Epoch)\w*\b/;
+const GUARD = /\bisCurrent\s*\(|\bcancelled\b|\bmountedRef\b|(?:\b\w*(?:Gen|Seq|Epoch)\w*(?:\.current|\[[^\]]*\])?\s*(?:===|!==|==|!=)|(?:===|!==|==|!=)\s*\b\w*(?:Gen|Seq|Epoch)\w*(?:\.current|\[[^\]]*\])?)/;
 
 function localBodies(s: string, spans: Span[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const sp of spans) {
-    const name = spanName(s, sp);
+    const name = sp.name;
     map.set(name, (map.get(name) ?? "") + s.slice(sp.start, sp.end + 1));
   }
   return map;
@@ -764,7 +735,7 @@ function hasGuard(text: string, locals: Map<string, string>): boolean {
   if (GUARD.test(text)) return true;
   return calledNames(text).some((n) => {
     const body = locals.get(n);
-    return body !== undefined && HELPER_GUARD.test(body);
+    return body !== undefined && GUARD.test(body);
   });
 }
 
@@ -789,11 +760,12 @@ function componentQueryNames(s: string, helpers: ReadonlySet<string>, spans: Spa
   names.add("invoke");
   const base = queryCallRe(names);
   for (const sp of spans) {
-    const head = s.slice(Math.max(0, sp.nameStart - 6), sp.start);
+    const decl = s.lastIndexOf(sp.name, sp.start);
+    const head = s.slice(Math.max(0, decl - 16), sp.start);
     if (!/\basync\b/.test(head)) continue;
     const body = s.slice(sp.start, sp.end + 1);
     base.lastIndex = 0;
-    if (base.test(body)) names.add(spanName(s, sp));
+    if (base.test(body)) names.add(sp.name);
   }
   return names;
 }
@@ -857,7 +829,7 @@ export function findUnguardedComponentReplies(
 
   const nameAt = (at: number): string => {
     const sp = innermost(spans, at);
-    return sp ? spanName(s, sp) : "(anonymous)";
+    return sp ? sp.name : "(anonymous)";
   };
 
   let m: RegExpExecArray | null;
@@ -927,6 +899,10 @@ const COMPONENT_REPLY_BASELINE: Record<string, { count: number; reason: string }
   "../components/config/camera-config-dialog.tsx#handleSave": {
     count: 1,
     reason: "add_camera reply selects the created camera; only savingRef blocks overlap, no stale-reply check",
+  },
+  "../components/config/camera-config-dialog.tsx#handleDelete": {
+    count: 1,
+    reason: "remove_camera completion resets the form via setControlFormGen/selection setters, no stale-reply check",
   },
   "../components/config/control-connection-form.tsx#refreshSerialPorts": {
     count: 1,
@@ -1103,5 +1079,35 @@ describe("findUnguardedComponentReplies", () => {
       "    };",
     ].join("\n");
     expect(findUnguardedComponentReplies(source, helpers)).toEqual([]);
+  });
+  it("flags an await whose only later Gen call is a setter (setControlFormGen)", () => {
+    const source = [
+      "  async function handleDelete() {",
+      "    try {",
+      "      await removeCamera(selectedCamera.id);",
+      "      setControlFormGen((generation) => generation + 1);",
+      "      setSelectedId(null);",
+      "      setEditSource(emptyCameraSource());",
+      "      setIsNew(true);",
+      "    } finally {",
+      "      setSaving(false);",
+      "    }",
+      "  }",
+    ].join("\n");
+    expect(findUnguardedComponentReplies(source, new Set(["removeCamera"]))).toEqual([
+      { name: "handleDelete", line: 3 },
+    ]);
+  });
+
+  it("allows an awaited reply checked by a generation comparison", () => {
+    const source = [
+      "  async function handleLoad(name: string) {",
+      "    const gen = formGenRef.current;",
+      "    const cp = await loadControllerProfile(name);",
+      "    if (gen !== formGenRef.current) return;",
+      "    setProfile(cp);",
+      "  }",
+    ].join("\n");
+    expect(findUnguardedComponentReplies(source, new Set(["loadControllerProfile"]))).toEqual([]);
   });
 });
