@@ -72,7 +72,6 @@ export function TrackingOverlay(props: TrackingOverlayProps): ReactElement | nul
         {visible.map((box, index) => {
           if (box.label === undefined) return null;
           const key = `${index}-${box.x}-${box.y}-${box.w}-${box.h}-label`;
-          const above = box.y > 0;
 
           return (
             <span
@@ -81,8 +80,8 @@ export function TrackingOverlay(props: TrackingOverlayProps): ReactElement | nul
               style={{
                 color: labelColor,
                 left: `${box.x * 100}%`,
-                top: `${box.y * 100}%`,
-                ...(above ? { transform: "translateY(-100%)" } : {}),
+                top: `max(14px, ${box.y * 100}%)`,
+                transform: "translateY(-100%)",
               }}
             >
               {`${box.label} ${Math.round(box.confidence * 100)}%`}

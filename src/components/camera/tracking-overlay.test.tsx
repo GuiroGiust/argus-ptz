@@ -120,8 +120,8 @@ describe("TrackingOverlay", () => {
     expect(svg?.querySelector("text")).toBeNull();
   });
 
-  it("places the label above the box, or below it when the box is at the top", () => {
-    const { container } = render(
+  it("places the label above the box, clamped inside the inner box near the top", () => {
+    const html = renderToStaticMarkup(
       <TrackingOverlay
         enabled={true}
         frameWidth={1920}
@@ -130,18 +130,26 @@ describe("TrackingOverlay", () => {
         boxes={[
           { x: 0.1, y: 0.2, w: 0.3, h: 0.4, confidence: 0.87, label: "person" },
           { x: 0.3, y: 0, w: 0.2, h: 0.2, confidence: 0.9, label: "car" },
+          { x: 0.5, y: 0.005, w: 0.2, h: 0.2, confidence: 0.8, label: "dog" },
         ]}
       />,
     );
 
-    const labels = Array.from(container.querySelectorAll("span")) as HTMLElement[];
-    expect(labels).toHaveLength(2);
+    const root = document.createElement("div");
+    root.innerHTML = html;
+    const labels = Array.from(root.querySelectorAll("span")) as HTMLElement[];
+    const topOf = (el: HTMLElement) =>
+      el.getAttribute("style")?.match(/top:([^;]+)/)?.[1] ?? el.style.top;
+    expect(labels).toHaveLength(3);
     expect(labels[0].textContent).toBe("person 87%");
-    expect(labels[0].style.top).toBe("20%");
+    expect(topOf(labels[0])).toBe("max(14px, 20%)");
     expect(labels[0].style.transform).toBe("translateY(-100%)");
     expect(labels[1].textContent).toBe("car 90%");
-    expect(labels[1].style.top).toBe("0%");
-    expect(labels[1].style.transform).not.toContain("translateY(-100%)");
+    expect(topOf(labels[1])).toBe("max(14px, 0%)");
+    expect(labels[1].style.transform).toBe("translateY(-100%)");
+    expect(labels[2].textContent).toBe("dog 80%");
+    expect(topOf(labels[2])).toBe("max(14px, 0.5%)");
+    expect(labels[2].style.transform).toBe("translateY(-100%)");
   });
 
   it("sizes the inner box to the frame aspect ratio", () => {
