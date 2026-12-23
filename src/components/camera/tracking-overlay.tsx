@@ -26,46 +26,70 @@ export function TrackingOverlay(props: TrackingOverlayProps): ReactElement | nul
   const visible = boxes.filter((box) => box.confidence >= minConfidence);
   if (visible.length === 0) return null;
 
+  const ar = frameWidth / frameHeight;
+  const labelColor = "var(--color-accent, #e27500)";
+
   return (
-    <svg
-      className="pointer-events-none absolute inset-0 h-full w-full"
-      viewBox={`0 0 ${frameWidth} ${frameHeight}`}
-      preserveAspectRatio="xMidYMid meet"
+    <div
+      className="pointer-events-none absolute inset-0 h-full w-full flex items-center justify-center"
+      style={{ containerType: "size" }}
       aria-hidden="true"
     >
-      {visible.map((box, index) => {
-        const x = box.x * frameWidth;
-        const y = box.y * frameHeight;
-        const w = box.w * frameWidth;
-        const h = box.h * frameHeight;
-        const textY = y >= 14 ? y - 4 : y + 14;
-        const key = `${index}-${box.x}-${box.y}-${box.w}-${box.h}`;
+      <div
+        className="relative"
+        style={{
+          width: `min(100cqw, calc(100cqh * ${ar}))`,
+          height: `min(100cqh, calc(100cqw / ${ar}))`,
+        }}
+      >
+        <svg
+          className="absolute inset-0 h-full w-full"
+          viewBox={`0 0 ${frameWidth} ${frameHeight}`}
+          preserveAspectRatio="xMidYMid meet"
+        >
+          {visible.map((box, index) => {
+            const x = box.x * frameWidth;
+            const y = box.y * frameHeight;
+            const w = box.w * frameWidth;
+            const h = box.h * frameHeight;
+            const key = `${index}-${box.x}-${box.y}-${box.w}-${box.h}`;
 
-        return (
-          <g key={key}>
-            <rect
-              x={x}
-              y={y}
-              width={w}
-              height={h}
-              fill="none"
-              stroke="var(--color-accent, #e27500)"
-              strokeWidth={2}
-              vectorEffect="non-scaling-stroke"
-            />
-            {box.label !== undefined && (
-              <text
+            return (
+              <rect
+                key={key}
                 x={x}
-                y={textY}
-                fill="var(--color-accent, #e27500)"
-                fontSize={14}
-              >
-                {`${box.label} ${Math.round(box.confidence * 100)}%`}
-              </text>
-            )}
-          </g>
-        );
-      })}
-    </svg>
+                y={y}
+                width={w}
+                height={h}
+                fill="none"
+                stroke={labelColor}
+                strokeWidth={2}
+                vectorEffect="non-scaling-stroke"
+              />
+            );
+          })}
+        </svg>
+        {visible.map((box, index) => {
+          if (box.label === undefined) return null;
+          const key = `${index}-${box.x}-${box.y}-${box.w}-${box.h}-label`;
+          const above = box.y > 0;
+
+          return (
+            <span
+              key={key}
+              className="absolute whitespace-nowrap text-[14px] leading-none"
+              style={{
+                color: labelColor,
+                left: `${box.x * 100}%`,
+                top: `${box.y * 100}%`,
+                ...(above ? { transform: "translateY(-100%)" } : {}),
+              }}
+            >
+              {`${box.label} ${Math.round(box.confidence * 100)}%`}
+            </span>
+          );
+        })}
+      </div>
+    </div>
   );
 }
