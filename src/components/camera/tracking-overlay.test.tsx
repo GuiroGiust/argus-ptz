@@ -169,4 +169,30 @@ describe("TrackingOverlay", () => {
     expect(inner.getAttribute("style")).toContain("min(100cqw, calc(100cqh * 2))");
     expect(inner.getAttribute("style")).toContain("min(100cqh, calc(100cqw / 2))");
   });
+
+  it("renders nothing for a zero, negative or non-finite frame size", () => {
+    const cases: Array<[number, number]> = [
+      [0, 1080],
+      [1920, 0],
+      [-1920, 1080],
+      [NaN, 1080],
+      [1920, NaN],
+      [Infinity, 1080],
+      [1920, -Infinity],
+    ];
+
+    for (const [frameWidth, frameHeight] of cases) {
+      const { container } = render(
+        <TrackingOverlay
+          enabled={true}
+          frameWidth={frameWidth}
+          frameHeight={frameHeight}
+          minConfidence={0.5}
+          boxes={[{ x: 0, y: 0, w: 0.5, h: 0.5, confidence: 0.9 }]}
+        />,
+      );
+      expect(container.innerHTML).toBe("");
+      cleanup();
+    }
+  });
 });

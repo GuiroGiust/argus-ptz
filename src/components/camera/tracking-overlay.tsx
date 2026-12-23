@@ -22,6 +22,7 @@ export function TrackingOverlay(props: TrackingOverlayProps): ReactElement | nul
   const { boxes, frameWidth, frameHeight, minConfidence, enabled } = props;
 
   if (!enabled) return null;
+  if (!Number.isFinite(frameWidth) || !Number.isFinite(frameHeight) || frameWidth <= 0 || frameHeight <= 0) return null;
 
   const visible = boxes.filter((box) => box.confidence >= minConfidence);
   if (visible.length === 0) return null;
