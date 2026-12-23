@@ -25,11 +25,12 @@ describe("TrackingOverlay", () => {
       />,
     );
 
+    const root = container.firstElementChild as HTMLElement;
+    for (const cls of ["pointer-events-none", "absolute", "inset-0", "h-full", "w-full"]) {
+      expect(root.classList.contains(cls)).toBe(true);
+    }
     const svg = container.querySelector("svg");
     expect(svg).not.toBeNull();
-    for (const cls of ["pointer-events-none", "absolute", "inset-0", "h-full", "w-full"]) {
-      expect(svg?.classList.contains(cls)).toBe(true);
-    }
     expect(svg?.getAttribute("viewBox")).toBe("0 0 1920 1080");
     expect(svg?.getAttribute("preserveAspectRatio")).toBe("xMidYMid meet");
 
