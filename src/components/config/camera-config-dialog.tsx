@@ -212,6 +212,7 @@ export function CameraConfigPanel() {
     setEditSource(newCam);
     setIsNew(true);
     setSelectedId(null);
+    clearStoreError();
   }
 
   async function handleSave() {
