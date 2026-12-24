@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-import type { CameraSource } from "../../lib/constants";
+import type { CameraSource, DiscoveredDevice } from "../../lib/constants";
 
 const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 
@@ -76,6 +76,7 @@ const cameraBag = vi.hoisted(() => {
   };
   return {
     state,
+    notify,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -84,7 +85,7 @@ const cameraBag = vi.hoisted(() => {
 });
 
 const discoveryState = vi.hoisted(() => ({
-  devices: [] as { id: string }[],
+  devices: [] as DiscoveredDevice[],
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -119,7 +120,13 @@ vi.mock("../../stores/discovery-store", () => ({
 
 // Discovery owns a scan lifecycle and calls store.getState().cleanup() on unmount.
 vi.mock("./discovery-panel", () => ({
-  DiscoveryPanel: () => <div data-testid="discovery-panel" />,
+  DiscoveryPanel: ({ onSelectDevice }: { onSelectDevice: (id: string) => void }) => (
+    <button
+      type="button"
+      data-testid="discovery-panel"
+      onClick={() => onSelectDevice("dev-1")}
+    />
+  ),
 }));
 
 // The real form disables Test Video for non-UVC, so the dialog's isUvcProtocol
@@ -280,6 +287,7 @@ beforeEach(() => {
   cameraBag.state.cameras = [];
   cameraBag.state.error = null;
   cameraBag.state.activeCameraId = null;
+  discoveryState.devices = [];
   for (const toast of [...useToastStore.getState().toasts]) {
     useToastStore.getState().dismiss(toast.id);
   }
@@ -449,6 +457,42 @@ describe("CameraConfigPanel", () => {
 
     expect(await screen.findByText("camera name taken")).toBeTruthy();
     expect(screen.getByPlaceholderText("My Camera")).toHaveProperty("value", "Renamed");
+  });
+
+  it("picking a discovered device clears the store error", async () => {
+    discoveryState.devices = [
+      { id: "dev-1", name: "Cam X", protocol: "ViscaUdp", address: "10.0.0.5", port: 52381 },
+    ];
+    await renderPanel();
+
+    fireEvent.click(screen.getByRole("button", { name: "+ New" }));
+    act(() => {
+      cameraBag.state.error = "save failed";
+      cameraBag.notify();
+    });
+    expect(screen.getByText("save failed")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("discovery-panel"));
+
+    expect(screen.queryByText("save failed")).toBeNull();
+    expect((screen.getByPlaceholderText("My Camera") as HTMLInputElement).value).toBe("Cam X");
+  });
+
+  it("selecting another camera still clears the store error", async () => {
+    const cam = makeCamera();
+    cameraBag.state.cameras = [cam];
+    await renderPanel();
+
+    fireEvent.click(screen.getByRole("button", { name: "+ New" }));
+    act(() => {
+      cameraBag.state.error = "save failed";
+      cameraBag.notify();
+    });
+    expect(screen.getByText("save failed")).toBeTruthy();
+
+    fireEvent.change(cameraSelect(), { target: { value: cam.id } });
+
+    expect(screen.queryByText("save failed")).toBeNull();
   });
 
   it("shows the error when the control connection test is rejected", async () => {
