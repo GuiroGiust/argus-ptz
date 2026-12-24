@@ -626,6 +626,66 @@ describe("camera store", () => {
     expect(state.error).not.toBe("[object Object]");
   });
 
+  it("applyActiveCameraId to a different camera clears the store error", () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1" }), camera({ id: "cam-2" })],
+      activeCameraId: "cam-1",
+      error: "boom",
+    });
+
+    useCameraStore.getState().applyActiveCameraId("cam-2");
+
+    expect(useCameraStore.getState().error).toBeNull();
+    expect(useCameraStore.getState().activeCameraId).toBe("cam-2");
+  });
+
+  it("applyActiveCameraId with the same id keeps the store error", () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1" })],
+      activeCameraId: "cam-1",
+      error: "boom",
+    });
+
+    useCameraStore.getState().applyActiveCameraId("cam-1");
+
+    expect(useCameraStore.getState().error).toBe("boom");
+  });
+
+  it("a connect failure for a camera that is no longer active does not set the store error", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", status: "Disconnected" }), camera({ id: "cam-2" })],
+      activeCameraId: "cam-1",
+    });
+    let rejectConnect!: (reason: unknown) => void;
+    const gate = new Promise<void>((_resolve, reject) => {
+      rejectConnect = reject;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "connect_camera") return gate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pending = useCameraStore.getState().connectCamera("cam-1");
+    useCameraStore.getState().applyActiveCameraId("cam-2");
+    rejectConnect(dto);
+    await pending;
+
+    expect(useCameraStore.getState().error).toBeNull();
+    expect(useCameraStore.getState().cameras[0]?.status).toBe("Error");
+  });
+
+  it("a connect failure for the active camera still sets the store error", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", status: "Disconnected" })],
+      activeCameraId: "cam-1",
+    });
+    h.invoke.mockRejectedValue(dto);
+
+    await useCameraStore.getState().connectCamera("cam-1");
+
+    expect(useCameraStore.getState().error).toBe(dto.message);
+  });
+
   it("disconnectCamera sets Disconnected", async () => {
     useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Streaming" })] });
     h.invoke.mockResolvedValue(undefined);

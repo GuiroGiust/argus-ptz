@@ -403,7 +403,9 @@ export const useCameraStore = create<CameraStore>()(
           }
         } catch (err) {
           set((state) => {
-            state.error = api.getErrorMessage(err);
+            if (state.activeCameraId === id || state.activeCameraId === null) {
+              state.error = api.getErrorMessage(err);
+            }
           });
           // Backend already set Error + emitted; keep local Error if event was missed.
           if (get().cameras.find((c) => c.id === id)?.status === "Connecting") {
@@ -448,6 +450,9 @@ export const useCameraStore = create<CameraStore>()(
     applyActiveCameraId: (id) => {
       noteActiveDuringLoad(id);
       set((state) => {
+        if (state.activeCameraId !== id) {
+          state.error = null;
+        }
         state.cameras.forEach((c) => {
           c.is_active = c.id === id;
         });

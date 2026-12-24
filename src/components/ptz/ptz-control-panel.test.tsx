@@ -561,4 +561,21 @@ describe("PtzControlPanel camera switch", () => {
 
     expect(screen.getByTitle("Unknown error").textContent).toBe("Unknown error");
   });
+
+  it("a controller-driven camera switch clears the store error line", async () => {
+    await renderLive();
+    act(() => useCameraStore.setState({ error: "connect failed" }));
+    await settle(0);
+    expect(screen.getByTitle("connect failed")).toBeTruthy();
+
+    act(() => {
+      const cameras = useCameraStore.getState().cameras;
+      useCameraStore.setState({
+        cameras: [...cameras, { ...camera("ViscaUdp"), id: "cam-2", source_name: "Stage B" }],
+      });
+      useCameraStore.getState().applyActiveCameraId("cam-2");
+    });
+    await settle(0);
+    expect(screen.queryByTitle("connect failed")).toBeNull();
+  });
 });
