@@ -403,7 +403,7 @@ export const useCameraStore = create<CameraStore>()(
           }
         } catch (err) {
           set((state) => {
-            if (state.activeCameraId === id || state.activeCameraId === null) {
+            if (state.activeCameraId === id) {
               state.error = api.getErrorMessage(err);
             }
           });

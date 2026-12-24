@@ -614,7 +614,7 @@ describe("camera store", () => {
   });
 
   it("connectCamera rejection stores the dto message and sets Error", async () => {
-    useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Disconnected" })] });
+    useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Disconnected" })], activeCameraId: "cam-1" });
     h.invoke.mockRejectedValue(dto);
 
     await useCameraStore.getState().connectCamera("cam-1");
@@ -797,7 +797,7 @@ describe("camera store", () => {
   });
 
   it("shares a rejected connect so both callers see Error once and the entry clears", async () => {
-    useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Disconnected" })] });
+    useCameraStore.setState({ cameras: [camera({ id: "cam-1", status: "Disconnected" })], activeCameraId: "cam-1" });
     let rejectConnect!: (reason: unknown) => void;
     const gate = new Promise<void>((_resolve, reject) => {
       rejectConnect = reject;
