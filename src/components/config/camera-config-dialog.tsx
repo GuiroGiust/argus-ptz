@@ -140,6 +140,7 @@ export function CameraConfigPanel() {
   const controlResultTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Bumps on a new control test and whenever the edited camera changes.
   const controlTestGen = useRef(0);
+  const mutationGen = useRef(0);
 
   const selectedCamera = cameras.find((c) => c.id === selectedId) ?? null;
 
@@ -159,6 +160,7 @@ export function CameraConfigPanel() {
   }
 
   function selectCamera(id: string | null) {
+    mutationGen.current += 1;
     beginCameraChange();
     setControlFormGen((generation) => generation + 1);
     setSelectedId(id);
@@ -173,6 +175,7 @@ export function CameraConfigPanel() {
   }
 
   function startNewCamera() {
+    mutationGen.current += 1;
     beginCameraChange();
     setControlFormGen((generation) => generation + 1);
     const newCam = emptyCameraSource();
@@ -185,6 +188,7 @@ export function CameraConfigPanel() {
   function applyDiscoveredDevice(deviceId: string) {
     const device = discoveryDevices.find((d) => d.id === deviceId);
     if (!device) return;
+    mutationGen.current += 1;
     beginCameraChange();
     setControlFormGen((generation) => generation + 1);
     const newCam = emptyCameraSource();
@@ -216,6 +220,7 @@ export function CameraConfigPanel() {
   }
 
   async function handleSave() {
+    const gen = mutationGen.current;
     if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
@@ -234,7 +239,10 @@ export function CameraConfigPanel() {
       if (isNew) {
         const payload = toAddCameraPayload(editSource);
         const created = await addCamera(payload);
-        if (created) {
+        const latest = mutationGen.current;
+        if (latest !== gen) {
+          if (!created) clearStoreError();
+        } else if (created) {
           // Plain clone so Zustand/Immer never holds a sealed IPC object.
           const plain = JSON.parse(JSON.stringify(created)) as CameraSource;
           setSelectedId(plain.id);
@@ -254,6 +262,10 @@ export function CameraConfigPanel() {
               }
             : editSource;
         await updateCamera(toSave);
+        const latest = mutationGen.current;
+        if (latest !== gen && useCameraStore.getState().error !== null) {
+          clearStoreError();
+        }
       }
     } finally {
       savingRef.current = false;
@@ -262,17 +274,23 @@ export function CameraConfigPanel() {
   }
 
   async function handleDelete() {
+    const gen = mutationGen.current;
     if (!selectedCamera || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     beginCameraChange();
     try {
       const removed = await removeCamera(selectedCamera.id);
+      const latest = mutationGen.current;
       if (removed) {
-        setControlFormGen((generation) => generation + 1);
-        setSelectedId(null);
-        setEditSource(emptyCameraSource());
-        setIsNew(true);
+        if (latest === gen) {
+          setControlFormGen((generation) => generation + 1);
+          setSelectedId(null);
+          setEditSource(emptyCameraSource());
+          setIsNew(true);
+        }
+      } else if (latest !== gen) {
+        clearStoreError();
       }
     } finally {
       savingRef.current = false;

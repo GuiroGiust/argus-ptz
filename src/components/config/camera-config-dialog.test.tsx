@@ -103,14 +103,16 @@ vi.mock("../../hooks/use-discovery-events", () => ({
 
 vi.mock("../../stores/camera-store", async () => {
   const { useSyncExternalStore } = await import("react");
-  return {
-    useCameraStore: (sel: (state: typeof cameraBag.state) => unknown) =>
+  const useCameraStore = Object.assign(
+    (sel: (state: typeof cameraBag.state) => unknown) =>
       useSyncExternalStore(
         cameraBag.subscribe,
         () => sel(cameraBag.state),
         () => sel(cameraBag.state),
       ),
-  };
+    { getState: () => cameraBag.state },
+  );
+  return { useCameraStore };
 });
 
 vi.mock("../../stores/discovery-store", () => ({
@@ -822,6 +824,152 @@ describe("CameraConfigPanel", () => {
     fireEvent.change(controlProtocolSelect(), { target: { value: "ViscaUdp" } });
     expect(screen.getByRole("spinbutton", { name: "Port" })).toHaveProperty("value", "52381");
     expect(screen.queryByText("Port must be 1-65535")).toBeNull();
+  });
+
+  it("a save failure that lands after selecting another camera is not shown on the new camera", async () => {
+    const camA = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    const camB = makeCamera({ id: "cam-b", source_name: "Cam B" });
+    cameraBag.state.cameras = [camA, camB];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: camA.id } });
+    let rejectSave: (err: Error) => void = () => {};
+    tauri.updateCamera.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    fireEvent.change(cameraSelect(), { target: { value: camB.id } });
+
+    await act(async () => {
+      rejectSave(new Error("save failed late"));
+    });
+    await flush();
+
+    expect(screen.queryByText("save failed late")).toBeNull();
+    expect(cameraSelect().value).toBe(camB.id);
+    expect((screen.getByPlaceholderText("My Camera") as HTMLInputElement).value).toBe("Cam B");
+  });
+
+  it("a successful add that lands after selecting another camera does not replace that selection", async () => {
+    const camB = makeCamera({ id: "cam-b", source_name: "Cam B" });
+    cameraBag.state.cameras = [camB];
+    await renderPanel();
+
+    fireEvent.click(screen.getByRole("button", { name: "+ New" }));
+    fireEvent.change(screen.getByPlaceholderText("My Camera"), {
+      target: { value: "Late Add" },
+    });
+    let resolveAdd: (value: CameraSource) => void = () => {};
+    tauri.addCamera.mockImplementationOnce(
+      () =>
+        new Promise<CameraSource>((resolve) => {
+          resolveAdd = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add Camera" }));
+    fireEvent.change(cameraSelect(), { target: { value: camB.id } });
+
+    await act(async () => {
+      resolveAdd(makeCamera({ id: "created-late", source_name: "Late Add" }));
+    });
+    await flush();
+
+    expect(cameraSelect().value).toBe(camB.id);
+    expect((screen.getByPlaceholderText("My Camera") as HTMLInputElement).value).toBe("Cam B");
+  });
+
+  it("a successful delete that lands after selecting another camera does not reset that selection", async () => {
+    const camA = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    const camB = makeCamera({ id: "cam-b", source_name: "Cam B" });
+    cameraBag.state.cameras = [camA, camB];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: camA.id } });
+    let resolveDelete: () => void = () => {};
+    cameraBag.state.removeCamera.mockImplementationOnce(
+      (id: string) =>
+        new Promise<boolean>((resolve) => {
+          resolveDelete = () => {
+            cameraBag.state.cameras = cameraBag.state.cameras.filter((c) => c.id !== id);
+            cameraBag.notify();
+            resolve(true);
+          };
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    fireEvent.change(cameraSelect(), { target: { value: camB.id } });
+
+    await act(async () => {
+      resolveDelete();
+    });
+    await flush();
+
+    expect(cameraSelect().value).toBe(camB.id);
+    expect((screen.getByPlaceholderText("My Camera") as HTMLInputElement).value).toBe("Cam B");
+    expect(screen.queryByRole("button", { name: "Add Camera" })).toBeNull();
+  });
+
+  it("a failed delete that lands after selecting another camera is not shown on the new camera", async () => {
+    const camA = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    const camB = makeCamera({ id: "cam-b", source_name: "Cam B" });
+    cameraBag.state.cameras = [camA, camB];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: camA.id } });
+    let settleDelete: () => void = () => {};
+    cameraBag.state.removeCamera.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          settleDelete = () => {
+            cameraBag.state.error = "delete failed late";
+            cameraBag.notify();
+            resolve(false);
+          };
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    fireEvent.change(cameraSelect(), { target: { value: camB.id } });
+
+    await act(async () => {
+      settleDelete();
+    });
+    await flush();
+
+    expect(screen.queryByText("delete failed late")).toBeNull();
+    expect(cameraSelect().value).toBe(camB.id);
+    expect((screen.getByPlaceholderText("My Camera") as HTMLInputElement).value).toBe("Cam B");
+  });
+
+  it("a save failure on the same camera still shows", async () => {
+    const camA = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    cameraBag.state.cameras = [camA];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: camA.id } });
+    fireEvent.change(screen.getByPlaceholderText("My Camera"), {
+      target: { value: "Edited Name" },
+    });
+    let rejectSave: (err: Error) => void = () => {};
+    tauri.updateCamera.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await act(async () => {
+      rejectSave(new Error("save failed"));
+    });
+    await flush();
+
+    expect(screen.getByText("save failed")).toBeTruthy();
+    expect((screen.getByPlaceholderText("My Camera") as HTMLInputElement).value).toBe(
+      "Edited Name",
+    );
   });
 });
 
