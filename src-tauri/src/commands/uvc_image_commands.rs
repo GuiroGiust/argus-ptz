@@ -531,7 +531,7 @@ mod tests {
 
         let (state, tmp) = loaded_state();
         let id = add_camera(&state, "UvcCam", 9, "CtrlCam", "SrcCam");
-        let expected_props = vec![
+        let expected_props = [
             ("brightness".to_string(), 12, None),
             ("contrast".to_string(), -3, Some(true)),
             ("exposure".to_string(), 44, Some(false)),
