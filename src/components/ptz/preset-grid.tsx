@@ -123,10 +123,12 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
 
   const handleAdd = useCallback(async () => {
     if (!activeCameraId) return;
+    const startedOn = activeCameraId;
     const next =
       presets.length === 0 ? 1 : Math.max(...presets.map((p) => p.number)) + 1;
     const saved = await handleSaveSlot(next, newName || `Preset ${next}`);
-    if (saved) setNewName("");
+    // A late add on the old camera must not clear a name typed for the new one.
+    if (saved && useCameraStore.getState().activeCameraId === startedOn) setNewName("");
   }, [activeCameraId, presets, handleSaveSlot, newName]);
 
   const handleDelete = useCallback(

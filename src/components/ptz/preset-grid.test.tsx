@@ -523,6 +523,48 @@ describe("PresetGrid camera switch", () => {
     expect(screen.queryByText("preset delete failed")).toBeNull();
   });
 
+  it("late successful add on the old camera does not clear the name typed for the new camera", async () => {
+    seedPresets(preset());
+    let resolveSave!: () => void;
+    tauri.savePreset.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    render(<PresetGrid />);
+    fireEvent.change(screen.getByLabelText("New preset name"), { target: { value: "Door" } });
+    fireEvent.click(screen.getByRole("button", { name: "+ Add" }));
+
+    switchTo("cam-2");
+    const input = screen.getByLabelText<HTMLInputElement>("New preset name");
+    fireEvent.change(input, { target: { value: "Gate" } });
+
+    await act(async () => {
+      resolveSave();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(tauri.savePreset).toHaveBeenCalledWith(
+      "cam-1",
+      expect.objectContaining({ name: "Door" }),
+    );
+    expect(screen.getByLabelText<HTMLInputElement>("New preset name").value).toBe("Gate");
+  });
+
+  it("successful add on the same camera still clears the typed name", async () => {
+    seedPresets(preset());
+    tauri.savePreset.mockResolvedValueOnce(undefined);
+    render(<PresetGrid />);
+    const input = screen.getByLabelText<HTMLInputElement>("New preset name");
+    fireEvent.change(input, { target: { value: "Door" } });
+    fireEvent.click(screen.getByRole("button", { name: "+ Add" }));
+    await settle();
+
+    expect(screen.getByLabelText<HTMLInputElement>("New preset name").value).toBe("");
+  });
+
   it("re-render with the same active camera keeps the typed name", () => {
     seedPresets(preset());
     render(<PresetGrid />);
