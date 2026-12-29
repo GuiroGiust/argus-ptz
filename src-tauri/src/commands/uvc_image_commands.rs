@@ -118,19 +118,27 @@ fn set_and_record_uvc_image_prop(
 
     // Only a successful device set is remembered; a record failure never fails the set.
     if let Some(id) = target_camera_id {
-        match manager.write() {
-            Ok(mut mgr) => {
-                if let Err(e) = mgr.record_uvc_image_prop(
-                    &id,
-                    updated.id.clone(),
-                    updated.value,
-                    Some(updated.auto).or(auto),
-                ) {
+        let snapshot = match manager.write() {
+            Ok(mut mgr) => match mgr.record_uvc_image_prop(
+                &id,
+                updated.id.clone(),
+                updated.value,
+                Some(updated.auto).or(auto),
+            ) {
+                Ok(snapshot) => Some(snapshot),
+                Err(e) => {
                     tracing::warn!(error = %e, camera_id = %id, "uvc image prop set on device but not recorded");
+                    None
                 }
-            }
+            },
             Err(e) => {
                 tracing::warn!(error = %e, camera_id = %id, "camera_manager lock poisoned; uvc image prop not recorded");
+                None
+            }
+        };
+        if let Some(snapshot) = snapshot {
+            if let crate::services::PersistReport::Failed { message } = snapshot.save() {
+                tracing::warn!(error = %message, camera_id = %id, "uvc image prop recorded but save failed");
             }
         }
     }
@@ -674,7 +682,8 @@ mod tests {
             mgr.record_uvc_image_prop(&id, "contrast".into(), -3, Some(true))
                 .unwrap();
             mgr.record_uvc_image_prop(&id, "exposure".into(), 44, Some(false))
-                .unwrap();
+                .unwrap()
+                .save();
         }
 
         let snapshot = state
