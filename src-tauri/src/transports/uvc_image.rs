@@ -24,6 +24,37 @@ pub(crate) trait BatchDevice {
     fn set(&mut self, prop_id: &str, value: i32, auto: Option<bool>) -> ImageResult<UvcImageProp>;
 }
 
+pub(crate) trait ImageSessionDevice: BatchDevice {
+    fn caps(&mut self) -> ImageResult<UvcImageCaps>;
+}
+
+pub(crate) fn with_image_session_using<D: ImageSessionDevice, R>(
+    device_name: &str,
+    device_index: u32,
+    open: impl FnMut() -> ImageResult<D>,
+    run: impl FnMut(&mut D) -> ImageResult<R>,
+) -> ImageResult<R> {
+    let shared = std::cell::RefCell::new((open, run));
+    let attempt = || {
+        let mut shared = shared.borrow_mut();
+        let mut device = (shared.0)()?;
+        (shared.1)(&mut device)
+    };
+    crate::video::uvc_device_gate::with_control_access(
+        device_name,
+        device_index,
+        attempt,
+        attempt,
+    )
+}
+
+pub(crate) fn open_image_session(
+    device_name: &str,
+    device_index: u32,
+) -> ImageResult<impl ImageSessionDevice> {
+    backend::open_batch_device(device_name, device_index)
+}
+
 /// One discoverable / settable image property.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UvcImageProp {
@@ -424,6 +455,10 @@ mod backend {
     pub fn read_caps(device_name: &str, device_index: u32) -> ImageResult<UvcImageCaps> {
         let _com = ComGuard::init()?;
         let (filter, friendly) = open_filter(device_name, device_index)?;
+        read_caps_on_filter(&filter, &friendly)
+    }
+
+    fn read_caps_on_filter(filter: &IBaseFilter, friendly: &str) -> ImageResult<UvcImageCaps> {
         let mut props = Vec::new();
 
         unsafe {
@@ -471,7 +506,7 @@ mod backend {
 
         tracing::debug!(device = %friendly, n = props.len(), "UVC image caps");
         Ok(UvcImageCaps {
-            device_name: friendly,
+            device_name: friendly.to_string(),
             props,
         })
     }
@@ -584,6 +619,12 @@ mod backend {
         }
     }
 
+    impl ImageSessionDevice for BatchFilter {
+        fn caps(&mut self) -> ImageResult<UvcImageCaps> {
+            read_caps_on_filter(&self.filter, &self.friendly)
+        }
+    }
+
     pub(super) fn open_batch_device(
         device_name: &str,
         device_index: u32,
@@ -632,6 +673,12 @@ mod backend {
             Err(AppError::Internal(
                 "UVC image controls are only supported on Windows".into(),
             ))
+        }
+    }
+
+    impl ImageSessionDevice for BatchUnsupported {
+        fn caps(&mut self) -> ImageResult<UvcImageCaps> {
+            read_caps("", 0)
         }
     }
 

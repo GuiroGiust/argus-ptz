@@ -12,9 +12,7 @@ use crate::services::camera_manager::PersistReport;
 use crate::state::AppState;
 use crate::transports::obsbot_osc::ObsbotOscTransport;
 use crate::transports::traits::CameraTransport;
-use crate::transports::uvc_image::{
-    get_image_caps, set_image_prop, ImageResult, UvcImageCaps, UvcImageProp,
-};
+use crate::transports::uvc_image::{ImageResult, UvcImageCaps, UvcImageProp};
 
 /// Normalize control names for matching (L1, LT, DPAD_UP, …).
 ///
@@ -551,19 +549,24 @@ async fn apply_uvc_image_action(
     camera_id: uuid::Uuid,
     action: &str,
 ) -> Result<(), AppError> {
-    apply_uvc_image_action_injected(state, camera_id, action, get_image_caps, set_image_prop).await
+    apply_uvc_image_action_session(
+        state,
+        camera_id,
+        action,
+        crate::transports::uvc_image::open_image_session,
+    )
+    .await
 }
 
-async fn apply_uvc_image_action_injected<G, S>(
+async fn apply_uvc_image_action_session<D, O>(
     state: &AppState,
     camera_id: uuid::Uuid,
     action: &str,
-    get_caps: G,
-    set_prop: S,
+    mut open: O,
 ) -> Result<(), AppError>
 where
-    G: FnOnce(&str, u32) -> ImageResult<UvcImageCaps> + Send + 'static,
-    S: FnMut(&str, u32, &str, i32, Option<bool>) -> ImageResult<UvcImageProp> + Send + 'static,
+    D: crate::transports::uvc_image::ImageSessionDevice,
+    O: FnMut(&str, u32) -> ImageResult<D> + Send + 'static,
 {
     let (device_name, device_index) = {
         let mgr = state
@@ -583,24 +586,99 @@ where
         (name, cam.uvc.device_index)
     };
     let action = action.to_string();
-    let updated = tokio::task::spawn_blocking(move || {
-        apply_uvc_image_action_with(&device_name, device_index, &action, get_caps, set_prop)
+    let manager = std::sync::Arc::clone(&state.camera_manager);
+    tokio::task::spawn_blocking(move || {
+        let lock = crate::transports::uvc_image::image_op_lock(camera_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let updated = if parse_uvc_image_action(&action).is_none() {
+            tracing::debug!(%action, "Invalid UVC image action");
+            None
+        } else {
+            crate::transports::uvc_image::with_image_session_using(
+                &device_name,
+                device_index,
+                || open(&device_name, device_index),
+                |device| {
+                    let device = std::cell::RefCell::new(device);
+                    apply_uvc_image_action_with(
+                        &device_name,
+                        device_index,
+                        &action,
+                        |_, _| device.borrow_mut().caps(),
+                        |_, _, prop, value, auto| device.borrow_mut().set(prop, value, auto),
+                    )
+                },
+            )?
+        };
+        record_uvc_image_action_blocking(&manager, camera_id, updated);
+        Ok(())
     })
     .await
-    .map_err(|e| AppError::Internal(format!("UVC image action join error: {e}")))??;
-    record_uvc_image_action(state, camera_id, updated).await;
-    Ok(())
+    .map_err(|e| AppError::Internal(format!("UVC image action join error: {e}")))?
 }
 
-async fn record_uvc_image_action(
+#[cfg(test)]
+async fn apply_uvc_image_action_injected<G, S>(
     state: &AppState,
+    camera_id: uuid::Uuid,
+    action: &str,
+    get_caps: G,
+    set_prop: S,
+) -> Result<(), AppError>
+where
+    G: FnOnce(&str, u32) -> ImageResult<UvcImageCaps> + Send + 'static,
+    S: FnMut(&str, u32, &str, i32, Option<bool>) -> ImageResult<UvcImageProp> + Send + 'static,
+{
+    struct Injected<G, S> {
+        name: String,
+        index: u32,
+        get_caps: Option<G>,
+        set_prop: S,
+    }
+    impl<G, S> crate::transports::uvc_image::BatchDevice for Injected<G, S>
+    where
+        S: FnMut(&str, u32, &str, i32, Option<bool>) -> ImageResult<UvcImageProp>,
+    {
+        fn set(&mut self, prop: &str, value: i32, auto: Option<bool>) -> ImageResult<UvcImageProp> {
+            (self.set_prop)(&self.name, self.index, prop, value, auto)
+        }
+    }
+    impl<G, S> crate::transports::uvc_image::ImageSessionDevice for Injected<G, S>
+    where
+        G: FnOnce(&str, u32) -> ImageResult<UvcImageCaps>,
+        S: FnMut(&str, u32, &str, i32, Option<bool>) -> ImageResult<UvcImageProp>,
+    {
+        fn caps(&mut self) -> ImageResult<UvcImageCaps> {
+            match self.get_caps.take() {
+                Some(get_caps) => get_caps(&self.name, self.index),
+                None => Err(AppError::Internal("caps already read".into())),
+            }
+        }
+    }
+    let mut injected = Some((get_caps, set_prop));
+    apply_uvc_image_action_session(state, camera_id, action, move |name, index| {
+        let (get_caps, set_prop) = injected
+            .take()
+            .ok_or_else(|| AppError::Internal("test device already opened".into()))?;
+        Ok(Injected {
+            name: name.to_string(),
+            index,
+            get_caps: Some(get_caps),
+            set_prop,
+        })
+    })
+    .await
+}
+
+fn record_uvc_image_action_blocking(
+    manager: &std::sync::RwLock<crate::services::CameraManager>,
     camera_id: uuid::Uuid,
     updated: Option<UvcImageProp>,
 ) {
     let Some(updated) = updated else {
         return;
     };
-    let snapshot = match state.camera_manager.write() {
+    let snapshot = match manager.write() {
         Ok(mut mgr) => match mgr.record_uvc_image_prop(
             &camera_id,
             updated.id.clone(),
@@ -621,15 +699,23 @@ async fn record_uvc_image_action(
     let Some(snapshot) = snapshot else {
         return;
     };
-    match tokio::task::spawn_blocking(move || snapshot.save()).await {
-        Ok(crate::services::PersistReport::Failed { message }) => {
-            tracing::warn!(error = %message, camera_id = %camera_id, "uvc image prop recorded but save failed");
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!(error = %e, camera_id = %camera_id, "uvc image save task failed");
-        }
+    if let crate::services::PersistReport::Failed { message } = snapshot.save() {
+        tracing::warn!(error = %message, camera_id = %camera_id, "uvc image prop recorded but save failed");
     }
+}
+
+#[cfg(test)]
+async fn record_uvc_image_action(
+    state: &AppState,
+    camera_id: uuid::Uuid,
+    updated: Option<UvcImageProp>,
+) {
+    let manager = std::sync::Arc::clone(&state.camera_manager);
+    tokio::task::spawn_blocking(move || {
+        record_uvc_image_action_blocking(&manager, camera_id, updated)
+    })
+    .await
+    .unwrap();
 }
 
 fn apply_uvc_image_action_with<G, S>(
@@ -1985,6 +2071,149 @@ mod tests {
         assert_eq!(
             loaded.get_camera(&id).unwrap().uvc_image.as_ref().unwrap()["exposure"].value,
             -5
+        );
+    }
+    struct SessionTestDevice {
+        state: std::sync::Arc<AppState>,
+        id: uuid::Uuid,
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        value: std::sync::Arc<std::sync::Mutex<i32>>,
+    }
+
+    impl crate::transports::uvc_image::BatchDevice for SessionTestDevice {
+        fn set(&mut self, prop: &str, value: i32, auto: Option<bool>) -> ImageResult<UvcImageProp> {
+            check_session_locks(&self.state, self.id, &self.events, "set");
+            *self.value.lock().unwrap() = value;
+            let mut result = uvc_prop(prop, -13, 0, 1, value, true);
+            result.auto = auto.unwrap_or(false);
+            Ok(result)
+        }
+    }
+
+    impl crate::transports::uvc_image::ImageSessionDevice for SessionTestDevice {
+        fn caps(&mut self) -> ImageResult<UvcImageCaps> {
+            check_session_locks(&self.state, self.id, &self.events, "caps");
+            let value = *self.value.lock().unwrap();
+            Ok(UvcImageCaps {
+                device_name: "Button session".into(),
+                props: vec![uvc_prop("exposure", -13, 0, 1, value, true)],
+            })
+        }
+    }
+
+    fn check_session_locks(
+        state: &AppState,
+        id: uuid::Uuid,
+        events: &std::sync::Mutex<Vec<String>>,
+        event: &str,
+    ) {
+        let lock = crate::transports::uvc_image::image_op_lock(id);
+        let held = lock.try_lock().is_err();
+        let free = state.camera_manager.try_write().is_ok();
+        events
+            .lock()
+            .unwrap()
+            .push(format!("{event}:{held}:{free}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn button_press_opens_device_once() {
+        use std::sync::{Arc, Mutex};
+        let (state, dir, id) = state_with_active_camera();
+        let state = Arc::new(state);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let value = Arc::new(Mutex::new(-6));
+        {
+            let state2 = Arc::downgrade(&state);
+            let events = Arc::clone(&events);
+            state
+                .camera_manager
+                .write()
+                .unwrap()
+                .set_save_writer(move |path, content| {
+                    let state = state2.upgrade().unwrap();
+                    check_session_locks(&state, id, &events, "save");
+                    crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
+                });
+        }
+        let (s, e, v) = (Arc::clone(&state), Arc::clone(&events), Arc::clone(&value));
+        apply_uvc_image_action_session(&state, id, "Exposure Up", move |_, _| {
+            e.lock().unwrap().push("open".into());
+            Ok(SessionTestDevice {
+                state: Arc::clone(&s),
+                id,
+                events: Arc::clone(&e),
+                value: Arc::clone(&v),
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["open", "caps:true:true", "set:true:true", "save:true:true"]
+        );
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            loaded.get_camera(&id).unwrap().uvc_image.as_ref().unwrap()["exposure"].value,
+            -5
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn button_set_during_restore_not_overwritten() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+        let (state, dir, id) = state_with_active_camera();
+        let state = Arc::new(state);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let value = Arc::new(Mutex::new(-6));
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (e, v) = (Arc::clone(&events), Arc::clone(&value));
+        let restore = std::thread::spawn(move || {
+            let lock = crate::transports::uvc_image::image_op_lock(id);
+            let _guard = lock.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            *v.lock().unwrap() = -8;
+            e.lock().unwrap().push("restore".into());
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (s, e, v) = (Arc::clone(&state), Arc::clone(&events), Arc::clone(&value));
+        let button_state = Arc::clone(&state);
+        let button = tokio::spawn(async move {
+            apply_uvc_image_action_session(&button_state, id, "Exposure Up", move |_, _| {
+                Ok(SessionTestDevice {
+                    state: Arc::clone(&s),
+                    id,
+                    events: Arc::clone(&e),
+                    value: Arc::clone(&v),
+                })
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let during = events.lock().unwrap().clone();
+        release_tx.send(()).unwrap();
+        restore.join().unwrap();
+        button.await.unwrap().unwrap();
+
+        assert!(during.is_empty());
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["restore", "caps:true:true", "set:true:true"]
+        );
+        assert_eq!(*value.lock().unwrap(), -7);
+        assert_eq!(
+            saved_uvc_prop(&state, &id, "exposure"),
+            Some((-7, Some(false)))
+        );
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            loaded.get_camera(&id).unwrap().uvc_image.as_ref().unwrap()["exposure"].value,
+            -7
         );
     }
 }
