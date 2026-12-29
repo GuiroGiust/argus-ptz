@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo, useId, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo, useId } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriEvent } from "../../hooks/use-tauri-event";
 import { useUiStore } from "../../stores/ui-store";
@@ -166,10 +166,23 @@ function normalizeDialogAxes(p: DialogProfile): DialogProfile {
 
 const FOCUSABLE = "a[href], button, input, select, textarea, [tabindex]";
 
+/** Rendered, enabled, tabbable controls; skips hidden/inert subtrees and disabled fieldsets. */
 function tabbables(root: HTMLElement): HTMLElement[] {
   return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-    (el) => el.tabIndex >= 0 && !el.hasAttribute("disabled"),
+    (el) =>
+      el.tabIndex >= 0 &&
+      !el.hasAttribute("disabled") &&
+      !el.closest("fieldset[disabled], [hidden], [inert]") &&
+      isRendered(el, root),
   );
+}
+
+function isRendered(el: HTMLElement, root: HTMLElement): boolean {
+  for (let node: HTMLElement | null = el; node && node !== root.parentElement; node = node.parentElement) {
+    const style = window.getComputedStyle(node);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+  }
+  return true;
 }
 
 export function ControllerRemapDialog() {
@@ -386,25 +399,35 @@ export function ControllerRemapDialog() {
     };
   }, [remapDialogOpen]);
 
-  // Tab and Shift+Tab wrap inside the panel.
-  function trapTab(e: ReactKeyboardEvent<HTMLDivElement>) {
-    if (e.key !== "Tab" || !panelRef.current) return;
-    const items = tabbables(panelRef.current);
-    if (items.length === 0) {
-      e.preventDefault();
-      return;
-    }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    if (e.shiftKey && active === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && active === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  }
+  // Tab and Shift+Tab wrap inside the panel. Listens on window so a Tab after
+  // the focused control was removed (focus fell to body) still lands inside.
+  useEffect(() => {
+    if (!remapDialogOpen) return;
+    const handleTab = (e: KeyboardEvent) => {
+      const panel = panelRef.current;
+      if (e.key !== "Tab" || !panel) return;
+      const items = tabbables(panel);
+      if (items.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      if (!panel.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", handleTab);
+    return () => window.removeEventListener("keydown", handleTab);
+  }, [remapDialogOpen]);
 
   useEffect(() => {
     if (remapDialogOpen && controllers.length > 0 && !profile.controllerId) {
@@ -812,7 +835,6 @@ export function ControllerRemapDialog() {
         ].join(" ")}
         ref={panelRef}
         onClick={(e) => e.stopPropagation()}
-        onKeyDown={trapTab}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

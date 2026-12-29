@@ -604,6 +604,37 @@ describe("ControllerRemapDialog accessibility", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(opener);
   });
+
+  it("Tab after the focused control is removed stays inside the panel", () => {
+    renderWithOpener();
+    const dialog = screen.getByRole("dialog", { name: "Remap" });
+    const editByteMap = screen.getByText("Edit Byte Map").closest("button");
+    if (!editByteMap) throw new Error("no Edit Byte Map button");
+    editByteMap.focus();
+    fireEvent.click(editByteMap);
+    expect(editByteMap.isConnected).toBe(false);
+    expect(dialog.contains(document.activeElement)).toBe(false);
+
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Tab" });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+
+  it("skips a hidden control when wrapping Tab", () => {
+    renderWithOpener();
+    const dialog = screen.getByRole("dialog", { name: "Remap" });
+    const items = dialogTabbables(dialog);
+    const first = items[0];
+    const last = items[items.length - 1];
+    const hidden = document.createElement("button");
+    hidden.type = "button";
+    hidden.style.display = "none";
+    dialog.appendChild(hidden);
+
+    last.focus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(document.activeElement).toBe(first);
+    hidden.remove();
+  });
 });
 
 describe("ControllerRemapDialog byte map escape", () => {
