@@ -635,6 +635,25 @@ describe("ControllerRemapDialog accessibility", () => {
     expect(document.activeElement).toBe(first);
     hidden.remove();
   });
+
+  it("skips a control inside a disabled fieldset when wrapping Tab", () => {
+    renderWithOpener();
+    const dialog = screen.getByRole("dialog", { name: "Remap" });
+    const items = dialogTabbables(dialog);
+    const first = items[0];
+    const last = items[items.length - 1];
+    const fieldset = document.createElement("fieldset");
+    fieldset.disabled = true;
+    const inner = document.createElement("button");
+    inner.type = "button";
+    fieldset.appendChild(inner);
+    dialog.appendChild(fieldset);
+
+    last.focus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(document.activeElement).toBe(first);
+    fieldset.remove();
+  });
 });
 
 describe("ControllerRemapDialog byte map escape", () => {
