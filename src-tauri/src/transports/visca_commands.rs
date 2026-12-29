@@ -187,14 +187,24 @@ pub fn decode_visca_u16_nibbles(b: &[u8]) -> Option<u16> {
     )
 }
 
-/// Map raw VISCA pan position to normalized [-1, 1] (matches `Visca*::send_pan_tilt_absolute` encode).
-pub fn visca_raw_pan_to_norm(raw: u16) -> f64 {
-    ((raw as f64) - 32767.0) / 32767.0
+pub const VISCA_PAN_LIMIT: i16 = 0x0990;
+pub const VISCA_TILT_LIMIT: i16 = 0x0510;
+
+/// Convert normalized pan/tilt to signed VISCA positions (home at 0), stored as 16-bit bits.
+pub fn visca_norm_to_raw(pan: f64, tilt: f64) -> (u32, u32) {
+    let pan = (pan.clamp(-1.0, 1.0) * f64::from(VISCA_PAN_LIMIT)).round() as i16;
+    let tilt = (-tilt.clamp(-1.0, 1.0) * f64::from(VISCA_TILT_LIMIT)).round() as i16;
+    (pan as u16 as u32, tilt as u16 as u32)
 }
 
-/// Map raw VISCA tilt position to normalized [-1, 1] (matches absolute encode invert).
+/// Map raw VISCA pan position to normalized [-1, 1].
+pub fn visca_raw_pan_to_norm(raw: u16) -> f64 {
+    (f64::from(raw as i16) / f64::from(VISCA_PAN_LIMIT)).clamp(-1.0, 1.0)
+}
+
+/// Map raw VISCA tilt position to normalized [-1, 1] (inverts the encoded tilt).
 pub fn visca_raw_tilt_to_norm(raw: u16) -> f64 {
-    -(((raw as f64) - 32767.0) / 32767.0)
+    (-f64::from(raw as i16) / f64::from(VISCA_TILT_LIMIT)).clamp(-1.0, 1.0)
 }
 
 /// Map raw VISCA zoom (0…0x4000 typical optical) to [0, 1].
@@ -392,7 +402,7 @@ mod tests {
 
     #[test]
     fn test_parse_pan_tilt_position_reply() {
-        // pan = 0x8000 (center-ish), tilt = 0x8000
+        // pan = 0x8000, tilt = 0x8000
         let raw = vec![
             0x90, 0x50, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0xFF,
         ];
@@ -444,10 +454,32 @@ mod tests {
 
     #[test]
     fn visca_absolute_center_round_trips_through_position_reply_parser() {
-        let cmd = build_pan_tilt_absolute(0x7FFF, 0x7FFF, 0.5);
+        let (pan, tilt) = visca_norm_to_raw(0.0, 0.0);
+        assert_eq!((pan, tilt), (0x0000, 0x0000));
+        let cmd = build_pan_tilt_absolute(pan, tilt, 0.5);
         let mut reply = vec![0x90, 0x50];
         reply.extend_from_slice(&cmd[6..]);
         assert_eq!(parse_pan_tilt_position_reply(&reply), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn visca_absolute_limits_use_signed_position_range() {
+        assert_eq!(visca_norm_to_raw(1.0, 1.0), (0x0990, 0xFAF0));
+        assert_eq!(visca_norm_to_raw(-1.0, -1.0), (0xF670, 0x0510));
+        assert_eq!(visca_norm_to_raw(2.0, -2.0), (0x0990, 0x0510));
+
+        let reply = [
+            0x90, 0x50, 0x0F, 0x06, 0x07, 0x00, 0x0F, 0x0A, 0x0F, 0x00, 0xFF,
+        ];
+        assert_eq!(parse_pan_tilt_position_reply(&reply), Some((-1.0, 1.0)));
+        assert_eq!(visca_raw_pan_to_norm(0x7FFF), 1.0);
+        assert_eq!(visca_raw_tilt_to_norm(0x7FFF), -1.0);
+
+        let positive = [0x90, 0x50, 0x00, 0x09, 0x09, 0x00, 0x00, 0x05, 0x01, 0x00, 0xFF];
+        assert_eq!(
+            parse_pan_tilt_position_reply(&positive).unwrap(),
+            (1.0, -1.0)
+        );
     }
 
     // ── Zoom ──

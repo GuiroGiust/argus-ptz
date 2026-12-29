@@ -13,7 +13,7 @@ use crate::transports::traits::{CameraTransport, TransportResult};
 use crate::transports::visca_commands::{
     build_pan_tilt_absolute, build_pan_tilt_drive, build_pan_tilt_position_inq,
     build_pan_tilt_stop, build_zoom_position_inq, build_zoom_stop, build_zoom_tele,
-    build_zoom_wide, parse_pan_tilt_position_reply, parse_zoom_position_reply,
+    build_zoom_wide, parse_pan_tilt_position_reply, parse_zoom_position_reply, visca_norm_to_raw,
 };
 
 /// Opt-in send→ACK timing (`ARGUS_PTZ_LAT_ACK=1`), see docs/verification/ptz-latency.md.
@@ -336,9 +336,7 @@ impl CameraTransport for ViscaUdpTransport {
         tilt: f64,
         speed: f64,
     ) -> TransportResult<()> {
-        // Clamp to VISCA absolute position range [0, 65535].
-        let pan_pos = (pan.clamp(-1.0, 1.0) * 32767.0 + 32767.0) as u32;
-        let tilt_pos = (tilt.clamp(-1.0, 1.0) * -32767.0 + 32767.0) as u32;
+        let (pan_pos, tilt_pos) = visca_norm_to_raw(pan, tilt);
         let cmd = build_pan_tilt_absolute(pan_pos, tilt_pos, speed);
         self.send_packet(&cmd).await
     }
@@ -356,8 +354,7 @@ impl CameraTransport for ViscaUdpTransport {
         _focus: f64,
     ) -> TransportResult<()> {
         // Send absolute position recall using the coordinate values.
-        let pan_pos = (pan.clamp(-1.0, 1.0) * 32767.0 + 32767.0) as u32;
-        let tilt_pos = (tilt.clamp(-1.0, 1.0) * -32767.0 + 32767.0) as u32;
+        let (pan_pos, tilt_pos) = visca_norm_to_raw(pan, tilt);
         let cmd = build_pan_tilt_absolute(pan_pos, tilt_pos, 0.5);
         self.send_packet(&cmd).await?;
 
