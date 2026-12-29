@@ -94,7 +94,7 @@ where
         .map_err(|_| AppError::Internal("UVC control lock poisoned".into()))?;
 
     // Fast path: try without interrupting video.
-    match attempt() {
+    let first_err = match attempt() {
         Ok(v) => return Ok(v),
         Err(e) if !is_busy_error(&e) => return Err(e),
         Err(first) => {
@@ -106,14 +106,20 @@ where
                 index = device_index,
                 "UVC control busy — yielding video capture for PTZ"
             );
+            first
         }
-    }
+    };
 
     // Ask capture thread to drop the device.
     gate.request_yield();
     let deadline = Instant::now() + Duration::from_millis(800);
     while gate.video_holding() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
+    }
+
+    if gate.video_holding() {
+        gate.clear_yield();
+        return Err(first_err);
     }
 
     let result = retry();
@@ -298,6 +304,31 @@ mod tests {
         assert_eq!(retries.load(Ordering::SeqCst), 1);
         assert_eq!(result.expect("retry after yield"), "ok-after-yield");
         assert!(!gate.should_yield());
+    }
+
+    #[test]
+    fn timeout_skips_retry_and_clears_yield() {
+        let name = "uvc-gate-test-timeout";
+        let index = 45;
+        let gate = gate_for(name, index);
+        gate.clear_yield();
+        gate.set_video_holding(true);
+
+        let retries = AtomicUsize::new(0);
+        let result = with_control_access(
+            name,
+            index,
+            || -> Result<(), AppError> { Err(video_err("device busy (0x80070020)")) },
+            || {
+                let _ = retries.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+
+        assert_eq!(expect_video_error(result), "device busy (0x80070020)");
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+        assert!(!gate.should_yield());
+        gate.set_video_holding(false);
     }
 
     #[test]
