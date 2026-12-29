@@ -213,3 +213,74 @@ describe("hotkey store load race", () => {
     expect(s.error).toBeNull();
   });
 });
+
+describe("hotkey store mutation order", () => {
+  const panRight: HotkeyChord = { ctrl: false, alt: false, shift: false, key: "KeyD" };
+
+  async function flushMicrotasks() {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  }
+
+  /** Each invoke returns the next deferred, in call order. */
+  function queueInvokes(replies: Deferred<unknown>[]) {
+    let index = 0;
+    h.invoke.mockImplementation(() => replies[index++].promise);
+  }
+
+  it("late reply of an earlier clear does not restore a later-cleared binding", async () => {
+    useHotkeyStore.setState({ bindings: { "Pan Left": chord, "Pan Right": panRight } });
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    queueInvokes([first, second]);
+
+    const clearLeft = useHotkeyStore.getState().clearBinding("Pan Left");
+    const clearRight = useHotkeyStore.getState().clearBinding("Pan Right");
+
+    second.resolve({});
+    first.resolve({ "Pan Right": panRight });
+    await clearLeft;
+    await clearRight;
+
+    expect(useHotkeyStore.getState().bindings).toEqual({});
+  });
+
+  it("mutations reach the backend one at a time", async () => {
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    queueInvokes([first, second]);
+
+    const clearLeft = useHotkeyStore.getState().clearBinding("Pan Left");
+    const reset = useHotkeyStore.getState().resetDefaults();
+    await flushMicrotasks();
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+
+    first.resolve({});
+    await clearLeft;
+    await flushMicrotasks();
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+    expect(h.invoke.mock.calls[1][0]).toBe("reset_hotkey_defaults");
+
+    second.resolve(mutatedBindings);
+    await reset;
+    expect(useHotkeyStore.getState().bindings).toEqual(mutatedBindings);
+  });
+
+  it("a failed mutation does not block the next mutation", async () => {
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    queueInvokes([first, second]);
+
+    const failing = useHotkeyStore.getState().clearBinding("Pan Left");
+    const next = useHotkeyStore.getState().setBinding("Pan Left", chord);
+    await flushMicrotasks();
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+
+    first.reject(dto);
+    await expect(failing).rejects.toBe(dto);
+
+    second.resolve({ bindings: mutatedBindings, replaced_action: null });
+    await expect(next).resolves.toBeNull();
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+    expect(useHotkeyStore.getState().bindings).toEqual(mutatedBindings);
+  });
+});
