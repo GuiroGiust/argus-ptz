@@ -546,6 +546,15 @@ function pressEscape() {
   fireEvent.keyDown(window, { key: "Escape" });
 }
 
+describe("ControllerRemapDialog accessibility", () => {
+  it("exposes an accessible modal dialog", () => {
+    useUiStore.getState().openRemapDialog();
+    render(<ControllerRemapDialog />);
+    const dialog = screen.getByRole("dialog", { name: "Remap" });
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+  });
+});
+
 describe("ControllerRemapDialog byte map escape", () => {
   it("escape in a dirty byte mapper asks to confirm and stays open on cancel", () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);

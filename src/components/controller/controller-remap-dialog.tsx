@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo, useId } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriEvent } from "../../hooks/use-tauri-event";
 import { useUiStore } from "../../stores/ui-store";
@@ -165,6 +165,7 @@ function normalizeDialogAxes(p: DialogProfile): DialogProfile {
 }
 
 export function ControllerRemapDialog() {
+  const titleId = useId();
   const remapDialogOpen = useUiStore((s) => s.remapDialogOpen);
   const closeRemapDialog = useUiStore((s) => s.closeRemapDialog);
   const controllers = useControllerStore((s) => s.controllers);
@@ -769,10 +770,13 @@ export function ControllerRemapDialog() {
           showByteMapper || showWizard ? "w-max max-h-[calc(100vh-1rem)]" : "w-[820px] max-h-[85vh]",
         ].join(" ")}
         onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
       >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-border shrink-0">
-          <h2 className="text-base font-semibold text-content-primary">
+          <h2 id={titleId} className="text-base font-semibold text-content-primary">
             {showByteMapper ? "Byte Map" : showWizard ? "Setup" : "Remap"}
           </h2>
           <div className="flex items-center gap-2">
