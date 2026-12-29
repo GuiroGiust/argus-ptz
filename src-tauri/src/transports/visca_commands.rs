@@ -89,17 +89,18 @@ pub fn build_pan_tilt_stop() -> Vec<u8> {
 /// Build an absolute Pan/Tilt position command.
 ///
 /// Pan and tilt are in VISCA position units (camera-dependent scaling).
-/// The position is encoded as 4 bytes each (pan high/low, tilt high/low).
+/// Each axis is encoded as four nibbles, highest first (two's complement if negative).
 ///
-/// Returns `81 01 06 02 VV WW PH PL TH TL FF`
+/// Returns `81 01 06 02 VV WW 0p 0p 0p 0p 0t 0t 0t 0t FF`
 pub fn build_pan_tilt_absolute(pan_position: u32, tilt_position: u32, speed: f64) -> Vec<u8> {
     let v = scale_pan_speed(speed);
     let w = scale_tilt_speed(speed);
-    let ph = ((pan_position >> 8) & 0xFF) as u8;
-    let pl = (pan_position & 0xFF) as u8;
-    let th = ((tilt_position >> 8) & 0xFF) as u8;
-    let tl = (tilt_position & 0xFF) as u8;
-    vec![0x81, 0x01, 0x06, 0x02, v, w, ph, pl, th, tl, 0xFF]
+    let mut cmd = vec![0x81, 0x01, 0x06, 0x02, v, w];
+    for position in [pan_position, tilt_position] {
+        cmd.extend([12, 8, 4, 0].map(|shift| ((position >> shift) & 0x0F) as u8));
+    }
+    cmd.push(0xFF);
+    cmd
 }
 
 /// Build a Zoom Tele command.
@@ -370,14 +371,11 @@ mod tests {
     #[test]
     fn test_pan_tilt_absolute() {
         let cmd = build_pan_tilt_absolute(0x1234, 0x5678, 0.5);
-        // 81 01 06 02 VV WW 12 34 56 78 FF
+        // 81 01 06 02 VV WW 01 02 03 04 05 06 07 08 FF
         assert_eq!(cmd[0], 0x81);
         assert_eq!(cmd[3], 0x02); // absolute type
-        assert_eq!(cmd[6], 0x12);
-        assert_eq!(cmd[7], 0x34);
-        assert_eq!(cmd[8], 0x56);
-        assert_eq!(cmd[9], 0x78);
-        assert_eq!(cmd[10], 0xFF);
+        assert_eq!(cmd[6..14], [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        assert_eq!(cmd[14], 0xFF);
     }
 
     #[test]
@@ -422,11 +420,34 @@ mod tests {
     #[test]
     fn test_pan_tilt_absolute_zero_position() {
         let cmd = build_pan_tilt_absolute(0, 0, 0.5);
-        assert_eq!(cmd.len(), 11);
-        assert_eq!(cmd[6], 0x00);
-        assert_eq!(cmd[7], 0x00);
-        assert_eq!(cmd[8], 0x00);
-        assert_eq!(cmd[9], 0x00);
+        assert_eq!(cmd.len(), 15);
+        assert_eq!(cmd[6..14], [0x00; 8]);
+        assert_eq!(cmd[14], 0xFF);
+    }
+
+    #[test]
+    fn visca_absolute_position_is_encoded_as_four_nibbles_per_axis() {
+        let cmd = build_pan_tilt_absolute(0x1234, 0xF567, 0.5);
+        assert_eq!(
+            cmd,
+            [
+                0x81, 0x01, 0x06, 0x02, 0x0D, 0x0B, 0x01, 0x02, 0x03, 0x04, 0x0F, 0x05, 0x06,
+                0x07, 0xFF
+            ]
+        );
+        let negative = build_pan_tilt_absolute((-1i32) as u32, (-0x0A99i32) as u32, 0.5);
+        assert_eq!(
+            negative[6..14],
+            [0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x05, 0x06, 0x07]
+        );
+    }
+
+    #[test]
+    fn visca_absolute_center_round_trips_through_position_reply_parser() {
+        let cmd = build_pan_tilt_absolute(0x7FFF, 0x7FFF, 0.5);
+        let mut reply = vec![0x90, 0x50];
+        reply.extend_from_slice(&cmd[6..]);
+        assert_eq!(parse_pan_tilt_position_reply(&reply), Some((0.0, 0.0)));
     }
 
     // ── Zoom ──
