@@ -12,6 +12,9 @@ use crate::services::camera_manager::PersistReport;
 use crate::state::AppState;
 use crate::transports::obsbot_osc::ObsbotOscTransport;
 use crate::transports::traits::CameraTransport;
+use crate::transports::uvc_image::{
+    get_image_caps, set_image_prop, ImageResult, UvcImageCaps, UvcImageProp,
+};
 
 /// Normalize control names for matching (L1, LT, DPAD_UP, …).
 ///
@@ -485,6 +488,8 @@ async fn dispatch_camera_control_action(state: &AppState, action: &str) -> Resul
                     })?;
                 let _ = transport.send_zoom_absolute(0.0, 0.5).await;
                 state.record_transport_pose(camera_id, transport.as_ref());
+            } else if protocol == CameraProtocol::Uvc && is_uvc_image_action(action) {
+                apply_uvc_image_action(state, camera_id, action).await?;
             } else {
                 tracing::debug!(
                     %action,
@@ -497,6 +502,143 @@ async fn dispatch_camera_control_action(state: &AppState, action: &str) -> Resul
             tracing::debug!(?other, %action, "No camera control dispatch");
         }
     }
+    Ok(())
+}
+
+fn is_uvc_image_action(action: &str) -> bool {
+    matches!(
+        action,
+        "Auto Exposure" | "Exposure Up" | "Exposure Down" | "White Balance One Shot"
+    ) || action.starts_with("White Balance ")
+}
+
+fn uvc_exposure_step(caps: &UvcImageProp, current: i32, up: bool) -> i32 {
+    let step = if caps.step > 0 { caps.step } else { 1 };
+    let next = if up {
+        current.saturating_add(step)
+    } else {
+        current.saturating_sub(step)
+    };
+    next.clamp(caps.min, caps.max)
+}
+
+#[derive(Clone, Copy)]
+enum UvcImageCommand {
+    AutoExposure,
+    ExposureStep { up: bool },
+    WhiteBalanceKelvin(i32),
+    WhiteBalanceAuto,
+}
+
+fn parse_uvc_white_balance_kelvin(action: &str) -> Option<i32> {
+    let rest = action.strip_prefix("White Balance ")?;
+    let digits = rest.strip_suffix('K')?;
+    digits.parse::<i32>().ok()
+}
+
+fn parse_uvc_image_action(action: &str) -> Option<UvcImageCommand> {
+    match action {
+        "Auto Exposure" => Some(UvcImageCommand::AutoExposure),
+        "Exposure Up" => Some(UvcImageCommand::ExposureStep { up: true }),
+        "Exposure Down" => Some(UvcImageCommand::ExposureStep { up: false }),
+        "White Balance One Shot" => Some(UvcImageCommand::WhiteBalanceAuto),
+        other => parse_uvc_white_balance_kelvin(other).map(UvcImageCommand::WhiteBalanceKelvin),
+    }
+}
+
+async fn apply_uvc_image_action(
+    state: &AppState,
+    camera_id: uuid::Uuid,
+    action: &str,
+) -> Result<(), AppError> {
+    let (device_name, device_index) = {
+        let mgr = state
+            .camera_manager
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let cam = mgr
+            .get_camera(&camera_id)
+            .ok_or_else(|| AppError::CameraNotFound(camera_id.to_string()))?;
+        let name = if !cam.uvc.device_name.trim().is_empty() {
+            cam.uvc.device_name.clone()
+        } else if !cam.control.uvc_device_name.trim().is_empty() {
+            cam.control.uvc_device_name.clone()
+        } else {
+            cam.video.source_name.clone()
+        };
+        (name, cam.uvc.device_index)
+    };
+    let action = action.to_string();
+    tokio::task::spawn_blocking(move || {
+        apply_uvc_image_action_blocking(&device_name, device_index, &action)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("UVC image action join error: {e}")))?
+}
+
+fn apply_uvc_image_action_blocking(
+    device_name: &str,
+    device_index: u32,
+    action: &str,
+) -> Result<(), AppError> {
+    apply_uvc_image_action_with(
+        device_name,
+        device_index,
+        action,
+        get_image_caps,
+        set_image_prop,
+    )
+}
+
+fn apply_uvc_image_action_with<G, S>(
+    device_name: &str,
+    device_index: u32,
+    action: &str,
+    get_caps: G,
+    mut set_prop: S,
+) -> Result<(), AppError>
+where
+    G: FnOnce(&str, u32) -> ImageResult<UvcImageCaps>,
+    S: FnMut(&str, u32, &str, i32, Option<bool>) -> ImageResult<UvcImageProp>,
+{
+    let Some(command) = parse_uvc_image_action(action) else {
+        tracing::debug!(%action, "Invalid UVC image action");
+        return Ok(());
+    };
+    let caps = get_caps(device_name, device_index)?;
+    let prop_id = match command {
+        UvcImageCommand::AutoExposure | UvcImageCommand::ExposureStep { .. } => "exposure",
+        UvcImageCommand::WhiteBalanceKelvin(_) | UvcImageCommand::WhiteBalanceAuto => {
+            "white_balance"
+        }
+    };
+    let Some(prop) = caps.props.iter().find(|p| p.id == prop_id) else {
+        tracing::debug!(%action, prop_id, "UVC image prop not present in caps");
+        return Ok(());
+    };
+    let (value, auto) = match command {
+        UvcImageCommand::AutoExposure => {
+            if !prop.supports_auto {
+                tracing::debug!(%action, prop_id, "UVC image prop does not support auto");
+                return Ok(());
+            }
+            (prop.value, Some(true))
+        }
+        UvcImageCommand::ExposureStep { up } => {
+            (uvc_exposure_step(prop, prop.value, up), Some(false))
+        }
+        UvcImageCommand::WhiteBalanceKelvin(kelvin) => {
+            (kelvin.clamp(prop.min, prop.max), Some(false))
+        }
+        UvcImageCommand::WhiteBalanceAuto => {
+            if !prop.supports_auto {
+                tracing::debug!(%action, prop_id, "UVC image prop does not support auto");
+                return Ok(());
+            }
+            (prop.value, Some(true))
+        }
+    };
+    set_prop(device_name, device_index, prop_id, value, auto)?;
     Ok(())
 }
 
@@ -1046,5 +1188,226 @@ mod tests {
             .await
             .unwrap();
         assert_paths_agree(&state, &id, &recalls, 3).await;
+    }
+
+    fn uvc_prop(
+        id: &str,
+        min: i32,
+        max: i32,
+        step: i32,
+        value: i32,
+        supports_auto: bool,
+    ) -> UvcImageProp {
+        UvcImageProp {
+            id: id.to_string(),
+            label: id.to_string(),
+            min,
+            max,
+            step,
+            default: value,
+            value,
+            supports_auto,
+            auto: false,
+            source: "camera_control".to_string(),
+        }
+    }
+
+    type UvcSetCall = (String, i32, Option<bool>);
+
+    fn run_uvc_with_caps(
+        caps: UvcImageCaps,
+        action: &str,
+    ) -> (Result<(), AppError>, Vec<UvcSetCall>, usize) {
+        let mut get_calls = 0usize;
+        let mut calls: Vec<UvcSetCall> = Vec::new();
+        let result = apply_uvc_image_action_with(
+            "Test UVC",
+            2,
+            action,
+            |_name, _index| {
+                get_calls += 1;
+                Ok(caps.clone())
+            },
+            |_name, _index, id, value, auto| {
+                calls.push((id.to_string(), value, auto));
+                Ok(uvc_prop(id, -100, 100, 1, value, true))
+            },
+        );
+        (result, calls, get_calls)
+    }
+
+    #[test]
+    fn uvc_exposure_step_moves_one_step_and_clamps_to_caps() {
+        let exposure = uvc_prop("exposure", -13, 0, 2, -5, true);
+        assert_eq!(uvc_exposure_step(&exposure, -5, true), -3);
+        assert_eq!(uvc_exposure_step(&exposure, -5, false), -7);
+        assert_eq!(uvc_exposure_step(&exposure, 0, true), 0);
+        assert_eq!(uvc_exposure_step(&exposure, -13, false), -13);
+
+        let zero_step = uvc_prop("exposure", -13, 0, 0, -5, true);
+        assert_eq!(uvc_exposure_step(&zero_step, -5, true), -4);
+        assert_eq!(uvc_exposure_step(&zero_step, -5, false), -6);
+    }
+
+    #[test]
+    fn uvc_auto_exposure_sets_auto_on() {
+        let caps = UvcImageCaps {
+            device_name: "Test UVC".to_string(),
+            props: vec![uvc_prop("exposure", -13, 0, 1, -6, true)],
+        };
+        let (result, calls, get_calls) = run_uvc_with_caps(caps, "Auto Exposure");
+        result.unwrap();
+        assert_eq!(get_calls, 1);
+        assert_eq!(calls, vec![("exposure".to_string(), -6, Some(true))]);
+    }
+
+    #[test]
+    fn uvc_white_balance_kelvin_parses_and_sets_manual() {
+        let caps = || UvcImageCaps {
+            device_name: "Test UVC".to_string(),
+            props: vec![uvc_prop("white_balance", 2800, 6500, 50, 5000, true)],
+        };
+
+        let (result, calls, _) = run_uvc_with_caps(caps(), "White Balance 3200K");
+        result.unwrap();
+        assert_eq!(
+            calls,
+            vec![("white_balance".to_string(), 3200, Some(false))]
+        );
+
+        let (result, calls, _) = run_uvc_with_caps(caps(), "White Balance 9000K");
+        result.unwrap();
+        assert_eq!(
+            calls,
+            vec![("white_balance".to_string(), 6500, Some(false))]
+        );
+
+        let (result, calls, _) = run_uvc_with_caps(caps(), "White Balance 1000K");
+        result.unwrap();
+        assert_eq!(
+            calls,
+            vec![("white_balance".to_string(), 2800, Some(false))]
+        );
+
+        let (result, calls, _) = run_uvc_with_caps(caps(), "White Balance One Shot");
+        result.unwrap();
+        assert_eq!(calls, vec![("white_balance".to_string(), 5000, Some(true))]);
+
+        for invalid in [
+            "White Balance 3200",
+            "White Balance abcK",
+            "White Balance K",
+        ] {
+            let (result, calls, get_calls) = run_uvc_with_caps(caps(), invalid);
+            assert!(result.is_ok(), "{invalid}: {result:?}");
+            assert!(calls.is_empty(), "{invalid} must not set");
+            assert_eq!(get_calls, 0, "{invalid} must not query the device");
+        }
+    }
+
+    #[test]
+    fn uvc_unsupported_prop_is_noop_ok() {
+        let missing = UvcImageCaps {
+            device_name: "Test UVC".to_string(),
+            props: vec![uvc_prop("brightness", 0, 255, 1, 100, false)],
+        };
+        for action in [
+            "Auto Exposure",
+            "Exposure Up",
+            "Exposure Down",
+            "White Balance 3200K",
+            "White Balance One Shot",
+        ] {
+            let (result, calls, get_calls) = run_uvc_with_caps(missing.clone(), action);
+            assert!(result.is_ok(), "{action}: {result:?}");
+            assert_eq!(get_calls, 1);
+            assert!(calls.is_empty(), "{action} must not set");
+        }
+
+        let no_auto = UvcImageCaps {
+            device_name: "Test UVC".to_string(),
+            props: vec![
+                uvc_prop("exposure", -13, 0, 1, -5, false),
+                uvc_prop("white_balance", 2800, 6500, 50, 5000, false),
+            ],
+        };
+        for action in ["Auto Exposure", "White Balance One Shot"] {
+            let (result, calls, get_calls) = run_uvc_with_caps(no_auto.clone(), action);
+            assert!(result.is_ok(), "{action}: {result:?}");
+            assert_eq!(get_calls, 1);
+            assert!(calls.is_empty(), "{action} must not set");
+        }
+    }
+
+    fn register_fake_transport(
+        state: &AppState,
+        protocol: CameraProtocol,
+        live: &Live,
+        recalls: &Recalls,
+    ) {
+        let (live, recalls) = (live.clone(), recalls.clone());
+        state.transport_registry.write().unwrap().register(
+            protocol,
+            std::sync::Arc::new(move |_s| {
+                let (live, recalls) = (live.clone(), recalls.clone());
+                Box::pin(async move {
+                    Ok(Box::new(RecallRecorder { live, recalls }) as Box<dyn CameraTransport>)
+                })
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn visca_exposure_action_stays_noop() {
+        let live: Live = Default::default();
+        let recalls: Recalls = Default::default();
+        for protocol in [CameraProtocol::ViscaUdp, CameraProtocol::ViscaSerial] {
+            let (state, _tmpdir, id) = state_with_active_camera();
+            {
+                let mut mgr = state.camera_manager.write().unwrap();
+                let mut cam = mgr.get_camera(&id).cloned().unwrap();
+                cam.control.protocol = protocol.clone();
+                mgr.update_camera(cam).unwrap();
+            }
+            register_fake_transport(&state, protocol.clone(), &live, &recalls);
+
+            for action in [
+                "Auto Exposure",
+                "Exposure Up",
+                "Exposure Down",
+                "White Balance 3200K",
+                "White Balance One Shot",
+            ] {
+                let result = dispatch_camera_control_action(&state, action).await;
+                assert!(result.is_ok(), "{protocol:?} {action} failed: {result:?}");
+            }
+        }
+        assert!(recalls.lock().unwrap().is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn uvc_image_action_reaches_device_path_on_non_windows() {
+        let (state, _tmpdir, id) = state_with_active_camera();
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            let mut cam = mgr.get_camera(&id).cloned().unwrap();
+            cam.control.protocol = CameraProtocol::Uvc;
+            cam.uvc.device_name = "Test UVC".to_string();
+            cam.uvc.device_index = 2;
+            mgr.update_camera(cam).unwrap();
+        }
+        let live: Live = Default::default();
+        let recalls: Recalls = Default::default();
+        register_fake_transport(&state, CameraProtocol::Uvc, &live, &recalls);
+
+        let err = dispatch_camera_control_action(&state, "Exposure Up")
+            .await
+            .expect_err("non-windows UVC image controls must fail");
+        assert!(
+            err.to_string()
+                .contains("UVC image controls are only supported on Windows"),
+            "unexpected error: {err}"
+        );
     }
 }
