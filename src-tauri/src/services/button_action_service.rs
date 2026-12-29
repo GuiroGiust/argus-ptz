@@ -1729,6 +1729,77 @@ mod tests {
         assert_eq!(stored.get("white_balance").unwrap().auto, Some(false));
     }
 
+    #[tokio::test]
+    async fn apply_action_records_device_readback_not_request() {
+        let (state, tmpdir, id) = state_with_active_camera();
+        let caps = |_name: &str, _index: u32| -> ImageResult<UvcImageCaps> {
+            Ok(UvcImageCaps {
+                device_name: "Test UVC".to_string(),
+                props: vec![
+                    uvc_prop("exposure", -13, 0, 1, -6, true),
+                    uvc_prop("white_balance", 2800, 6500, 50, 5000, true),
+                ],
+            })
+        };
+        let requests: std::sync::Arc<std::sync::Mutex<Vec<UvcSetCall>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let setter =
+            move |_name: &str, _index: u32, prop_id: &str, value: i32, auto: Option<bool>| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((prop_id.to_string(), value, auto));
+                let (min, max, step, readback) = match prop_id {
+                    "exposure" => (-13, 0, 1, -4),
+                    "white_balance" => (2800, 6500, 50, 3250),
+                    other => panic!("unexpected prop {other}"),
+                };
+                let mut prop = uvc_prop(prop_id, min, max, step, readback, true);
+                prop.auto = auto.unwrap_or(false);
+                Ok::<_, AppError>(prop)
+            };
+
+        apply_uvc_image_action_injected(&state, id, "Exposure Up", caps, setter.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![("exposure".to_string(), -5, Some(false))]
+        );
+        assert_eq!(
+            saved_uvc_prop(&state, &id, "exposure"),
+            Some((-4, Some(false)))
+        );
+
+        apply_uvc_image_action_injected(&state, id, "White Balance 3200K", caps, setter)
+            .await
+            .unwrap();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                ("exposure".to_string(), -5, Some(false)),
+                ("white_balance".to_string(), 3200, Some(false)),
+            ]
+        );
+        assert_eq!(
+            saved_uvc_prop(&state, &id, "white_balance"),
+            Some((3250, Some(false)))
+        );
+
+        let reloaded = CameraManager::load(tmpdir.path().to_path_buf()).unwrap();
+        let stored = reloaded
+            .get_camera(&id)
+            .unwrap()
+            .uvc_image
+            .as_ref()
+            .unwrap();
+        assert_eq!(stored.get("exposure").unwrap().value, -4);
+        assert_eq!(stored.get("exposure").unwrap().auto, Some(false));
+        assert_eq!(stored.get("white_balance").unwrap().value, 3250);
+        assert_eq!(stored.get("white_balance").unwrap().auto, Some(false));
+    }
+
     fn register_fake_transport(
         state: &AppState,
         protocol: CameraProtocol,
