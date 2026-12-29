@@ -283,7 +283,7 @@ async fn apply_saved_uvc_image_batch(state: &AppState, camera_id: Uuid, run: Box
 }
 
 #[cfg(test)]
-async fn apply_saved_uvc_image_with<F>(state: &AppState, camera_id: Uuid, setter: F)
+pub(crate) async fn apply_saved_uvc_image_with<F>(state: &AppState, camera_id: Uuid, setter: F)
 where
     F: FnMut(&str, u32, &str, i32, Option<bool>) -> Result<(), AppError> + Send + 'static,
 {
