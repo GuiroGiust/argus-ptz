@@ -551,6 +551,20 @@ async fn apply_uvc_image_action(
     camera_id: uuid::Uuid,
     action: &str,
 ) -> Result<(), AppError> {
+    apply_uvc_image_action_injected(state, camera_id, action, get_image_caps, set_image_prop).await
+}
+
+async fn apply_uvc_image_action_injected<G, S>(
+    state: &AppState,
+    camera_id: uuid::Uuid,
+    action: &str,
+    get_caps: G,
+    set_prop: S,
+) -> Result<(), AppError>
+where
+    G: FnOnce(&str, u32) -> ImageResult<UvcImageCaps> + Send + 'static,
+    S: FnMut(&str, u32, &str, i32, Option<bool>) -> ImageResult<UvcImageProp> + Send + 'static,
+{
     let (device_name, device_index) = {
         let mgr = state
             .camera_manager
@@ -570,7 +584,7 @@ async fn apply_uvc_image_action(
     };
     let action = action.to_string();
     let updated = tokio::task::spawn_blocking(move || {
-        apply_uvc_image_action_blocking(&device_name, device_index, &action)
+        apply_uvc_image_action_with(&device_name, device_index, &action, get_caps, set_prop)
     })
     .await
     .map_err(|e| AppError::Internal(format!("UVC image action join error: {e}")))??;
@@ -597,20 +611,6 @@ fn record_uvc_image_action(state: &AppState, camera_id: uuid::Uuid, updated: Opt
             tracing::warn!(error = %e, camera_id = %camera_id, "camera_manager lock poisoned; uvc image prop not recorded");
         }
     }
-}
-
-fn apply_uvc_image_action_blocking(
-    device_name: &str,
-    device_index: u32,
-    action: &str,
-) -> Result<Option<UvcImageProp>, AppError> {
-    apply_uvc_image_action_with(
-        device_name,
-        device_index,
-        action,
-        get_image_caps,
-        set_image_prop,
-    )
 }
 
 fn apply_uvc_image_action_with<G, S>(
@@ -1609,6 +1609,124 @@ mod tests {
             .unwrap()
             .get_camera(&id)
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn apply_action_records_after_successful_set() {
+        let (state, tmpdir, id) = state_with_active_camera();
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "exposure".to_string(), -6, Some(false))
+                .unwrap();
+        }
+        let caps = |_name: &str, _index: u32| -> ImageResult<UvcImageCaps> {
+            Ok(UvcImageCaps {
+                device_name: "Test UVC".to_string(),
+                props: vec![
+                    uvc_prop("exposure", -13, 0, 1, -6, true),
+                    uvc_prop("white_balance", 2800, 6500, 50, 5000, true),
+                ],
+            })
+        };
+        let setter = |_name: &str, _index: u32, prop_id: &str, value: i32, auto: Option<bool>| {
+            let mut prop = uvc_prop(prop_id, -13, 0, 1, value, true);
+            prop.auto = auto.unwrap_or(false);
+            Ok::<_, AppError>(prop)
+        };
+
+        apply_uvc_image_action_injected(&state, id, "Exposure Up", caps, setter)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_uvc_prop(&state, &id, "exposure"),
+            Some((-5, Some(false)))
+        );
+
+        apply_uvc_image_action_injected(&state, id, "Auto Exposure", caps, setter)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_uvc_prop(&state, &id, "exposure"),
+            Some((-6, Some(true)))
+        );
+
+        let reloaded = CameraManager::load(tmpdir.path().to_path_buf()).unwrap();
+        let stored = reloaded
+            .get_camera(&id)
+            .unwrap()
+            .uvc_image
+            .as_ref()
+            .unwrap()
+            .get("exposure")
+            .unwrap();
+        assert_eq!(stored.value, -6);
+        assert_eq!(stored.auto, Some(true));
+    }
+
+    #[tokio::test]
+    async fn apply_action_failed_set_records_nothing() {
+        let (state, tmpdir, id) = state_with_active_camera();
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "exposure".to_string(), -6, Some(false))
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "white_balance".to_string(), 5000, Some(false))
+                .unwrap();
+        }
+        let caps = |_name: &str, _index: u32| -> ImageResult<UvcImageCaps> {
+            Ok(UvcImageCaps {
+                device_name: "Test UVC".to_string(),
+                props: vec![
+                    uvc_prop("exposure", -13, 0, 1, -6, true),
+                    uvc_prop("white_balance", 2800, 6500, 50, 5000, true),
+                ],
+            })
+        };
+        let setter = |_name: &str, _index: u32, prop_id: &str, value: i32, auto: Option<bool>| {
+            let mut prop = uvc_prop(prop_id, -13, 0, 1, value, true);
+            prop.auto = auto.unwrap_or(false);
+            Ok::<_, AppError>(prop)
+        };
+
+        apply_uvc_image_action_injected(&state, id, "White Balance 3200K", caps, setter)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_uvc_prop(&state, &id, "white_balance"),
+            Some((3200, Some(false)))
+        );
+
+        let failing_setter =
+            |_name: &str, _index: u32, _prop_id: &str, _value: i32, _auto: Option<bool>| {
+                Err::<UvcImageProp, _>(AppError::Internal("set failed".to_string()))
+            };
+        let result =
+            apply_uvc_image_action_injected(&state, id, "Exposure Up", caps, failing_setter).await;
+        assert!(result.is_err());
+
+        let assert_unchanged = || {
+            assert_eq!(
+                saved_uvc_prop(&state, &id, "exposure"),
+                Some((-6, Some(false)))
+            );
+            assert_eq!(
+                saved_uvc_prop(&state, &id, "white_balance"),
+                Some((3200, Some(false)))
+            );
+        };
+        assert_unchanged();
+
+        let reloaded = CameraManager::load(tmpdir.path().to_path_buf()).unwrap();
+        let stored = reloaded
+            .get_camera(&id)
+            .unwrap()
+            .uvc_image
+            .as_ref()
+            .unwrap();
+        assert_eq!(stored.get("exposure").unwrap().value, -6);
+        assert_eq!(stored.get("exposure").unwrap().auto, Some(false));
+        assert_eq!(stored.get("white_balance").unwrap().value, 3200);
+        assert_eq!(stored.get("white_balance").unwrap().auto, Some(false));
     }
 
     fn register_fake_transport(
