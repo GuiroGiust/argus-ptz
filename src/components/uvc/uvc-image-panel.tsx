@@ -75,6 +75,8 @@ export function UvcImagePanel({
   // Last value loaded from or sent to the device, per prop. Blur/pointercancel
   // commit only when the shown value differs from this.
   const committedRef = useRef<Record<string, number>>({});
+  // Last value the device confirmed (load or successful set), per prop.
+  const confirmedRef = useRef<Record<string, number>>({});
   const identityRef = useRef<UvcIdentity>({ cameraId, deviceName, deviceIndex });
   const loadedFor = useRef<UvcIdentity | null>(null);
   const mountedRef = useRef(true);
@@ -94,6 +96,7 @@ export function UvcImagePanel({
     if (previous && !sameIdentity(previous, started)) {
       propSeqRef.current = {};
       committedRef.current = {};
+      confirmedRef.current = {};
       setCaps(null);
       setBusyId(null);
     }
@@ -121,6 +124,7 @@ export function UvcImagePanel({
       if (!current()) return;
       setCaps(c);
       committedRef.current = Object.fromEntries(c.props.map((p) => [p.id, p.value]));
+      confirmedRef.current = { ...committedRef.current };
     } catch (e) {
       if (!current()) return;
       setCaps(null);
@@ -157,6 +161,7 @@ export function UvcImagePanel({
       });
       if (!stillCurrent()) return;
       committedRef.current[updated.id] = updated.value;
+      confirmedRef.current[updated.id] = updated.value;
       setCaps((prev) => {
         if (!prev) return prev;
         return {
@@ -166,6 +171,8 @@ export function UvcImagePanel({
       });
     } catch (e) {
       if (!stillCurrent()) return;
+      // The failed value never reached the device: fall back so a later blur resends.
+      committedRef.current[prop.id] = confirmedRef.current[prop.id];
       const message = getErrorMessage(e);
       await load();
       if (!stillCurrent()) return;
