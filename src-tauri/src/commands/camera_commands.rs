@@ -195,14 +195,14 @@ pub async fn add_camera(
         "add_camera: inserting"
     );
 
-    let report = {
+    let snapshot = {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        mgr.add_camera(source.clone()).map_err(AppErrorDto::from)?;
-        mgr.persist_report()
+        mgr.add_camera_deferred(source.clone()).map_err(AppErrorDto::from)?
     };
+    let report = snapshot.save_blocking().await?;
 
     emit_camera_mutation(&app, crate::events::CAMERA_ADDED, &source, &report);
     tracing::info!(id = %source.id, "add_camera: ok");
@@ -215,10 +215,10 @@ pub async fn add_camera(
 /// was open). Offset, presets, and status come from the stored camera. `is_active` is
 /// whether this id is the live active camera. Every other field saves from the payload.
 /// Unknown id -> CameraNotFound, as before.
-pub(crate) fn apply_dialog_update(
-    mgr: &mut crate::services::CameraManager,
+fn merge_dialog_update(
+    mgr: &crate::services::CameraManager,
     mut source: CameraSource,
-) -> Result<CameraSource, AppError> {
+) -> CameraSource {
     source.video.protocol = normalize_video_protocol(&source.video.protocol);
     if let Some(stored) = mgr.get_camera(&source.id) {
         source.preset_offset = stored.preset_offset;
@@ -226,6 +226,15 @@ pub(crate) fn apply_dialog_update(
         source.status = stored.status.clone();
     }
     source.is_active = mgr.get_active_camera_id() == Some(source.id);
+    source
+}
+
+#[cfg(test)]
+pub(crate) fn apply_dialog_update(
+    mgr: &mut crate::services::CameraManager,
+    source: CameraSource,
+) -> Result<CameraSource, AppError> {
+    let source = merge_dialog_update(mgr, source);
     mgr.update_camera(source.clone())?;
     Ok(source)
 }
@@ -272,11 +281,12 @@ fn remove_camera_in(state: &AppState, uuid: Uuid) -> Result<PersistReport, AppEr
             .write()
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         cm.mark_user_disconnected(&uuid);
-        cm.remove_camera(&uuid)
-            .map(|_removed| cm.persist_report())
+        cm.remove_camera_deferred(&uuid)
+            .map(|(_removed, snapshot)| snapshot)
             .map_err(AppErrorDto::from)
     };
     drop(vm);
+    let result = result.map(|snapshot| snapshot.save());
     stop_taken_session(session);
     result
 }
@@ -297,7 +307,10 @@ fn update_camera_in(
             .write()
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         let prev = cm.get_camera(&source.id).cloned();
-        let mut saved = apply_dialog_update(&mut cm, source).map_err(AppErrorDto::from)?;
+        let mut saved = merge_dialog_update(&cm, source);
+        let snapshot = cm
+            .update_camera_deferred(saved.clone())
+            .map_err(AppErrorDto::from)?;
         let mut session = None;
         if let Some(prev) = prev {
             if video_identity_changed(&prev, &saved) {
@@ -306,9 +319,10 @@ fn update_camera_in(
                 saved = cm.get_camera(&saved.id).cloned().unwrap_or(saved);
             }
         }
-        (saved, cm.persist_report(), session)
+        (saved, snapshot, session)
     };
     drop(vm);
+    let report = report.save();
     stop_taken_session(session);
     Ok((saved, report))
 }
@@ -363,18 +377,21 @@ pub async fn select_active_camera(
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
-    let (camera_name, report) = {
+    let (camera_name, snapshot) = {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        mgr.set_active_camera(uuid).map_err(AppErrorDto::from)?;
+        let snapshot = mgr
+            .set_active_camera_deferred(uuid)
+            .map_err(AppErrorDto::from)?;
         let name = mgr
             .get_camera(&uuid)
             .map(|c| c.source_name.clone())
             .unwrap_or_default();
-        (name, mgr.persist_report())
+        (name, snapshot)
     };
+    let report = snapshot.save_blocking().await?;
 
     emit_camera_mutation(&app, crate::events::CAMERA_SELECTED, &id, &report);
 
@@ -392,16 +409,16 @@ pub async fn select_active_camera(
 
 #[tauri::command]
 pub async fn clear_active_camera(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    let (former, report) = {
+    let cleared = {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        let former = mgr.clear_active_camera();
-        (former, mgr.persist_report())
+        mgr.clear_active_camera_deferred()
     };
 
-    if let Some(id) = former {
+    if let Some((id, snapshot)) = cleared {
+        let report = snapshot.save_blocking().await?;
         emit_camera_mutation(
             &app,
             crate::events::CAMERA_DESELECTED,
@@ -958,20 +975,21 @@ pub async fn delete_preset(
     let uuid = Uuid::parse_str(&camera_id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {camera_id}"))))?;
 
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    let snapshot = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
-    let mut camera = mgr
-        .get_camera(&uuid)
-        .cloned()
-        .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(camera_id.clone())))?;
+        let mut camera = mgr
+            .get_camera(&uuid)
+            .cloned()
+            .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(camera_id.clone())))?;
 
-    camera.presets.retain(|p| p.number != preset_number);
-    mgr.update_camera(camera).map_err(AppErrorDto::from)?;
-    let report = mgr.persist_report();
-    drop(mgr);
+        camera.presets.retain(|p| p.number != preset_number);
+        Ok::<_, AppErrorDto>(mgr.update_camera_deferred(camera)?)
+    }?;
+    let report = snapshot.save_blocking().await?;
     emit_persist_report(&app, &report);
 
     let _ = app.emit(
@@ -1949,6 +1967,51 @@ mod camera_lifecycle_tests {
 
         assert!(session_present(&state, &cam.id));
         assert_eq!(epoch(&state, &cam.id), before);
+    }
+
+    #[test]
+    fn camera_crud_save_runs_without_manager_lock() {
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+        let timeout = Duration::from_secs(5);
+        for remove in [false, true] {
+            let (state, _dir, mut cam) = armed_uvc();
+            let state = Arc::new(state);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let entered_tx = Mutex::new(entered_tx);
+            let release_rx = Mutex::new(release_rx);
+            state
+                .camera_manager
+                .write()
+                .unwrap()
+                .set_save_writer(move |_, _| {
+                    let _ = entered_tx.lock().unwrap().send(());
+                    let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    Ok(())
+                });
+            cam.source_name = "Renamed".into();
+            let worker = {
+                let state = Arc::clone(&state);
+                let cam = cam.clone();
+                std::thread::spawn(move || {
+                    if remove {
+                        remove_camera_in(&state, cam.id).unwrap()
+                    } else {
+                        update_camera_in(&state, cam).unwrap().1
+                    }
+                })
+            };
+            let entered = entered_rx.recv_timeout(timeout);
+            let readable = state.camera_manager.try_read().is_ok();
+            let video_readable = state.video_manager.try_read().is_ok();
+            let _ = release_tx.send(());
+            let report = worker.join().unwrap();
+            assert!(entered.is_ok(), "save did not start");
+            assert!(readable, "manager locked during save");
+            assert!(video_readable, "video manager locked during save");
+            assert!(matches!(report, crate::services::PersistReport::Saved));
+        }
     }
 
     #[test]
