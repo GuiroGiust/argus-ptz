@@ -140,6 +140,21 @@ impl<R: tauri::Runtime> CameraUpdatedSink for AppHandle<R> {
     }
 }
 
+async fn select_button_camera(state: &AppState, id: uuid::Uuid) -> Result<PersistReport, AppError> {
+    let snapshot = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        mgr.set_active_camera_deferred(id)
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    };
+    snapshot
+        .save_blocking()
+        .await
+        .map_err(|e| AppError::Internal(e.message))
+}
+
 fn emit_selected(app: &AppHandle, id: &str, report: &PersistReport) {
     crate::commands::camera_commands::emit_camera_mutation(
         app,
@@ -179,15 +194,7 @@ pub async fn execute_action(
             };
             if let Some(camera) = cameras.get((num as usize).saturating_sub(1)) {
                 let id = camera.id.to_string();
-                let report = {
-                    let mut mgr = state
-                        .camera_manager
-                        .write()
-                        .map_err(|e| AppError::Internal(e.to_string()))?;
-                    mgr.set_active_camera(camera.id)
-                        .map_err(|e| AppError::Internal(e.to_string()))?;
-                    mgr.persist_report()
-                };
+                let report = select_button_camera(state, camera.id).await?;
                 emit_selected(app_handle, &id, &report);
             }
         }
@@ -208,15 +215,7 @@ pub async fn execute_action(
                     .unwrap_or(0);
                 cameras[(idx + 1) % cameras.len()].id
             };
-            let report = {
-                let mut mgr = state
-                    .camera_manager
-                    .write()
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                mgr.set_active_camera(next_id)
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                mgr.persist_report()
-            };
+            let report = select_button_camera(state, next_id).await?;
             emit_selected(app_handle, &next_id.to_string(), &report);
         }
 
@@ -236,15 +235,7 @@ pub async fn execute_action(
                     .unwrap_or(0);
                 cameras[(idx + cameras.len() - 1) % cameras.len()].id
             };
-            let report = {
-                let mut mgr = state
-                    .camera_manager
-                    .write()
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                mgr.set_active_camera(prev_id)
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                mgr.persist_report()
-            };
+            let report = select_button_camera(state, prev_id).await?;
             emit_selected(app_handle, &prev_id.to_string(), &report);
         }
 
@@ -289,16 +280,16 @@ pub async fn execute_action(
 
         // Camera-level base speeds (Settings / CameraSource.control) — not the UI Speed bar.
         "Default Speed Up" => {
-            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::PanTilt, 1.15)?;
+            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::PanTilt, 1.15).await?;
         }
         "Default Speed Down" => {
-            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::PanTilt, 1.0 / 1.15)?;
+            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::PanTilt, 1.0 / 1.15).await?;
         }
         "Zoom Speed Up" => {
-            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::Zoom, 1.15)?;
+            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::Zoom, 1.15).await?;
         }
         "Zoom Speed Down" => {
-            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::Zoom, 1.0 / 1.15)?;
+            bump_camera_axis_speeds(app_handle, state, AxisSpeedBump::Zoom, 1.0 / 1.15).await?;
         }
 
         other => {
@@ -334,32 +325,37 @@ enum AxisSpeedBump {
 }
 
 /// Scale active camera `default_pan_tilt_speed` and/or `default_zoom_speed` (persisted).
-fn bump_camera_axis_speeds(
+async fn bump_camera_axis_speeds(
     app_handle: &AppHandle,
     state: &AppState,
     which: AxisSpeedBump,
     factor: f32,
 ) -> Result<(), AppError> {
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    let Some(mut cam) = mgr.get_active_camera().cloned() else {
-        return Ok(());
-    };
-    match which {
-        AxisSpeedBump::PanTilt => {
-            cam.control.default_pan_tilt_speed =
-                (cam.control.default_pan_tilt_speed * factor).clamp(0.05, 1.0);
+    let (cam, snapshot) = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let Some(mut cam) = mgr.get_active_camera().cloned() else {
+            return Ok(());
+        };
+        match which {
+            AxisSpeedBump::PanTilt => {
+                cam.control.default_pan_tilt_speed =
+                    (cam.control.default_pan_tilt_speed * factor).clamp(0.05, 1.0);
+            }
+            AxisSpeedBump::Zoom => {
+                cam.control.default_zoom_speed =
+                    (cam.control.default_zoom_speed * factor).clamp(0.05, 1.0);
+            }
         }
-        AxisSpeedBump::Zoom => {
-            cam.control.default_zoom_speed =
-                (cam.control.default_zoom_speed * factor).clamp(0.05, 1.0);
-        }
-    }
-    mgr.update_camera(cam.clone())?;
-    let report = mgr.persist_report();
-    drop(mgr);
+        let snapshot = mgr.update_camera_deferred(cam.clone())?;
+        Ok::<_, AppError>((cam, snapshot))
+    }?;
+    let report = snapshot
+        .save_blocking()
+        .await
+        .map_err(|e| AppError::Internal(e.message))?;
     crate::commands::camera_commands::emit_camera_mutation(
         app_handle,
         crate::events::CAMERA_UPDATED,
@@ -789,48 +785,53 @@ pub(crate) async fn save_preset_for_active(
     // Live readback first (UVC jogs never update the tracked pose), tracked pose fallback.
     // Opens a transport, so it runs before the camera_manager write lock.
     let pose = crate::commands::preset_commands::new_center_pose(state, &id).await;
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    let Some(cam) = mgr.get_camera(&id).cloned() else {
-        return Ok(None);
-    };
-    let mut camera = cam;
-    let (pan, tilt, zoom) = pose
-        .map(|p| {
-            // B-032: store in the New Center frame; recall adds the offset back.
-            crate::services::preset_math::preset_from_pose(
-                p.pan,
-                p.tilt,
-                p.zoom,
-                camera.preset_offset,
-            )
-        })
-        .unwrap_or((0.0, 0.0, 0.0));
-    let preset = crate::models::CameraPreset {
-        id: uuid::Uuid::new_v4(),
-        number: num,
-        name: format!("Preset {num}"),
-        pan,
-        tilt,
-        zoom,
-        // Software row: no OBSBOT hw-slot hint (focus 1..8 made UI recall hit slot N-1).
-        focus: 0.0,
-    };
-    if let Some(existing) = camera.presets.iter_mut().find(|p| p.number == num) {
-        existing.pan = pan;
-        existing.tilt = tilt;
-        existing.zoom = zoom;
-        existing.focus = 0.0;
-        existing.name = preset.name.clone();
-    } else {
-        camera.presets.push(preset);
-        camera.presets.sort_by_key(|p| p.number);
-    }
-    mgr.update_camera(camera.clone())?;
-    // Same lock hold as the save, so a concurrent save cannot swap in its report.
-    let report = mgr.persist_report();
+    let (camera, snapshot) = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let Some(cam) = mgr.get_camera(&id).cloned() else {
+            return Ok(None);
+        };
+        let mut camera = cam;
+        let (pan, tilt, zoom) = pose
+            .map(|p| {
+                // B-032: store in the New Center frame; recall adds the offset back.
+                crate::services::preset_math::preset_from_pose(
+                    p.pan,
+                    p.tilt,
+                    p.zoom,
+                    camera.preset_offset,
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0));
+        let preset = crate::models::CameraPreset {
+            id: uuid::Uuid::new_v4(),
+            number: num,
+            name: format!("Preset {num}"),
+            pan,
+            tilt,
+            zoom,
+            // Software row: no OBSBOT hw-slot hint (focus 1..8 made UI recall hit slot N-1).
+            focus: 0.0,
+        };
+        if let Some(existing) = camera.presets.iter_mut().find(|p| p.number == num) {
+            existing.pan = pan;
+            existing.tilt = tilt;
+            existing.zoom = zoom;
+            existing.focus = 0.0;
+            existing.name = preset.name.clone();
+        } else {
+            camera.presets.push(preset);
+            camera.presets.sort_by_key(|p| p.number);
+        }
+        let snapshot = mgr.update_camera_deferred(camera.clone())?;
+        Ok::<_, AppError>((camera, snapshot))
+    }?;
+    let report = snapshot
+        .save_blocking()
+        .await
+        .map_err(|e| AppError::Internal(e.message))?;
     Ok(Some((camera, report)))
 }
 

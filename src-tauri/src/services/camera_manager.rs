@@ -319,6 +319,7 @@ impl CameraManager {
         self.cameras.get(id)
     }
 
+    #[cfg(test)]
     pub fn add_camera(&mut self, source: CameraSource) -> Result<(), AppError> {
         self.add_camera_deferred(source)?.save();
         Ok(())
@@ -326,8 +327,15 @@ impl CameraManager {
 
     pub fn add_camera_deferred(
         &mut self,
-        mut source: CameraSource,
+        source: CameraSource,
     ) -> Result<CameraSaveSnapshot, AppError> {
+        let id = self.insert_camera(source)?;
+        let snapshot = self.save_snapshot(serialize_sources(&self.cameras));
+        info!(id = %id, "Camera added");
+        Ok(snapshot)
+    }
+
+    fn insert_camera(&mut self, mut source: CameraSource) -> Result<Uuid, AppError> {
         if source.id.is_nil() {
             source.id = Uuid::new_v4();
         }
@@ -340,10 +348,31 @@ impl CameraManager {
         // Runtime state is never taken from the caller (IPC, import, ...).
         source.is_active = false;
         source.status = CameraConnectionStatus::Disconnected;
-        self.cameras.insert(source.id, source.clone());
-        let snapshot = self.save_snapshot(serialize_sources(&self.cameras));
-        info!(id = %source.id, "Camera added");
-        Ok(snapshot)
+        let id = source.id;
+        self.cameras.insert(id, source);
+        Ok(id)
+    }
+
+    /// Insert imported cameras, skipping invalid or duplicate ones, and return one snapshot.
+    pub(crate) fn add_cameras_deferred(
+        &mut self,
+        sources: Vec<CameraSource>,
+    ) -> (usize, Option<CameraSaveSnapshot>) {
+        let mut added = 0;
+        for source in sources {
+            let id = source.id;
+            match self.insert_camera(source) {
+                Ok(inserted) => {
+                    added += 1;
+                    info!(id = %inserted, "Camera added");
+                }
+                Err(err) => {
+                    tracing::warn!(id = %id, reason = %err, "Skipped camera source during import");
+                }
+            }
+        }
+        let snapshot = (added > 0).then(|| self.save_snapshot(serialize_sources(&self.cameras)));
+        (added, snapshot)
     }
 
     pub fn update_camera(&mut self, source: CameraSource) -> Result<(), AppError> {
@@ -426,6 +455,7 @@ impl CameraManager {
         self.active_camera_id
     }
 
+    #[cfg(test)]
     pub fn set_active_camera(&mut self, id: Uuid) -> Result<(), AppError> {
         self.set_active_camera_deferred(id)?.save();
         Ok(())

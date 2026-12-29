@@ -80,8 +80,8 @@ pub async fn clear_preset_offset(
 /// Set the camera's preset offset (clamped to [-1, 1]); New Center / Reset / manual offset.
 /// PRESET-CENTER-MODEL: stored presets are relative to the center and are NOT rewritten,
 /// so every preset moves with the center. Persists via update_camera; returns the camera.
-pub(crate) fn set_offset_only(
-    mgr: &mut crate::services::CameraManager,
+fn offset_camera(
+    mgr: &crate::services::CameraManager,
     uuid: &Uuid,
     camera_id: &str,
     offset: (f64, f64, f64),
@@ -95,6 +95,17 @@ pub(crate) fn set_offset_only(
         offset.1.clamp(-1.0, 1.0),
         offset.2.clamp(-1.0, 1.0),
     );
+    Ok(camera)
+}
+
+#[cfg(test)]
+pub(crate) fn set_offset_only(
+    mgr: &mut crate::services::CameraManager,
+    uuid: &Uuid,
+    camera_id: &str,
+    offset: (f64, f64, f64),
+) -> Result<crate::models::CameraSource, AppError> {
+    let camera = offset_camera(mgr, uuid, camera_id, offset)?;
     mgr.update_camera(camera.clone())?;
     Ok(camera)
 }
@@ -108,16 +119,18 @@ async fn write_preset_offset(
     camera_id: String,
     offset: (f64, f64, f64),
 ) -> CmdResult<()> {
-    let (camera, report) = {
+    let (camera, snapshot) = {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        let camera =
-            set_offset_only(&mut mgr, &uuid, &camera_id, offset).map_err(AppErrorDto::from)?;
-        let report = mgr.persist_report();
-        (camera, report)
+        let camera = offset_camera(&mgr, &uuid, &camera_id, offset).map_err(AppErrorDto::from)?;
+        let snapshot = mgr
+            .update_camera_deferred(camera.clone())
+            .map_err(AppErrorDto::from)?;
+        (camera, snapshot)
     };
+    let report = snapshot.save_blocking().await?;
 
     crate::commands::camera_commands::emit_camera_mutation(
         app,
@@ -292,47 +305,50 @@ pub(crate) async fn save_preset_core(
         (preset.pan, preset.tilt, preset.zoom) = stored_from_pose(state, &uuid, camera_id, pose)?;
     }
 
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    let (camera, preset, snapshot) = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
 
-    let mut camera = mgr
-        .get_camera(&uuid)
-        .cloned()
-        .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(camera_id.to_string())))?;
+        let mut camera = mgr
+            .get_camera(&uuid)
+            .cloned()
+            .ok_or_else(|| AppErrorDto::from(AppError::CameraNotFound(camera_id.to_string())))?;
 
-    // Auto-number: if number is 0, assign next free positive integer.
-    if preset.number == 0 {
-        let max = camera.presets.iter().map(|p| p.number).max().unwrap_or(0);
-        preset.number = max + 1;
-        if preset.name.starts_with("Preset ") {
-            preset.name = format!("Preset {}", preset.number);
+        // Auto-number: if number is 0, assign next free positive integer.
+        if preset.number == 0 {
+            let max = camera.presets.iter().map(|p| p.number).max().unwrap_or(0);
+            preset.number = max + 1;
+            if preset.name.starts_with("Preset ") {
+                preset.name = format!("Preset {}", preset.number);
+            }
         }
-    }
 
-    if let Some(existing) = camera
-        .presets
-        .iter_mut()
-        .find(|p| p.number == preset.number)
-    {
-        // Nil id on overwrite keeps the stored id. A non-nil client id replaces it.
-        if preset.id.is_nil() {
-            preset.id = existing.id;
+        if let Some(existing) = camera
+            .presets
+            .iter_mut()
+            .find(|p| p.number == preset.number)
+        {
+            // Nil id on overwrite keeps the stored id. A non-nil client id replaces it.
+            if preset.id.is_nil() {
+                preset.id = existing.id;
+            }
+            *existing = preset.clone();
+        } else {
+            if preset.id.is_nil() {
+                preset.id = Uuid::new_v4();
+            }
+            camera.presets.push(preset.clone());
+            camera.presets.sort_by_key(|p| p.number);
         }
-        *existing = preset.clone();
-    } else {
-        if preset.id.is_nil() {
-            preset.id = Uuid::new_v4();
-        }
-        camera.presets.push(preset.clone());
-        camera.presets.sort_by_key(|p| p.number);
-    }
 
-    mgr.update_camera(camera.clone())
-        .map_err(AppErrorDto::from)?;
-    // Same lock hold as the save, so a concurrent save cannot swap in its report.
-    let report = mgr.persist_report();
+        let snapshot = mgr
+            .update_camera_deferred(camera.clone())
+            .map_err(AppErrorDto::from)?;
+        Ok::<_, AppErrorDto>((camera, preset, snapshot))
+    }?;
+    let report = snapshot.save_blocking().await?;
     Ok((camera, preset, report))
 }
 
