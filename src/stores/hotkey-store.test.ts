@@ -9,7 +9,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke }));
 
 import type { HotkeyChord } from "../lib/hotkeys";
 import { defaultHotkeyBindings } from "../lib/hotkeys";
-import { useHotkeyStore } from "./hotkey-store";
+import { HOTKEY_MUTATION_TIMEOUT_MS, useHotkeyStore } from "./hotkey-store";
 
 const chord: HotkeyChord = { ctrl: true, alt: false, shift: false, key: "KeyA" };
 
@@ -282,5 +282,56 @@ describe("hotkey store mutation order", () => {
     await expect(next).resolves.toBeNull();
     expect(h.invoke).toHaveBeenCalledTimes(2);
     expect(useHotkeyStore.getState().bindings).toEqual(mutatedBindings);
+  });
+
+  it("a later mutation runs after setBinding settles", async () => {
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    queueInvokes([first, second]);
+
+    const set = useHotkeyStore.getState().setBinding("Pan Left", chord);
+    const clear = useHotkeyStore.getState().clearBinding("Pan Left");
+    await flushMicrotasks();
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+
+    first.resolve({ bindings: mutatedBindings, replaced_action: null });
+    await set;
+    await flushMicrotasks();
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+    expect(h.invoke.mock.calls[1][0]).toBe("clear_hotkey_binding");
+
+    second.resolve({});
+    await clear;
+    expect(useHotkeyStore.getState().bindings).toEqual({});
+  });
+
+  it("a hung mutation times out and the next mutation still runs", async () => {
+    vi.useFakeTimers();
+    try {
+      const hung = deferred<unknown>();
+      const second = deferred<unknown>();
+      queueInvokes([hung, second]);
+
+      const stuck = useHotkeyStore.getState().clearBinding("Pan Left");
+      const stuckResult = stuck.then(
+        () => "resolved",
+        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+      );
+      const reset = useHotkeyStore.getState().resetDefaults();
+      await flushMicrotasks();
+      expect(h.invoke).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(HOTKEY_MUTATION_TIMEOUT_MS);
+      expect(await stuckResult).toMatch(/timed out/);
+      await flushMicrotasks();
+      expect(h.invoke).toHaveBeenCalledTimes(2);
+      expect(h.invoke.mock.calls[1][0]).toBe("reset_hotkey_defaults");
+
+      second.resolve(mutatedBindings);
+      await reset;
+      expect(useHotkeyStore.getState().bindings).toEqual(mutatedBindings);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { immer } from "zustand/middleware/immer";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../lib/error-message";
 import type { HotkeyChord } from "../lib/hotkeys";
 import { canonicalizeChord, defaultHotkeyBindings } from "../lib/hotkeys";
@@ -26,6 +26,29 @@ function normalizeBindings(
 
 /** Stale get_hotkey_bindings replies/errors must not overwrite newer loads or mutations. */
 const loadGuard = createLatestGuard();
+
+/** A hung hotkey mutation rejects after this, so it releases its turn. */
+export const HOTKEY_MUTATION_TIMEOUT_MS = 10_000;
+
+/** Mutation invoke with a timeout. Loads call tauriInvoke directly. */
+function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${command} timed out after ${HOTKEY_MUTATION_TIMEOUT_MS} ms`));
+    }, HOTKEY_MUTATION_TIMEOUT_MS);
+    const call = args === undefined ? tauriInvoke<T>(command) : tauriInvoke<T>(command, args);
+    call.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 /**
  * Mutations run one at a time so replies land in call order and the backend
@@ -93,7 +116,7 @@ export const useHotkeyStore = create<HotkeyStore>()(
         state.error = null;
       });
       try {
-        const bindings = await invoke<Record<string, HotkeyChord>>("get_hotkey_bindings");
+        const bindings = await tauriInvoke<Record<string, HotkeyChord>>("get_hotkey_bindings");
         if (!loadGuard.isCurrent(token)) return;
         set((state) => {
           state.bindings = normalizeBindings(bindings);
