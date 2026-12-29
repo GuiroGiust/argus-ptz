@@ -524,6 +524,14 @@ impl CameraManager {
 
     pub fn update_camera_status(&mut self, id: &Uuid, status: CameraConnectionStatus) {
         if let Some(cam) = self.cameras.get_mut(id) {
+            if matches!(status, CameraConnectionStatus::Connected)
+                && !matches!(
+                    cam.status,
+                    CameraConnectionStatus::Connected | CameraConnectionStatus::Streaming
+                )
+            {
+                crate::transports::uvc_image::begin_restore(*id);
+            }
             cam.status = status;
         }
     }
@@ -542,6 +550,9 @@ impl CameraManager {
     /// this write lock, not a pre-probe snapshot). Returns the status now set.
     pub fn mark_control_connected(&mut self, id: &Uuid) -> Option<CameraConnectionStatus> {
         let cam = self.cameras.get_mut(id)?;
+        if !matches!(cam.status, CameraConnectionStatus::Connected) {
+            crate::transports::uvc_image::begin_restore(*id);
+        }
         if !matches!(cam.status, CameraConnectionStatus::Streaming) {
             cam.status = CameraConnectionStatus::Connected;
         }
@@ -846,6 +857,9 @@ async fn reconnect_pass<P, Fut, V, VFut, C>(
                 Some(cam) if needs_reconnect(&cam.status) && gate.auto_reconnect(&id) => {
                     let changed =
                         std::mem::discriminant(&cam.status) != std::mem::discriminant(&result);
+                    if matches!(result, CameraConnectionStatus::Connected) {
+                        crate::transports::uvc_image::begin_restore(id);
+                    }
                     cam.status = result.clone();
                     changed
                 }
@@ -2417,5 +2431,96 @@ mod tests {
         assert_eq!(applies.lock().unwrap().len(), 1);
         assert_eq!(status_of(&mgr, &ids[0]), "Connected");
         assert_eq!(status_of(&mgr, &ids[1]), "Streaming");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_restore_stops_when_camera_reconnects() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for path in 0..3 {
+            let (mut mgr, _dir) = create_manager();
+            let mut cam = create_test_source("Reconnect");
+            cam.video.protocol = "Uvc".into();
+            let id = cam.id;
+            cam.uvc.device_name = format!("connect-epoch-{id}");
+            cam.control.protocol = CameraProtocol::None;
+            mgr.add_camera(cam).unwrap();
+            mgr.mark_control_connected(&id);
+            for prop in ["brightness", "contrast"] {
+                let snapshot = mgr
+                    .record_uvc_image_prop(&id, prop.into(), 10, None)
+                    .unwrap();
+                snapshot.save();
+            }
+            let state = Arc::new(crate::state::AppState {
+                camera_manager: Arc::new(RwLock::new(mgr)),
+                ..Default::default()
+            });
+            let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let recorded = Arc::clone(&calls);
+            let restore_state = Arc::clone(&state);
+            let restore = tokio::spawn(async move {
+                crate::commands::uvc_image_commands::apply_saved_uvc_image_with(
+                    &restore_state,
+                    id,
+                    move |_, _, prop, _, _| {
+                        recorded.lock().unwrap().push(prop.to_string());
+                        if prop == "brightness" {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            });
+            let entered = tokio::task::spawn_blocking(move || {
+                entered_rx.recv_timeout(Duration::from_secs(5))
+            })
+            .await
+            .unwrap();
+
+            state
+                .camera_manager
+                .write()
+                .unwrap()
+                .update_camera_status(&id, CameraConnectionStatus::Disconnected);
+            match path {
+                0 => {
+                    state
+                        .camera_manager
+                        .write()
+                        .unwrap()
+                        .mark_control_connected(&id);
+                }
+                1 => {
+                    let gate = crate::state::ReconnectGate::default();
+                    gate.set_auto_reconnect(id, true);
+                    let probe = |_: ControlConnectionSettings| async {
+                        Ok::<String, AppError>(String::new())
+                    };
+                    let present = |_: String, _: u32| async { true };
+                    reconnect_pass(&state.camera_manager, &gate, &probe, &present, &|_, _| {})
+                        .await;
+                }
+                _ => {
+                    state
+                        .camera_manager
+                        .write()
+                        .unwrap()
+                        .update_camera_status(&id, CameraConnectionStatus::Connected);
+                }
+            }
+            let status = status_of(&state.camera_manager, &id);
+            let _ = release_tx.send(());
+            restore.await.unwrap();
+
+            assert!(entered.is_ok(), "restore did not start, path {path}");
+            assert_eq!(status, "Connected");
+            assert_eq!(*calls.lock().unwrap(), ["brightness"], "path {path}");
+        }
     }
 }
