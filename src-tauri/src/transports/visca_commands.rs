@@ -402,13 +402,13 @@ mod tests {
 
     #[test]
     fn test_parse_pan_tilt_position_reply() {
-        // pan = 0x8000, tilt = 0x8000
+        // pan = 0x04C8 (half of +2448), tilt = 0x0288 (half of +1296)
         let raw = vec![
-            0x90, 0x50, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0xFF,
+            0x90, 0x50, 0x00, 0x04, 0x0C, 0x08, 0x00, 0x02, 0x08, 0x08, 0xFF,
         ];
         let (pan, tilt) = parse_pan_tilt_position_reply(&raw).expect("parse");
-        assert!((pan - visca_raw_pan_to_norm(0x8000)).abs() < 1e-9);
-        assert!((tilt - visca_raw_tilt_to_norm(0x8000)).abs() < 1e-9);
+        assert!((pan - 0.5).abs() < 1e-9);
+        assert!((tilt + 0.5).abs() < 1e-9);
     }
 
     #[test]

@@ -346,12 +346,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn read_visca_frame_pan_tilt_reply_parses_to_pose() {
-        use crate::transports::visca_commands::{visca_raw_pan_to_norm, visca_raw_tilt_to_norm};
-
         let (mut reader, mut writer) = tokio::io::duplex(64);
-        // pan = tilt = 0x8000. Same fixture as visca_commands.
+        // pan = 0x04C8 (half of +2448), tilt = 0x0288 (half of +1296).
         let reply = [
-            0x90, 0x50, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0xFF,
+            0x90, 0x50, 0x00, 0x04, 0x0C, 0x08, 0x00, 0x02, 0x08, 0x08, 0xFF,
         ];
         writer.write_all(&reply).await.unwrap();
 
@@ -362,7 +360,7 @@ mod tests {
         assert_eq!(frame, reply);
 
         let (pan, tilt) = parse_pan_tilt_position_reply(&frame).expect("pose");
-        assert!((pan - visca_raw_pan_to_norm(0x8000)).abs() < 1e-9);
-        assert!((tilt - visca_raw_tilt_to_norm(0x8000)).abs() < 1e-9);
+        assert!((pan - 0.5).abs() < 1e-9);
+        assert!((tilt + 0.5).abs() < 1e-9);
     }
 }
