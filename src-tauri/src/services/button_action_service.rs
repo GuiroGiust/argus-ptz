@@ -2168,18 +2168,51 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let value = Arc::new(Mutex::new(-6));
 
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            let mut cam = mgr.get_camera(&id).unwrap().clone();
+            cam.video.protocol = "Uvc".into();
+            cam.uvc.device_name = format!("restore-{id}");
+            mgr.update_camera(cam).unwrap();
+            mgr.mark_control_connected(&id);
+        }
+        let snapshot = state
+            .camera_manager
+            .write()
+            .unwrap()
+            .record_uvc_image_prop(&id, "exposure".into(), -8, Some(false))
+            .unwrap();
+        snapshot.save();
+
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (e, v) = (Arc::clone(&events), Arc::clone(&value));
-        let restore = std::thread::spawn(move || {
-            let lock = crate::transports::uvc_image::image_op_lock(id);
-            let _guard = lock.lock().unwrap();
-            locked_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            *v.lock().unwrap() = -8;
-            e.lock().unwrap().push("restore".into());
+        let restore_state = Arc::clone(&state);
+        let restore = tokio::spawn(async move {
+            crate::commands::uvc_image_commands::apply_saved_uvc_image_with(
+                &restore_state,
+                id,
+                move |_, _, prop, restored, _| {
+                    assert_eq!(prop, "exposure");
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    *v.lock().unwrap() = restored;
+                    e.lock().unwrap().push("restore".into());
+                    Ok(())
+                },
+            )
+            .await;
         });
         locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Move the camera to another device gate so only the per-camera image-op lock
+        // can keep the button from interleaving with this restore.
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            let mut cam = mgr.get_camera(&id).unwrap().clone();
+            cam.uvc.device_name = format!("button-{id}");
+            mgr.update_camera(cam).unwrap();
+        }
 
         let (s, e, v) = (Arc::clone(&state), Arc::clone(&events), Arc::clone(&value));
         let button_state = Arc::clone(&state);
@@ -2197,7 +2230,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let during = events.lock().unwrap().clone();
         release_tx.send(()).unwrap();
-        restore.join().unwrap();
+        restore.await.unwrap();
         button.await.unwrap().unwrap();
 
         assert!(during.is_empty());
