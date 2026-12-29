@@ -275,6 +275,36 @@ describe("UvcImagePanel set", () => {
     expect(setCalls()).toHaveLength(0);
   });
 
+  it("a failed set followed by a blur resends the value", async () => {
+    const reload = deferred<ReturnType<typeof caps>>();
+    let capsCalls = 0;
+    let setCount = 0;
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_uvc_image_caps") {
+        capsCalls += 1;
+        return capsCalls === 1 ? caps([brightness]) : reload.promise;
+      }
+      if (cmd !== "set_uvc_image_prop") throw new Error(`unexpected ${cmd}`);
+      setCount += 1;
+      if (setCount === 1) throw new Error("device busy");
+      return { ...brightness, value: Number(args?.value) };
+    });
+    renderPanel();
+    const slider = await screen.findByRole("slider");
+
+    fireEvent.change(slider, { target: { value: "40" } });
+    fireEvent.pointerUp(slider);
+    await waitFor(() => expect(capsCalls).toBe(2));
+
+    fireEvent.blur(slider);
+    await waitFor(() => expect(setCalls()).toHaveLength(2));
+    expect(setCalls()[1]?.[1]).toEqual({ ...capsArgs, propId: "brightness", value: 40, auto: false });
+
+    await act(async () => {
+      reload.resolve(caps([brightness]));
+    });
+  });
+
   it("sends auto true from the checkbox and disables the slider", async () => {
     echoDevice(caps([exposure]));
     renderPanel();
