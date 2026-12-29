@@ -171,4 +171,68 @@ describe("ObsSettingsPanel", () => {
       settings: LOADED,
     });
   });
+
+  function mockWrites(write: Promise<unknown>) {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_obs_settings") return Promise.resolve(LOADED);
+      if (cmd === "set_obs_settings") return write;
+      if (cmd === "test_obs_connection") return Promise.resolve("connected");
+      return Promise.resolve();
+    });
+  }
+
+  function setCalls() {
+    return invoke.mock.calls.filter((call) => call[0] === "set_obs_settings").length;
+  }
+
+  it("test connection is blocked while a save is in flight", async () => {
+    const write = deferred<undefined>();
+    mockWrites(write.promise);
+    render(<ObsSettingsPanel />);
+    expect(await screen.findByDisplayValue("10.0.0.8")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(setCalls()).toBe(1);
+
+    await act(async () => {
+      write.resolve(undefined);
+      await write.promise;
+    });
+    expect(screen.getByText("Saved")).toBeTruthy();
+  });
+
+  it("save is blocked while a test connection is in flight", async () => {
+    const write = deferred<undefined>();
+    mockWrites(write.promise);
+    render(<ObsSettingsPanel />);
+    expect(await screen.findByDisplayValue("10.0.0.8")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(setCalls()).toBe(1);
+
+    await act(async () => {
+      write.resolve(undefined);
+      await write.promise;
+    });
+    expect(await screen.findByText("Saved. connected")).toBeTruthy();
+  });
+
+  it("a save that finishes after the draft changed does not show Saved", async () => {
+    const write = deferred<undefined>();
+    mockWrites(write.promise);
+    render(<ObsSettingsPanel />);
+    expect(await screen.findByDisplayValue("10.0.0.8")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.change(field("Host"), { target: { value: "obs.local" } });
+
+    await act(async () => {
+      write.resolve(undefined);
+      await write.promise;
+    });
+    expect(screen.queryByText("Saved")).toBeNull();
+    expect(field("Host").value).toBe("obs.local");
+  });
 });

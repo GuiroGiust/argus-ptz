@@ -73,13 +73,30 @@ export function ObsSettingsPanel() {
   const [draft, setDraft] = useState<ObsDraft>(empty);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  /** Save or Test is writing settings; both write, so only one runs at a time. */
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   /** True once the user edits, so a late get_obs_settings cannot replace the draft. */
   const dirtyRef = useRef(false);
+  /** Bumped on every edit, so a save can tell whether the draft changed under it. */
+  const editGenRef = useRef(0);
 
   const edit = (recipe: (current: ObsDraft) => ObsDraft) => {
     dirtyRef.current = true;
+    editGenRef.current += 1;
     setDraft(recipe);
+  };
+
+  const begin = () => {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    setBusy(true);
+    return true;
+  };
+
+  const end = () => {
+    busyRef.current = false;
+    setBusy(false);
   };
 
   useEffect(() => {
@@ -104,16 +121,17 @@ export function ObsSettingsPanel() {
       setError(parsed.error);
       return;
     }
-    setSaving(true);
+    if (!begin()) return;
+    const startedGen = editGenRef.current;
     setError(null);
     setStatus(null);
     try {
       await setObsSettings(parsed.settings);
-      setStatus("Saved");
+      if (editGenRef.current === startedGen) setStatus("Saved");
     } catch (e) {
       setError(getErrorMessage(e));
     } finally {
-      setSaving(false);
+      end();
     }
   }, [draft, setObsSettings, getErrorMessage]);
 
@@ -124,6 +142,7 @@ export function ObsSettingsPanel() {
       setError(parsed.error);
       return;
     }
+    if (!begin()) return;
     setError(null);
     setStatus("Testing…");
     try {
@@ -134,6 +153,8 @@ export function ObsSettingsPanel() {
     } catch (e) {
       setStatus(null);
       setError(getErrorMessage(e));
+    } finally {
+      end();
     }
   }, [draft, setObsSettings, testObsConnection, getErrorMessage]);
 
@@ -218,7 +239,7 @@ export function ObsSettingsPanel() {
       <div className="flex gap-2">
         <button
           type="button"
-          disabled={saving}
+          disabled={busy}
           onClick={() => void save()}
           className="text-xs px-3 py-1.5 rounded bg-accent text-white disabled:opacity-50"
         >
@@ -226,8 +247,9 @@ export function ObsSettingsPanel() {
         </button>
         <button
           type="button"
+          disabled={busy}
           onClick={() => void test()}
-          className="text-xs px-3 py-1.5 rounded border border-border bg-surface-secondary text-content-primary"
+          className="text-xs px-3 py-1.5 rounded border border-border bg-surface-secondary text-content-primary disabled:opacity-50"
         >
           Test connection
         </button>
