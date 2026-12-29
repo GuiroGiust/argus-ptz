@@ -385,6 +385,15 @@ impl CameraManager {
         self.cameras.len()
     }
 
+    /// Spawn `apply` off the reconnect pass when a reconnect transitions to `Connected`.
+    pub(crate) fn spawn_reapply_on_reconnect<F, Fut>(status: &CameraConnectionStatus, apply: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        spawn_reapply_on_reconnect(status, apply);
+    }
+
     /// Spec §8.4: spawn the 5s auto-reconnect loop on the tauri runtime.
     /// Abort the returned handle on shutdown.
     pub fn start_reconnect_loop<P, Fut, C>(
@@ -482,6 +491,18 @@ fn backup_skipped_entries(persist_path: &Path, skipped: usize) -> Result<(), App
         "Backed up CameraSources.json after skipping unparseable entries"
     );
     Ok(())
+}
+
+/// Spawn `apply` off the reconnect pass when a reconnect transitions to `Connected`.
+/// Returns without awaiting the spawned task; other statuses never call `apply`.
+pub(crate) fn spawn_reapply_on_reconnect<F, Fut>(status: &CameraConnectionStatus, apply: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    if matches!(status, CameraConnectionStatus::Connected) {
+        tokio::spawn(apply());
+    }
 }
 
 pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
@@ -603,7 +624,7 @@ async fn reconnect_pass<P, Fut, V, VFut, C>(
     for target in targets {
         let id = target.id;
         // Single-flight: a connect_camera (or earlier probe) owns this camera right now.
-        let Some(_flight) = gate.try_begin(id) else {
+        let Some(flight) = gate.try_begin(id) else {
             debug!(id = %id, "reconnect: connect in flight, skip");
             continue;
         };
@@ -641,6 +662,8 @@ async fn reconnect_pass<P, Fut, V, VFut, C>(
             },
             Err(_) => false,
         };
+        // Release the single-flight slot before spawning re-apply from on_change.
+        drop(flight);
         if changed {
             info!(id = %id, status = ?result, "reconnect: status changed");
             on_change(id, result);
@@ -2009,5 +2032,123 @@ mod tests {
             CameraConnectionStatus::Disconnected
         ));
         assert_eq!(manager.get_active_camera_id(), Some(a_id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_success_triggers_reapply_once() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![(
+            CameraProtocol::ViscaUdp,
+            CameraConnectionStatus::Error,
+        )]);
+        let id = ids[0];
+        let applies: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
+        let gate_free_on_apply = Arc::new(AtomicBool::new(false));
+        let mgr_free_on_apply = Arc::new(AtomicBool::new(false));
+        let cb_gate = gate.clone();
+        let cb_mgr = mgr.clone();
+        let cb_applies = applies.clone();
+        let cb_gate_free = gate_free_on_apply.clone();
+        let cb_mgr_free = mgr_free_on_apply.clone();
+        let on_change = move |changed_id: Uuid, status: CameraConnectionStatus| {
+            let gate = cb_gate.clone();
+            let mgr = cb_mgr.clone();
+            let applies = cb_applies.clone();
+            let gate_free = cb_gate_free.clone();
+            let mgr_free = cb_mgr_free.clone();
+            spawn_reapply_on_reconnect(&status, move || async move {
+                gate_free.store(gate.try_begin(changed_id).is_some(), Ordering::SeqCst);
+                mgr_free.store(mgr.try_write().is_ok(), Ordering::SeqCst);
+                applies.lock().unwrap().push(changed_id);
+            });
+        };
+        let probe =
+            |_: ControlConnectionSettings| async { Ok::<String, AppError>("mock ok".to_string()) };
+        let present = |_: String, _: u32| async { true };
+
+        reconnect_pass(&mgr, &gate, &probe, &present, &on_change).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*applies.lock().unwrap(), vec![id]);
+        assert!(
+            gate_free_on_apply.load(Ordering::SeqCst),
+            "reconnect gate must be free when apply starts"
+        );
+        assert!(
+            mgr_free_on_apply.load(Ordering::SeqCst),
+            "camera manager must be free when apply starts"
+        );
+
+        mgr.write()
+            .unwrap()
+            .update_camera_status(&id, CameraConnectionStatus::Disconnected);
+        reconnect_pass(&mgr, &gate, &probe, &present, &on_change).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*applies.lock().unwrap(), vec![id, id]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_failure_does_not_reapply() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![(
+            CameraProtocol::ViscaUdp,
+            CameraConnectionStatus::Disconnected,
+        )]);
+        let applies = Arc::new(AtomicUsize::new(0));
+        let apply_count = applies.clone();
+        let on_change = move |_changed_id: Uuid, status: CameraConnectionStatus| {
+            let applies = apply_count.clone();
+            spawn_reapply_on_reconnect(&status, move || async move {
+                applies.fetch_add(1, Ordering::SeqCst);
+            });
+        };
+        let probe = |_: ControlConnectionSettings| async {
+            Err::<String, AppError>(AppError::Internal("mock unreachable".to_string()))
+        };
+        let present = |_: String, _: u32| async { true };
+
+        for _ in 0..3 {
+            reconnect_pass(&mgr, &gate, &probe, &present, &on_change).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(applies.load(Ordering::SeqCst), 0);
+        assert_eq!(status_of(&mgr, &ids[0]), "Error");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn still_connected_pass_does_not_reapply() {
+        let (mgr, ids, gate, _dir) = shared_with(vec![
+            (CameraProtocol::ViscaUdp, CameraConnectionStatus::Connected),
+            (CameraProtocol::ViscaUdp, CameraConnectionStatus::Streaming),
+        ]);
+        let applies: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
+        let apply_ids = applies.clone();
+        let on_change = move |changed_id: Uuid, status: CameraConnectionStatus| {
+            let applies = apply_ids.clone();
+            spawn_reapply_on_reconnect(&status, move || async move {
+                applies.lock().unwrap().push(changed_id);
+            });
+        };
+        let probe =
+            |_: ControlConnectionSettings| async { Ok::<String, AppError>("mock ok".to_string()) };
+        let present = |_: String, _: u32| async { true };
+
+        for _ in 0..3 {
+            reconnect_pass(&mgr, &gate, &probe, &present, &on_change).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(applies.lock().unwrap().is_empty());
+
+        mgr.write()
+            .unwrap()
+            .update_camera_status(&ids[0], CameraConnectionStatus::Error);
+        reconnect_pass(&mgr, &gate, &probe, &present, &on_change).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*applies.lock().unwrap(), vec![ids[0]]);
+
+        for _ in 0..3 {
+            reconnect_pass(&mgr, &gate, &probe, &present, &on_change).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(applies.lock().unwrap().len(), 1);
+        assert_eq!(status_of(&mgr, &ids[0]), "Connected");
+        assert_eq!(status_of(&mgr, &ids[1]), "Streaming");
     }
 }
