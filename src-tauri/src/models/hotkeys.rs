@@ -259,6 +259,13 @@ pub(crate) fn hotkey_file_lock() -> HotkeyFileLock {
     }
 }
 
+pub(crate) fn load_hotkey_bindings_locked(
+    app_data_dir: &Path,
+    _lock: &HotkeyFileLock,
+) -> Result<HotkeyBindingsFile, String> {
+    load_hotkey_bindings(app_data_dir)
+}
+
 pub fn save_hotkey_bindings(
     app_data_dir: &Path,
     file: &HotkeyBindingsFile,
@@ -301,6 +308,7 @@ mod tests {
         let file = HotkeyBindingsFile::default();
         super::save_hotkey_bindings(dir.path(), &file, &lock).unwrap();
         assert_eq!(load_hotkey_bindings(dir.path()).unwrap(), file);
+        assert_eq!(load_hotkey_bindings_locked(dir.path(), &lock).unwrap(), file);
         drop(lock);
         let _lock = hotkey_file_lock();
     }

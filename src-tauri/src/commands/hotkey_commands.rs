@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, Manager};
 
-use crate::models::hotkeys::hotkey_file_lock;
+use crate::models::hotkeys::{hotkey_file_lock, load_hotkey_bindings_locked};
 use crate::models::{
     default_hotkey_bindings, find_chord_conflict, load_hotkey_bindings, save_hotkey_bindings,
     AppError, AppErrorDto, HotkeyBindingsFile, HotkeyChord, SetHotkeyResult,
@@ -63,7 +63,7 @@ fn set_hotkey_binding_in_dir(
     chord: HotkeyChord,
 ) -> CmdResult<SetHotkeyResult> {
     let guard = hotkey_file_lock();
-    let mut file = load_hotkey_bindings(dir).map_err(AppError::Internal)?;
+    let mut file = load_hotkey_bindings_locked(dir, &guard).map_err(AppError::Internal)?;
     let replaced = find_chord_conflict(&file.bindings, &chord, Some(&action));
     if let Some(ref other) = replaced {
         file.bindings.remove(other);
@@ -92,7 +92,7 @@ fn clear_hotkey_binding_in_dir(
     action: &str,
 ) -> CmdResult<HashMap<String, HotkeyChord>> {
     let guard = hotkey_file_lock();
-    let mut file = load_hotkey_bindings(dir).map_err(AppError::Internal)?;
+    let mut file = load_hotkey_bindings_locked(dir, &guard).map_err(AppError::Internal)?;
     file.bindings.remove(action);
     save_hotkey_bindings(dir, &file, &guard).map_err(AppError::Internal)?;
     Ok(file.bindings)
