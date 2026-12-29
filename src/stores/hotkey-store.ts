@@ -30,20 +30,30 @@ const loadGuard = createLatestGuard();
 /** A hung hotkey mutation rejects after this, so it releases its turn. */
 export const HOTKEY_MUTATION_TIMEOUT_MS = 10_000;
 
-/** Mutation invoke with a timeout. Loads call tauriInvoke directly. */
+/**
+ * Mutation invoke with a timeout. Loads call tauriInvoke directly. A timeout
+ * does not cancel the backend call, so when a timed-out call settles late,
+ * reload the bindings to show what the backend actually saved.
+ */
 function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       reject(new Error(`${command} timed out after ${HOTKEY_MUTATION_TIMEOUT_MS} ms`));
     }, HOTKEY_MUTATION_TIMEOUT_MS);
+    const settle = () => {
+      clearTimeout(timer);
+      if (timedOut) void useHotkeyStore.getState().loadBindings();
+    };
     const call = args === undefined ? tauriInvoke<T>(command) : tauriInvoke<T>(command, args);
     call.then(
       (value) => {
-        clearTimeout(timer);
+        settle();
         resolve(value);
       },
       (error: unknown) => {
-        clearTimeout(timer);
+        settle();
         reject(error);
       },
     );
