@@ -108,6 +108,8 @@ pub async fn reset_hotkey_defaults(app: AppHandle) -> CmdResult<HashMap<String, 
 
 fn reset_hotkey_defaults_in_dir(dir: &Path) -> CmdResult<HashMap<String, HotkeyChord>> {
     let guard = hotkey_file_lock();
+    // Quarantine a corrupt file before replacing it with defaults.
+    load_hotkey_bindings_locked(dir, &guard).map_err(AppError::Internal)?;
     let file = HotkeyBindingsFile {
         version: 1,
         bindings: default_hotkey_bindings(),
@@ -166,5 +168,33 @@ mod tests {
                 assert!(worker.join().unwrap().is_empty());
             }
         });
+    }
+
+    #[test]
+    fn reset_quarantines_corrupt_hotkeys_before_writing_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::models::hotkeys::hotkey_bindings_path(dir.path());
+        let bad = b"{not json";
+        std::fs::write(&path, bad).unwrap();
+
+        let reset = reset_hotkey_defaults_in_dir(dir.path()).unwrap();
+        assert_eq!(reset, default_hotkey_bindings());
+
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("HotkeyBindings.json.corrupt-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected one corrupt backup: {backups:?}");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), bad);
+
+        let saved: HotkeyBindingsFile =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.version, 1);
+        assert_eq!(saved.bindings, default_hotkey_bindings());
     }
 }
