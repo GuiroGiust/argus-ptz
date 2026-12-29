@@ -550,7 +550,10 @@ impl CameraManager {
     /// this write lock, not a pre-probe snapshot). Returns the status now set.
     pub fn mark_control_connected(&mut self, id: &Uuid) -> Option<CameraConnectionStatus> {
         let cam = self.cameras.get_mut(id)?;
-        if !matches!(cam.status, CameraConnectionStatus::Connected) {
+        if !matches!(
+            cam.status,
+            CameraConnectionStatus::Connected | CameraConnectionStatus::Streaming
+        ) {
             crate::transports::uvc_image::begin_restore(*id);
         }
         if !matches!(cam.status, CameraConnectionStatus::Streaming) {
@@ -2522,5 +2525,21 @@ mod tests {
             assert_eq!(status, "Connected");
             assert_eq!(*calls.lock().unwrap(), ["brightness"], "path {path}");
         }
+    }
+
+    #[test]
+    fn control_connected_keeps_restore_epoch_when_streaming() {
+        use crate::transports::uvc_image::{begin_restore, restore_epoch};
+        let (mut mgr, _dir) = create_manager();
+        let cam = create_test_source("Streaming");
+        let id = cam.id;
+        mgr.add_camera(cam).unwrap();
+        mgr.update_camera_status(&id, CameraConnectionStatus::Streaming);
+        let epoch = begin_restore(id);
+
+        let status = mgr.mark_control_connected(&id);
+
+        assert!(matches!(status, Some(CameraConnectionStatus::Streaming)));
+        assert_eq!(restore_epoch(id), epoch);
     }
 }
