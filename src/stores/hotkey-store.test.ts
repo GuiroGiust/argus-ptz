@@ -334,4 +334,34 @@ describe("hotkey store mutation order", () => {
       vi.useRealTimers();
     }
   });
+
+  it("a timed-out mutation reloads bindings when its late reply lands", async () => {
+    vi.useFakeTimers();
+    try {
+      useHotkeyStore.setState({ bindings: { "Pan Left": chord } });
+      const hung = deferred<unknown>();
+      const reload = deferred<unknown>();
+      queueInvokes([hung, reload]);
+
+      const stuck = useHotkeyStore.getState().clearBinding("Pan Left");
+      const stuckResult = stuck.then(
+        () => "resolved",
+        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+      );
+      await vi.advanceTimersByTimeAsync(HOTKEY_MUTATION_TIMEOUT_MS);
+      expect(await stuckResult).toMatch(/timed out/);
+      expect(useHotkeyStore.getState().bindings).toEqual({ "Pan Left": chord });
+
+      hung.resolve({});
+      await flushMicrotasks();
+      expect(h.invoke).toHaveBeenCalledTimes(2);
+      expect(h.invoke.mock.calls[1][0]).toBe("get_hotkey_bindings");
+
+      reload.resolve({});
+      await flushMicrotasks();
+      expect(useHotkeyStore.getState().bindings).toEqual({});
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
