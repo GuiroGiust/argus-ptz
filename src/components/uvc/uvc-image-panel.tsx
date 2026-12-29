@@ -72,6 +72,9 @@ export function UvcImagePanel({
   // or a newer write for that prop is already in flight.
   const loadSeq = useRef(0);
   const propSeqRef = useRef<Record<string, number>>({});
+  // Last value loaded from or sent to the device, per prop. Blur/pointercancel
+  // commit only when the shown value differs from this.
+  const committedRef = useRef<Record<string, number>>({});
   const identityRef = useRef<UvcIdentity>({ cameraId, deviceName, deviceIndex });
   const loadedFor = useRef<UvcIdentity | null>(null);
   const mountedRef = useRef(true);
@@ -90,6 +93,7 @@ export function UvcImagePanel({
     loadedFor.current = started;
     if (previous && !sameIdentity(previous, started)) {
       propSeqRef.current = {};
+      committedRef.current = {};
       setCaps(null);
       setBusyId(null);
     }
@@ -116,6 +120,7 @@ export function UvcImagePanel({
       });
       if (!current()) return;
       setCaps(c);
+      committedRef.current = Object.fromEntries(c.props.map((p) => [p.id, p.value]));
     } catch (e) {
       if (!current()) return;
       setCaps(null);
@@ -134,6 +139,7 @@ export function UvcImagePanel({
     const started: UvcIdentity = { cameraId, deviceName, deviceIndex };
     const seq = (propSeqRef.current[prop.id] ?? 0) + 1;
     propSeqRef.current[prop.id] = seq;
+    committedRef.current[prop.id] = value;
     const stillCurrent = () =>
       mountedRef.current &&
       sameIdentity(started, identityRef.current) &&
@@ -150,6 +156,7 @@ export function UvcImagePanel({
         auto: auto ?? null,
       });
       if (!stillCurrent()) return;
+      committedRef.current[updated.id] = updated.value;
       setCaps((prev) => {
         if (!prev) return prev;
         return {
@@ -166,6 +173,11 @@ export function UvcImagePanel({
     } finally {
       if (stillCurrent()) setBusyId(null);
     }
+  }
+
+  function commitIfChanged(prop: UvcImageProp, value: number) {
+    if (committedRef.current[prop.id] === value) return;
+    void setProp(prop, value, false);
   }
 
   if (hideWhenInapplicable && (!isUvc || !hasDevice)) {
@@ -267,6 +279,12 @@ export function UvcImagePanel({
                 onPointerUp={(e) => {
                   const v = Number((e.target as HTMLInputElement).value);
                   void setProp(p, v, false);
+                }}
+                onPointerCancel={(e) => {
+                  commitIfChanged(p, Number((e.target as HTMLInputElement).value));
+                }}
+                onBlur={(e) => {
+                  commitIfChanged(p, Number(e.target.value));
                 }}
                 onKeyUp={(e) => {
                   const key = e.key;
