@@ -131,14 +131,15 @@ where
 
 fn is_busy_error(e: &AppError) -> bool {
     let s = e.to_string().to_lowercase();
-    s.contains("busy")
-        || s.contains("in use")
-        || s.contains("cannot open")
-        || s.contains("access is denied")
-        || s.contains("0x80070005")
-        || s.contains("0x80070020")
-        || s.contains("failed to bind")
-        || s.contains("already")
+    s.contains("0x80070020") || s.contains("0x80070005")
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn bind_error(friendly: &str, error: &dyn std::fmt::Display, hresult: i32) -> AppError {
+    AppError::Internal(format!(
+        "Failed to bind video filter for '{friendly}': {error} [HRESULT 0x{:08X}]",
+        hresult as u32
+    ))
 }
 
 #[cfg(test)]
@@ -147,7 +148,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{gate_for, is_busy_error, normalize_device_key, with_control_access};
+    use super::{bind_error, gate_for, is_busy_error, normalize_device_key, with_control_access};
     use crate::models::AppError;
 
     fn video_err(msg: &str) -> AppError {
@@ -237,14 +238,14 @@ mod tests {
         let result = with_control_access(
             name,
             index,
-            || -> Result<(), AppError> { Err(video_err("device busy")) },
+            || -> Result<(), AppError> { Err(video_err("0x80070020 device busy")) },
             || {
                 let _ = retries.fetch_add(1, Ordering::SeqCst);
                 Err(video_err("retry should not run"))
             },
         );
 
-        assert_eq!(expect_video_error(result), "device busy");
+        assert_eq!(expect_video_error(result), "0x80070020 device busy");
         assert_eq!(retries.load(Ordering::SeqCst), 0);
         assert!(!gate.should_yield());
     }
@@ -285,7 +286,7 @@ mod tests {
         let result = with_control_access(
             name,
             index,
-            || Err(video_err("device busy")),
+            || Err(video_err("0x80070020 device busy")),
             || {
                 let _ = retries.fetch_add(1, Ordering::SeqCst);
                 assert!(
@@ -333,16 +334,7 @@ mod tests {
 
     #[test]
     fn is_busy_error_matches_each_busy_pattern() {
-        let patterns = [
-            "busy",
-            "in use",
-            "cannot open",
-            "access is denied",
-            "0x80070005",
-            "0x80070020",
-            "failed to bind",
-            "already",
-        ];
+        let patterns = ["0x80070005", "0x80070020"];
         for pattern in patterns {
             assert!(
                 is_busy_error(&video_err(pattern)),
@@ -354,6 +346,62 @@ mod tests {
                 "expected case-insensitive busy for {pattern}"
             );
         }
-        assert!(!is_busy_error(&video_err("timed out")));
+        for pattern in [
+            "busy",
+            "in use",
+            "cannot open",
+            "access is denied",
+            "failed to bind",
+            "already",
+            "timed out",
+        ] {
+            assert!(
+                !is_busy_error(&video_err(pattern)),
+                "expected not busy for {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_bind_failure_is_not_busy() {
+        let err = bind_error("cam", &"generic failure", 0x80004005u32 as i32);
+        assert!(!is_busy_error(&err));
+        let text = err.to_string();
+        assert!(text.contains("0x80004005"));
+        assert!(!text.contains("device may be busy"));
+
+        assert!(is_busy_error(&bind_error(
+            "cam",
+            &"sharing violation",
+            0x80070020u32 as i32
+        )));
+        assert!(is_busy_error(&bind_error(
+            "cam",
+            &"access denied",
+            0x80070005u32 as i32
+        )));
+
+        let name = "uvc-gate-test-generic-bind-failure";
+        let index = 45;
+        let gate = gate_for(name, index);
+        gate.set_video_holding(true);
+
+        let retries = AtomicUsize::new(0);
+        let result = with_control_access(
+            name,
+            index,
+            || -> Result<(), AppError> {
+                Err(bind_error("cam", &"generic failure", 0x80004005u32 as i32))
+            },
+            || {
+                let _ = retries.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+        assert!(!gate.should_yield());
+        gate.set_video_holding(false);
     }
 }
