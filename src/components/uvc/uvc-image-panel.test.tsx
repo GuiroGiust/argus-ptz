@@ -225,6 +225,56 @@ describe("UvcImagePanel set", () => {
     expect(setCalls()).toHaveLength(2);
   });
 
+  it("commits the slider value on blur when it changed without pointerup", async () => {
+    echoDevice(caps([brightness]));
+    renderPanel();
+    const slider = await screen.findByRole("slider");
+
+    fireEvent.change(slider, { target: { value: "40" } });
+    fireEvent.blur(slider);
+    await waitFor(() => expect(setCalls()).toHaveLength(1));
+
+    expect(setCalls()[0]?.[1]).toEqual({ ...capsArgs, propId: "brightness", value: 40, auto: false });
+  });
+
+  it("commits on pointercancel after a drag", async () => {
+    echoDevice(caps([brightness]));
+    renderPanel();
+    const slider = await screen.findByRole("slider");
+
+    fireEvent.pointerDown(slider);
+    fireEvent.change(slider, { target: { value: "40" } });
+    fireEvent.pointerCancel(slider);
+    await waitFor(() => expect(setCalls()).toHaveLength(1));
+
+    expect(setCalls()[0]?.[1]).toEqual({ ...capsArgs, propId: "brightness", value: 40, auto: false });
+  });
+
+  it("blur after a pointerup commit does not send the same value again", async () => {
+    echoDevice(caps([brightness]));
+    renderPanel();
+    const slider = await screen.findByRole("slider");
+
+    fireEvent.change(slider, { target: { value: "40" } });
+    fireEvent.pointerUp(slider);
+    await waitFor(() => expect(setCalls()).toHaveLength(1));
+    await flush();
+
+    fireEvent.blur(slider);
+    await flush();
+    expect(setCalls()).toHaveLength(1);
+  });
+
+  it("blur without a change sends nothing", async () => {
+    echoDevice(caps([brightness]));
+    renderPanel();
+    const slider = await screen.findByRole("slider");
+
+    fireEvent.blur(slider);
+    await flush();
+    expect(setCalls()).toHaveLength(0);
+  });
+
   it("sends auto true from the checkbox and disables the slider", async () => {
     echoDevice(caps([exposure]));
     renderPanel();
