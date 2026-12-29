@@ -1,7 +1,8 @@
 //! Hotkey binding IPC (EPIC-008).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use tauri::{AppHandle, Manager};
 
@@ -18,6 +19,22 @@ fn app_data_dir(app: &AppHandle) -> CmdResult<PathBuf> {
             "Failed to resolve app data dir: {e}"
         )))
     })
+}
+
+static HOTKEY_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn hotkey_file_lock() -> MutexGuard<'static, ()> {
+    HOTKEY_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+async fn run_hotkey_update<T: Send + 'static>(
+    f: impl FnOnce() -> CmdResult<T> + Send + 'static,
+) -> CmdResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| AppErrorDto::from(AppError::Internal(format!("hotkey task failed: {e}"))))?
 }
 
 #[tauri::command]
@@ -45,14 +62,23 @@ pub async fn set_hotkey_binding(
         .ok_or_else(|| AppError::Internal("Invalid chord (empty key or modifier-only)".into()))?;
 
     let dir = app_data_dir(&app)?;
-    let mut file = load_hotkey_bindings(&dir).map_err(AppError::Internal)?;
+    run_hotkey_update(move || set_hotkey_binding_in_dir(&dir, action, chord)).await
+}
+
+fn set_hotkey_binding_in_dir(
+    dir: &Path,
+    action: String,
+    chord: HotkeyChord,
+) -> CmdResult<SetHotkeyResult> {
+    let _guard = hotkey_file_lock();
+    let mut file = load_hotkey_bindings(dir).map_err(AppError::Internal)?;
     let replaced = find_chord_conflict(&file.bindings, &chord, Some(&action));
     if let Some(ref other) = replaced {
         file.bindings.remove(other);
     }
     file.bindings.insert(action, chord);
     file.version = 1;
-    save_hotkey_bindings(&dir, &file).map_err(AppError::Internal)?;
+    save_hotkey_bindings(dir, &file).map_err(AppError::Internal)?;
     Ok(SetHotkeyResult {
         bindings: file.bindings,
         replaced_action: replaced,
@@ -66,19 +92,83 @@ pub async fn clear_hotkey_binding(
 ) -> CmdResult<HashMap<String, HotkeyChord>> {
     let action = action.trim().to_string();
     let dir = app_data_dir(&app)?;
-    let mut file = load_hotkey_bindings(&dir).map_err(AppError::Internal)?;
-    file.bindings.remove(&action);
-    save_hotkey_bindings(&dir, &file).map_err(AppError::Internal)?;
+    run_hotkey_update(move || clear_hotkey_binding_in_dir(&dir, &action)).await
+}
+
+fn clear_hotkey_binding_in_dir(
+    dir: &Path,
+    action: &str,
+) -> CmdResult<HashMap<String, HotkeyChord>> {
+    let _guard = hotkey_file_lock();
+    let mut file = load_hotkey_bindings(dir).map_err(AppError::Internal)?;
+    file.bindings.remove(action);
+    save_hotkey_bindings(dir, &file).map_err(AppError::Internal)?;
     Ok(file.bindings)
 }
 
 #[tauri::command]
 pub async fn reset_hotkey_defaults(app: AppHandle) -> CmdResult<HashMap<String, HotkeyChord>> {
     let dir = app_data_dir(&app)?;
+    run_hotkey_update(move || reset_hotkey_defaults_in_dir(&dir)).await
+}
+
+fn reset_hotkey_defaults_in_dir(dir: &Path) -> CmdResult<HashMap<String, HotkeyChord>> {
+    let _guard = hotkey_file_lock();
     let file = HotkeyBindingsFile {
         version: 1,
         bindings: default_hotkey_bindings(),
     };
-    save_hotkey_bindings(&dir, &file).map_err(AppError::Internal)?;
+    save_hotkey_bindings(dir, &file).map_err(AppError::Internal)?;
     Ok(file.bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_clears_of_two_actions_both_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let barrier = Barrier::new(3);
+        let initial = HotkeyBindingsFile::default();
+        assert!(initial.bindings.contains_key("Pan Left"));
+        assert!(initial.bindings.contains_key("Pan Right"));
+
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for action in ["Pan Left", "Pan Right"] {
+                let barrier = &barrier;
+                workers.push(scope.spawn(move || {
+                    let mut errors = Vec::new();
+                    for _ in 0..100 {
+                        barrier.wait();
+                        if clear_hotkey_binding_in_dir(path, action).is_err() {
+                            errors.push(action);
+                        }
+                        barrier.wait();
+                    }
+                    errors
+                }));
+            }
+            let mut lost = None;
+            for round in 0..100 {
+                save_hotkey_bindings(path, &initial).unwrap();
+                barrier.wait();
+                barrier.wait();
+                let saved = load_hotkey_bindings(path).unwrap();
+                if (saved.bindings.contains_key("Pan Left")
+                    || saved.bindings.contains_key("Pan Right"))
+                    && lost.is_none()
+                {
+                    lost = Some(round);
+                }
+            }
+            assert_eq!(lost, None, "a concurrent clear was lost");
+            for worker in workers {
+                assert!(worker.join().unwrap().is_empty());
+            }
+        });
+    }
 }
