@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use crate::models::persist::write_atomic;
 use crate::models::{
-    AppError, CameraConnectionStatus, CameraProtocol, CameraSource, ControlConnectionSettings,
+    AppError, AppErrorDto, CameraConnectionStatus, CameraProtocol, CameraSource,
+    ControlConnectionSettings,
 };
 use crate::state::ReconnectGate;
 
@@ -104,7 +105,7 @@ pub struct CameraSaveSnapshot {
     seq: u64,
     data_dir: PathBuf,
     persist_path: PathBuf,
-    content: String,
+    content: Result<String, AppError>,
     persistence: Arc<Persistence>,
     #[cfg(test)]
     save_writer: Option<SaveWriter>,
@@ -120,9 +121,17 @@ impl CameraSaveSnapshot {
             self.seq,
             &self.data_dir,
             &self.persist_path,
-            Ok(self.content),
+            self.content,
             save_writer,
         )
+    }
+
+    pub async fn save_blocking(self) -> Result<PersistReport, AppErrorDto> {
+        tokio::task::spawn_blocking(move || self.save())
+            .await
+            .map_err(|e| {
+                AppErrorDto::from(AppError::Internal(format!("camera save task failed: {e}")))
+            })
     }
 }
 
@@ -226,28 +235,20 @@ impl CameraManager {
     /// Write cameras to disk. A failure is logged, remembered, and returned as
     /// [`PersistReport::Failed`]. Callers keep the in-memory change (spec §8.4).
     /// The next successful save after a failure is [`PersistReport::Recovered`] once.
+    #[cfg(test)]
     pub fn save(&mut self) -> PersistReport {
-        let seq = self.persistence.next_seq();
-        let content = serialize_sources(&self.cameras);
-        let save_writer = self.active_save_writer();
-        self.persistence.save(
-            seq,
-            &self.data_dir,
-            &self.persist_path,
-            content,
-            save_writer,
-        )
+        self.save_snapshot(serialize_sources(&self.cameras)).save()
     }
 
-    fn active_save_writer(&self) -> Option<&SaveWriter> {
-        #[cfg(test)]
-        {
-            self.save_writer.as_ref()
-        }
-        #[cfg(not(test))]
-        {
-            let _ = self;
-            None
+    fn save_snapshot(&self, content: Result<String, AppError>) -> CameraSaveSnapshot {
+        CameraSaveSnapshot {
+            seq: self.persistence.next_seq(),
+            data_dir: self.data_dir.clone(),
+            persist_path: self.persist_path.clone(),
+            content,
+            persistence: Arc::clone(&self.persistence),
+            #[cfg(test)]
+            save_writer: self.save_writer.clone(),
         }
     }
 
@@ -318,7 +319,15 @@ impl CameraManager {
         self.cameras.get(id)
     }
 
-    pub fn add_camera(&mut self, mut source: CameraSource) -> Result<(), AppError> {
+    pub fn add_camera(&mut self, source: CameraSource) -> Result<(), AppError> {
+        self.add_camera_deferred(source)?.save();
+        Ok(())
+    }
+
+    pub fn add_camera_deferred(
+        &mut self,
+        mut source: CameraSource,
+    ) -> Result<CameraSaveSnapshot, AppError> {
         if source.id.is_nil() {
             source.id = Uuid::new_v4();
         }
@@ -332,12 +341,20 @@ impl CameraManager {
         source.is_active = false;
         source.status = CameraConnectionStatus::Disconnected;
         self.cameras.insert(source.id, source.clone());
-        self.save();
+        let snapshot = self.save_snapshot(serialize_sources(&self.cameras));
         info!(id = %source.id, "Camera added");
+        Ok(snapshot)
+    }
+
+    pub fn update_camera(&mut self, source: CameraSource) -> Result<(), AppError> {
+        self.update_camera_deferred(source)?.save();
         Ok(())
     }
 
-    pub fn update_camera(&mut self, mut source: CameraSource) -> Result<(), AppError> {
+    pub fn update_camera_deferred(
+        &mut self,
+        mut source: CameraSource,
+    ) -> Result<CameraSaveSnapshot, AppError> {
         let id = source.id;
         let Some(existing) = self.cameras.get(&id) else {
             return Err(AppError::CameraNotFound(id.to_string()));
@@ -348,9 +365,9 @@ impl CameraManager {
         source.is_active = existing.is_active;
         source.status = existing.status.clone();
         self.cameras.insert(id, source);
-        self.save();
+        let snapshot = self.save_snapshot(serialize_sources(&self.cameras));
         info!(id = %id, "Camera updated");
-        Ok(())
+        Ok(snapshot)
     }
 
     /// Remember the last-set UVC image prop for a camera and return a snapshot to save.
@@ -371,18 +388,20 @@ impl CameraManager {
         let generation = self.uvc_image_generations.entry(*id).or_insert(0);
         *generation = generation.wrapping_add(1);
         let content = serialize_sources(&self.cameras)?;
-        Ok(CameraSaveSnapshot {
-            seq: self.persistence.next_seq(),
-            data_dir: self.data_dir.clone(),
-            persist_path: self.persist_path.clone(),
-            content,
-            persistence: Arc::clone(&self.persistence),
-            #[cfg(test)]
-            save_writer: self.save_writer.clone(),
-        })
+        Ok(self.save_snapshot(Ok(content)))
     }
 
+    #[cfg(test)]
     pub fn remove_camera(&mut self, id: &Uuid) -> Result<CameraSource, AppError> {
+        let (source, snapshot) = self.remove_camera_deferred(id)?;
+        snapshot.save();
+        Ok(source)
+    }
+
+    pub fn remove_camera_deferred(
+        &mut self,
+        id: &Uuid,
+    ) -> Result<(CameraSource, CameraSaveSnapshot), AppError> {
         let source = self
             .cameras
             .remove(id)
@@ -392,9 +411,9 @@ impl CameraManager {
             self.active_camera_id = None;
         }
 
-        self.save();
+        let snapshot = self.save_snapshot(serialize_sources(&self.cameras));
         info!(id = %id, "Camera removed");
-        Ok(source)
+        Ok((source, snapshot))
     }
 
     pub fn get_active_camera(&self) -> Option<&CameraSource> {
@@ -408,6 +427,14 @@ impl CameraManager {
     }
 
     pub fn set_active_camera(&mut self, id: Uuid) -> Result<(), AppError> {
+        self.set_active_camera_deferred(id)?.save();
+        Ok(())
+    }
+
+    pub fn set_active_camera_deferred(
+        &mut self,
+        id: Uuid,
+    ) -> Result<CameraSaveSnapshot, AppError> {
         if !self.cameras.contains_key(&id) {
             return Err(AppError::CameraNotFound(id.to_string()));
         }
@@ -423,20 +450,27 @@ impl CameraManager {
             cam.is_active = true;
         }
 
-        self.save();
+        let snapshot = self.save_snapshot(serialize_sources(&self.cameras));
         info!(id = %id, "Active camera set");
-        Ok(())
+        Ok(snapshot)
     }
 
     /// Clear the active camera. Returns the id that was active, if any.
+    #[cfg(test)]
     pub fn clear_active_camera(&mut self) -> Option<Uuid> {
+        let (former, snapshot) = self.clear_active_camera_deferred()?;
+        snapshot.save();
+        Some(former)
+    }
+
+    pub fn clear_active_camera_deferred(&mut self) -> Option<(Uuid, CameraSaveSnapshot)> {
         let former = self.active_camera_id.take()?;
         if let Some(cam) = self.cameras.get_mut(&former) {
             cam.is_active = false;
         }
-        self.save();
+        let snapshot = self.save_snapshot(serialize_sources(&self.cameras));
         info!(id = %former, "Active camera cleared");
-        Some(former)
+        Some((former, snapshot))
     }
 
     pub fn user_disconnect_epoch(&self, id: &Uuid) -> u64 {
