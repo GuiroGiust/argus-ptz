@@ -3,7 +3,7 @@
 use tauri::State;
 use uuid::Uuid;
 
-use crate::models::{AppError, AppErrorDto};
+use crate::models::{AppError, AppErrorDto, CameraConnectionStatus};
 use crate::state::AppState;
 use crate::transports::uvc_image::{self, UvcImageCaps, UvcImageProp};
 
@@ -136,7 +136,7 @@ async fn apply_saved_uvc_image_with<F>(state: &AppState, camera_id: Uuid, mut se
 where
     F: FnMut(&str, u32, &str, i32, Option<bool>) -> Result<(), AppError> + Send + 'static,
 {
-    let props = {
+    let (props, generation, disconnect_epoch) = {
         let mgr = match state.camera_manager.read() {
             Ok(mgr) => mgr,
             Err(e) => {
@@ -148,10 +148,20 @@ where
                 return;
             }
         };
-        match mgr.get_camera(&camera_id) {
-            Some(cam) => saved_props_to_apply(cam),
-            None => return,
+        if matches!(
+            mgr.camera_status(&camera_id),
+            None | Some(CameraConnectionStatus::Disconnected)
+        ) {
+            return;
         }
+        let Some(cam) = mgr.get_camera(&camera_id) else {
+            return;
+        };
+        (
+            saved_props_to_apply(cam),
+            mgr.uvc_image_generation(&camera_id),
+            mgr.user_disconnect_epoch(&camera_id),
+        )
     };
     if props.is_empty() {
         return;
@@ -169,8 +179,42 @@ where
         }
     };
 
+    let manager = std::sync::Arc::clone(&state.camera_manager);
     let join = tokio::task::spawn_blocking(move || {
         for (prop_id, value, auto) in props {
+            let should_write = {
+                let mgr = match manager.read() {
+                    Ok(mgr) => mgr,
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            camera_id = %camera_id,
+                            "uvc image apply: camera_manager lock poisoned"
+                        );
+                        break;
+                    }
+                };
+                if mgr.get_camera(&camera_id).is_none()
+                    || matches!(
+                        mgr.camera_status(&camera_id),
+                        None | Some(CameraConnectionStatus::Disconnected)
+                    )
+                    || mgr.user_disconnect_epoch(&camera_id) != disconnect_epoch
+                {
+                    break;
+                }
+                if mgr.uvc_image_generation(&camera_id) == generation {
+                    true
+                } else {
+                    mgr.get_camera(&camera_id)
+                        .and_then(|cam| cam.uvc_image.as_ref())
+                        .and_then(|saved| saved.get(&prop_id))
+                        .is_some_and(|setting| setting.value == value && setting.auto == auto)
+                }
+            };
+            if !should_write {
+                continue;
+            }
             if let Err(e) = setter(&name, index, &prop_id, value, auto) {
                 tracing::warn!(
                     error = %e,
@@ -243,12 +287,9 @@ mod tests {
             },
             ..Default::default()
         };
-        state
-            .camera_manager
-            .write()
-            .unwrap()
-            .add_camera(camera)
-            .unwrap();
+        let mut mgr = state.camera_manager.write().unwrap();
+        mgr.add_camera(camera).unwrap();
+        let _ = mgr.mark_control_connected(&id);
         id
     }
 
@@ -623,5 +664,185 @@ mod tests {
             .clone();
         assert_eq!(after, snapshot);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn apply_skips_prop_changed_after_snapshot() {
+        use std::sync::{Arc, Mutex};
+
+        let (state, _tmp) = loaded_state();
+        let id = add_camera(&state, "UvcCam", 1, "CtrlCam", "SrcCam");
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "brightness".into(), 10, None)
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "contrast".into(), 20, None)
+                .unwrap();
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_cl = Arc::clone(&calls);
+        let manager = Arc::clone(&state.camera_manager);
+        apply_saved_uvc_image_with(&state, id, move |_, _, prop_id, value, _| {
+            calls_cl.lock().unwrap().push((prop_id.to_string(), value));
+            if prop_id == "brightness" {
+                manager
+                    .write()
+                    .unwrap()
+                    .record_uvc_image_prop(&id, "contrast".into(), 99, None)
+                    .unwrap();
+            }
+            Ok(())
+        })
+        .await;
+
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![("brightness".to_string(), 10)]);
+    }
+
+    #[tokio::test]
+    async fn apply_still_writes_unchanged_props() {
+        use std::sync::{Arc, Mutex};
+
+        let (state, _tmp) = loaded_state();
+        let id = add_camera(&state, "UvcCam", 2, "CtrlCam", "SrcCam");
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "brightness".into(), 10, None)
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "contrast".into(), 20, None)
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "saturation".into(), 30, None)
+                .unwrap();
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_cl = Arc::clone(&calls);
+        let manager = Arc::clone(&state.camera_manager);
+        apply_saved_uvc_image_with(&state, id, move |_, _, prop_id, value, _| {
+            calls_cl.lock().unwrap().push((prop_id.to_string(), value));
+            if prop_id == "brightness" {
+                manager
+                    .write()
+                    .unwrap()
+                    .record_uvc_image_prop(&id, "contrast".into(), 99, None)
+                    .unwrap();
+            }
+            Ok(())
+        })
+        .await;
+
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("brightness".to_string(), 10),
+                ("saturation".to_string(), 30),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_skips_disconnected_camera() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (state, _tmp) = loaded_state();
+        let id = add_camera(&state, "UvcCam", 3, "CtrlCam", "SrcCam");
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "brightness".into(), 10, None)
+                .unwrap();
+            mgr.mark_user_disconnected(&id);
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cl = Arc::clone(&calls);
+        apply_saved_uvc_image_with(&state, id, move |_, _, _, _, _| {
+            calls_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn apply_stops_after_disconnect_mid_apply() {
+        use std::sync::{Arc, Mutex};
+
+        let (state, _tmp) = loaded_state();
+        let id = add_camera(&state, "UvcCam", 4, "CtrlCam", "SrcCam");
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "brightness".into(), 10, None)
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "contrast".into(), 20, None)
+                .unwrap();
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_cl = Arc::clone(&calls);
+        let manager = Arc::clone(&state.camera_manager);
+        apply_saved_uvc_image_with(&state, id, move |_, _, prop_id, value, _| {
+            calls_cl.lock().unwrap().push((prop_id.to_string(), value));
+            if prop_id == "brightness" {
+                manager.write().unwrap().mark_user_disconnected(&id);
+            }
+            Ok(())
+        })
+        .await;
+
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![("brightness".to_string(), 10)]);
+    }
+
+    #[tokio::test]
+    async fn apply_still_writes_when_connected() {
+        use std::sync::{Arc, Mutex};
+
+        let (state, _tmp) = loaded_state();
+        let id = add_camera(&state, "UvcCam", 5, "CtrlCam", "SrcCam");
+        assert_eq!(
+            state
+                .camera_manager
+                .read()
+                .unwrap()
+                .uvc_image_generation(&id),
+            0
+        );
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "brightness".into(), 10, None)
+                .unwrap();
+            assert_eq!(mgr.uvc_image_generation(&id), 1);
+            mgr.record_uvc_image_prop(&id, "contrast".into(), 20, Some(true))
+                .unwrap();
+            assert_eq!(mgr.uvc_image_generation(&id), 2);
+            mgr.record_uvc_image_prop(&id, "saturation".into(), 30, Some(false))
+                .unwrap();
+            assert_eq!(mgr.uvc_image_generation(&id), 3);
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_cl = Arc::clone(&calls);
+        apply_saved_uvc_image_with(&state, id, move |_, _, prop_id, value, auto| {
+            calls_cl
+                .lock()
+                .unwrap()
+                .push((prop_id.to_string(), value, auto));
+            Ok(())
+        })
+        .await;
+
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("brightness".to_string(), 10, None),
+                ("contrast".to_string(), 20, Some(true)),
+                ("saturation".to_string(), 30, Some(false)),
+            ]
+        );
     }
 }
