@@ -2,8 +2,9 @@ use tauri::{Emitter, State};
 use uuid::Uuid;
 
 use crate::models::{
-    AppError, AppErrorDto, CameraConnectionStatus, CameraProtocol, CameraSource, PtzPose,
+    AppError, AppErrorDto, CameraProtocol, CameraSource, PtzPose,
 };
+#[cfg(test)]
 use crate::services::CameraManager;
 use crate::state::{AppState, ManualPtzOverride};
 
@@ -370,41 +371,42 @@ pub async fn import_cameras(
     state: State<'_, AppState>,
     json: String,
 ) -> CmdResult<usize> {
-    let mut mgr = state
-        .camera_manager
-        .write()
-        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-    let added = import_cameras_json(&mut mgr, &json)?;
-    let report = if added > 0 {
-        Some(mgr.persist_report())
-    } else {
-        None
-    };
-    drop(mgr);
+    let (added, report) = import_cameras_in(&state, &json).await?;
     if let Some(report) = report {
         crate::commands::camera_commands::emit_persist_report(&app, &report);
     }
     Ok(added)
 }
 
+async fn import_cameras_in(
+    state: &AppState,
+    json: &str,
+) -> CmdResult<(usize, Option<crate::services::PersistReport>)> {
+    let sources: Vec<CameraSource> = serde_json::from_str(json)
+        .map_err(|e| AppErrorDto::from(AppError::Internal(format!("Failed to parse: {e}"))))?;
+    let (added, snapshot) = {
+        let mut mgr = state
+            .camera_manager
+            .write()
+            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+        mgr.add_cameras_deferred(sources)
+    };
+    let report = match snapshot {
+        Some(snapshot) => Some(snapshot.save_blocking().await?),
+        None => None,
+    };
+    Ok((added, report))
+}
+
+#[cfg(test)]
 fn import_cameras_json(mgr: &mut CameraManager, json: &str) -> CmdResult<usize> {
     let sources: Vec<CameraSource> = serde_json::from_str(json)
         .map_err(|e| AppErrorDto::from(AppError::Internal(format!("Failed to parse: {e}"))))?;
-
-    let mut added_count = 0;
-    for mut source in sources {
-        let id = source.id;
-        source.is_active = false;
-        source.status = CameraConnectionStatus::Disconnected;
-        match mgr.add_camera(source) {
-            Ok(()) => added_count += 1,
-            Err(err) => {
-                tracing::warn!(id = %id, reason = %err, "Skipped camera source during import");
-            }
-        }
+    let (added, snapshot) = mgr.add_cameras_deferred(sources);
+    if let Some(snapshot) = snapshot {
+        snapshot.save();
     }
-
-    Ok(added_count)
+    Ok(added)
 }
 
 #[cfg(test)]
@@ -463,6 +465,47 @@ mod tests {
         assert_eq!(slot, 0.4);
         assert_eq!(apply_ui_ptz_speed_scale(&mut slot, 0.75), Some(0.75));
         assert_eq!(slot, 0.75);
+    }
+
+    #[tokio::test]
+    async fn ptz_import_saves_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (mut mgr, dir) = create_manager();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&writes);
+        let state = Arc::new(AppState::default());
+        let weak = Arc::downgrade(&state);
+        mgr.set_save_writer(move |path, content| {
+            let state = weak.upgrade().unwrap();
+            assert!(state.camera_manager.try_read().is_ok());
+            count.fetch_add(1, Ordering::SeqCst);
+            crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
+        });
+        *state.camera_manager.write().unwrap() = mgr;
+
+        let a = create_test_source("Camera A");
+        let b = create_test_source("Camera B");
+        let json = to_json(&[a.clone(), b]);
+        let (added, report) = import_cameras_in(&state, &json).await.unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            report,
+            Some(crate::services::PersistReport::Saved)
+        ));
+        assert_eq!(
+            CameraManager::load(dir.path().to_path_buf())
+                .unwrap()
+                .camera_count(),
+            2
+        );
+
+        let (added, report) = import_cameras_in(&state, &to_json(&[a])).await.unwrap();
+        assert_eq!(added, 0);
+        assert!(report.is_none());
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
     }
 
     #[test]
