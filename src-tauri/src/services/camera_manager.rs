@@ -37,6 +37,8 @@ pub struct CameraManager {
     /// Bumped only by a user Disconnect. A start in flight compares it to the value it
     /// captured; `status` is not a signal (it starts Disconnected and is clobbered).
     user_disconnects: HashMap<Uuid, u64>,
+    /// Runtime-only generation of recorded UVC image settings per camera.
+    uvc_image_generations: HashMap<Uuid, u64>,
     /// Spec §8.4: a failed write is retried on the next save. Memory is not rolled back.
     persist_dirty: bool,
     last_persist: PersistReport,
@@ -61,6 +63,7 @@ impl CameraManager {
             data_dir,
             persist_path,
             user_disconnects: HashMap::new(),
+            uvc_image_generations: HashMap::new(),
             persist_dirty: false,
             last_persist: PersistReport::Saved,
             #[cfg(test)]
@@ -284,6 +287,8 @@ impl CameraManager {
         cam.uvc_image
             .get_or_insert_with(Default::default)
             .insert(prop_id, crate::models::camera::UvcImageSetting { value, auto });
+        let generation = self.uvc_image_generations.entry(*id).or_insert(0);
+        *generation = generation.wrapping_add(1);
         self.save();
         Ok(())
     }
@@ -347,6 +352,15 @@ impl CameraManager {
 
     pub fn user_disconnect_epoch(&self, id: &Uuid) -> u64 {
         self.user_disconnects.get(id).copied().unwrap_or(0)
+    }
+
+    /// Per-camera generation of recorded UVC image settings; 0 if none recorded this session.
+    pub fn uvc_image_generation(&self, id: &Uuid) -> u64 {
+        self.uvc_image_generations.get(id).copied().unwrap_or(0)
+    }
+
+    pub fn camera_status(&self, id: &Uuid) -> Option<CameraConnectionStatus> {
+        self.cameras.get(id).map(|cam| cam.status.clone())
     }
 
     /// User Disconnect: Disconnected, and any start that captured an older epoch must not open.

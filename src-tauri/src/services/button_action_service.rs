@@ -1800,6 +1800,57 @@ mod tests {
         assert_eq!(stored.get("white_balance").unwrap().auto, Some(false));
     }
 
+    #[tokio::test]
+    async fn apply_action_records_device_auto_readback() {
+        let (state, tmpdir, id) = state_with_active_camera();
+        let caps = |_name: &str, _index: u32| -> ImageResult<UvcImageCaps> {
+            Ok(UvcImageCaps {
+                device_name: "Test UVC".to_string(),
+                props: vec![
+                    uvc_prop("exposure", -13, 0, 1, -6, true),
+                    uvc_prop("white_balance", 2800, 6500, 50, 5000, true),
+                ],
+            })
+        };
+        let setter = |_name: &str, _index: u32, prop_id: &str, value: i32, _auto: Option<bool>| {
+            let (min, max, step, readback_auto) = match prop_id {
+                "exposure" => (-13, 0, 1, false),
+                "white_balance" => (2800, 6500, 50, true),
+                other => panic!("unexpected prop {other}"),
+            };
+            let mut prop = uvc_prop(prop_id, min, max, step, value, true);
+            prop.auto = readback_auto;
+            Ok::<_, AppError>(prop)
+        };
+
+        apply_uvc_image_action_injected(&state, id, "Auto Exposure", caps, setter)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_uvc_prop(&state, &id, "exposure"),
+            Some((-6, Some(false)))
+        );
+
+        apply_uvc_image_action_injected(&state, id, "White Balance 3200K", caps, setter)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_uvc_prop(&state, &id, "white_balance"),
+            Some((3200, Some(true)))
+        );
+
+        let reloaded = CameraManager::load(tmpdir.path().to_path_buf()).unwrap();
+        let stored = reloaded
+            .get_camera(&id)
+            .unwrap()
+            .uvc_image
+            .as_ref()
+            .unwrap();
+        assert_eq!(stored.get("exposure").unwrap().auto, Some(false));
+        assert_eq!(stored.get("white_balance").unwrap().value, 3200);
+        assert_eq!(stored.get("white_balance").unwrap().auto, Some(true));
+    }
+
     fn register_fake_transport(
         state: &AppState,
         protocol: CameraProtocol,
