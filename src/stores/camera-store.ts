@@ -22,7 +22,7 @@ interface CameraActions {
   /** Drop the reply of an in-flight `loadCamerasKeepingEvents` (its caller unmounted). */
   cancelCamerasLoad: () => void;
   addCamera: (source: CameraSource) => Promise<CameraSource | null>;
-  updateCamera: (source: CameraSource) => Promise<void>;
+  updateCamera: (source: CameraSource) => Promise<boolean>;
   removeCamera: (id: string) => Promise<boolean>;
   selectActiveCamera: (id: string) => Promise<void>;
   /** Rejects on IPC failure; the caller reports it (store.error is not touched). */
@@ -309,10 +309,12 @@ export const useCameraStore = create<CameraStore>()(
         if (get().cameras.some((c) => c.id === source.id)) {
           noteUpsertedDuringLoad(source.id);
         }
+        return true;
       } catch (err) {
         set((state) => {
           state.error = api.getErrorMessage(err);
         });
+        return false;
       }
     },
 

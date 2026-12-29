@@ -261,9 +261,8 @@ export function CameraConfigPanel() {
                 },
               }
             : editSource;
-        await updateCamera(toSave);
-        const latest = mutationGen.current;
-        if (latest !== gen && useCameraStore.getState().error !== null) {
+        const updated = await updateCamera(toSave);
+        if (mutationGen.current !== gen && !updated) {
           clearStoreError();
         }
       }
