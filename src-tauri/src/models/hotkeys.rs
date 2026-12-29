@@ -212,7 +212,9 @@ fn quarantine_corrupt(path: &Path, reason: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn load_hotkey_bindings(app_data_dir: &Path) -> Result<HotkeyBindingsFile, String> {
+/// Read-only snapshot, safe to load without the hotkey lock because saves use write_atomic.
+/// Never use this for read-modify-write; use [`load_hotkey_bindings_locked`] instead.
+pub(crate) fn load_hotkey_bindings_snapshot(app_data_dir: &Path) -> Result<HotkeyBindingsFile, String> {
     let path = hotkey_bindings_path(app_data_dir);
     if !path.exists() {
         return Ok(HotkeyBindingsFile::default());
@@ -263,7 +265,7 @@ pub(crate) fn load_hotkey_bindings_locked(
     app_data_dir: &Path,
     _lock: &HotkeyFileLock,
 ) -> Result<HotkeyBindingsFile, String> {
-    load_hotkey_bindings(app_data_dir)
+    load_hotkey_bindings_snapshot(app_data_dir)
 }
 
 pub fn save_hotkey_bindings(
@@ -307,7 +309,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = HotkeyBindingsFile::default();
         super::save_hotkey_bindings(dir.path(), &file, &lock).unwrap();
-        assert_eq!(load_hotkey_bindings(dir.path()).unwrap(), file);
+        assert_eq!(load_hotkey_bindings_snapshot(dir.path()).unwrap(), file);
         assert_eq!(load_hotkey_bindings_locked(dir.path(), &lock).unwrap(), file);
         drop(lock);
         let _lock = hotkey_file_lock();
@@ -365,7 +367,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = HotkeyBindingsFile::default();
         save_hotkey_bindings(&dir, &file).unwrap();
-        let loaded = load_hotkey_bindings(&dir).unwrap();
+        let loaded = load_hotkey_bindings_snapshot(&dir).unwrap();
         assert_eq!(loaded.bindings.len(), file.bindings.len());
         assert_eq!(
             loaded.bindings.get("Pan Left"),
@@ -429,7 +431,7 @@ mod tests {
         let file = bindings_with("KeyA");
         save_hotkey_bindings(&dir, &file).unwrap();
         assert_no_tmp(&dir);
-        assert_eq!(load_hotkey_bindings(&dir).unwrap(), file);
+        assert_eq!(load_hotkey_bindings_snapshot(&dir).unwrap(), file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -440,7 +442,7 @@ mod tests {
         let next = bindings_with("KeyB");
         save_hotkey_bindings(&dir, &next).unwrap();
         assert_no_tmp(&dir);
-        assert_eq!(load_hotkey_bindings(&dir).unwrap(), next);
+        assert_eq!(load_hotkey_bindings_snapshot(&dir).unwrap(), next);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -454,7 +456,7 @@ mod tests {
         let file = bindings_with("KeyC");
         save_hotkey_bindings(&dir, &file).unwrap();
         assert_no_tmp(&dir);
-        assert_eq!(load_hotkey_bindings(&dir).unwrap(), file);
+        assert_eq!(load_hotkey_bindings_snapshot(&dir).unwrap(), file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -465,7 +467,7 @@ mod tests {
         let bad = b"{\"version\":1,\"bindings\":{\"Pan Left\":";
         std::fs::write(&path, bad).unwrap();
 
-        let loaded = load_hotkey_bindings(&dir).unwrap();
+        let loaded = load_hotkey_bindings_snapshot(&dir).unwrap();
         assert_eq!(loaded, HotkeyBindingsFile::default());
         assert!(!path.exists(), "corrupt file should be renamed away");
 
@@ -482,7 +484,7 @@ mod tests {
         let bad = b"{not json at all";
         std::fs::write(&path, bad).unwrap();
 
-        let loaded = load_hotkey_bindings(&dir).unwrap();
+        let loaded = load_hotkey_bindings_snapshot(&dir).unwrap();
         assert_eq!(loaded, HotkeyBindingsFile::default());
         let backups = corrupt_backups(&dir);
         assert_eq!(backups.len(), 1);
@@ -490,7 +492,7 @@ mod tests {
 
         let file = bindings_with("KeyZ");
         save_hotkey_bindings(&dir, &file).unwrap();
-        let reloaded = load_hotkey_bindings(&dir).unwrap();
+        let reloaded = load_hotkey_bindings_snapshot(&dir).unwrap();
         assert_eq!(reloaded, file);
 
         let backups_after = corrupt_backups(&dir);
@@ -506,7 +508,7 @@ mod tests {
         let bad: &[u8] = &[0xff, 0xfe, 0x80];
         std::fs::write(&path, bad).unwrap();
 
-        let loaded = load_hotkey_bindings(&dir).unwrap();
+        let loaded = load_hotkey_bindings_snapshot(&dir).unwrap();
         assert_eq!(loaded, HotkeyBindingsFile::default());
         assert!(!path.exists());
 
@@ -522,7 +524,7 @@ mod tests {
         let file = bindings_with("KeyQ");
         save_hotkey_bindings(&dir, &file).unwrap();
 
-        let loaded = load_hotkey_bindings(&dir).unwrap();
+        let loaded = load_hotkey_bindings_snapshot(&dir).unwrap();
         assert_eq!(loaded, file);
         assert!(corrupt_backups(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -531,7 +533,7 @@ mod tests {
     #[test]
     fn missing_file_returns_defaults_without_backup() {
         let dir = scratch_dir("missing");
-        let loaded = load_hotkey_bindings(&dir).unwrap();
+        let loaded = load_hotkey_bindings_snapshot(&dir).unwrap();
         assert_eq!(loaded, HotkeyBindingsFile::default());
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert!(entries.is_empty(), "dir should stay empty: {entries:?}");

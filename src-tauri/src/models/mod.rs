@@ -15,5 +15,5 @@ pub use camera::{
 pub use camera::{ByteDelta, RawReportPayload};
 pub use hotkeys::{
     default_hotkey_bindings, find_chord_conflict, hotkey_bindings_path, is_modifier_code,
-    load_hotkey_bindings, save_hotkey_bindings, HotkeyBindingsFile, HotkeyChord, SetHotkeyResult,
+    save_hotkey_bindings, HotkeyBindingsFile, HotkeyChord, SetHotkeyResult,
 };
