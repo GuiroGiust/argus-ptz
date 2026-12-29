@@ -553,6 +553,57 @@ describe("ControllerRemapDialog accessibility", () => {
     const dialog = screen.getByRole("dialog", { name: "Remap" });
     expect(dialog.getAttribute("aria-modal")).toBe("true");
   });
+
+  function renderWithOpener() {
+    render(
+      <>
+        <button type="button">Open remap</button>
+        <ControllerRemapDialog />
+      </>,
+    );
+    const opener = screen.getByText("Open remap");
+    opener.focus();
+    act(() => {
+      useUiStore.getState().openRemapDialog();
+    });
+    return opener;
+  }
+
+  function dialogTabbables(dialog: HTMLElement): HTMLElement[] {
+    return [
+      ...dialog.querySelectorAll<HTMLElement>("a[href], button, input, select, textarea, [tabindex]"),
+    ].filter((el) => el.tabIndex >= 0 && !el.hasAttribute("disabled"));
+  }
+
+  it("moves focus into the dialog on open", () => {
+    const opener = renderWithOpener();
+    const dialog = screen.getByRole("dialog", { name: "Remap" });
+    expect(document.activeElement).not.toBe(opener);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+
+  it("keeps Tab focus inside the dialog", () => {
+    renderWithOpener();
+    const dialog = screen.getByRole("dialog", { name: "Remap" });
+    const items = dialogTabbables(dialog);
+    expect(items.length).toBeGreaterThan(1);
+    const first = items[0];
+    const last = items[items.length - 1];
+
+    last.focus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(document.activeElement).toBe(first);
+
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(last);
+  });
+
+  it("returns focus to the opener on close", () => {
+    const opener = renderWithOpener();
+    fireEvent.click(screen.getByLabelText("Close dialog", { selector: "button" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(opener);
+  });
 });
 
 describe("ControllerRemapDialog byte map escape", () => {

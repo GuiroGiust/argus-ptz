@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo, useId } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo, useId, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriEvent } from "../../hooks/use-tauri-event";
 import { useUiStore } from "../../stores/ui-store";
@@ -162,6 +162,14 @@ function normalizeDialogAxes(p: DialogProfile): DialogProfile {
     panTiltSpeedAxis: p.panTiltSpeedAxis ? normalizeControlName(p.panTiltSpeedAxis) : "",
     zoomSpeedAxis: p.zoomSpeedAxis ? normalizeControlName(p.zoomSpeedAxis) : "",
   };
+}
+
+const FOCUSABLE = "a[href], button, input, select, textarea, [tabindex]";
+
+function tabbables(root: HTMLElement): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+    (el) => el.tabIndex >= 0 && !el.hasAttribute("disabled"),
+  );
 }
 
 export function ControllerRemapDialog() {
@@ -364,6 +372,39 @@ export function ControllerRemapDialog() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [remapDialogOpen, closeRemapDialog]);
+
+  const panelRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+
+  // Focus moves into the dialog on open and back to the opener on close.
+  useEffect(() => {
+    if (!remapDialogOpen) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeButtonRef.current?.focus();
+    return () => {
+      if (opener?.isConnected) opener.focus();
+    };
+  }, [remapDialogOpen]);
+
+  // Tab and Shift+Tab wrap inside the panel.
+  function trapTab(e: ReactKeyboardEvent<HTMLDivElement>) {
+    if (e.key !== "Tab" || !panelRef.current) return;
+    const items = tabbables(panelRef.current);
+    if (items.length === 0) {
+      e.preventDefault();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
 
   useEffect(() => {
     if (remapDialogOpen && controllers.length > 0 && !profile.controllerId) {
@@ -769,7 +810,9 @@ export function ControllerRemapDialog() {
           "relative z-10 bg-surface-primary border border-border shadow-2xl flex flex-col overflow-hidden min-h-0 min-w-0 max-w-full rounded-xl",
           showByteMapper || showWizard ? "w-max max-h-[calc(100vh-1rem)]" : "w-[820px] max-h-[85vh]",
         ].join(" ")}
+        ref={panelRef}
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={trapTab}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -801,6 +844,7 @@ export function ControllerRemapDialog() {
                 closeRemapDialog();
               }}
               className="flex items-center justify-center w-8 h-8 rounded-md text-content-secondary hover:bg-surface-tertiary hover:text-content-primary transition-colors"
+              ref={closeButtonRef}
               aria-label="Close dialog"
             >
               <CloseIcon />
