@@ -27,6 +27,23 @@ function normalizeBindings(
 /** Stale get_hotkey_bindings replies/errors must not overwrite newer loads or mutations. */
 const loadGuard = createLatestGuard();
 
+/**
+ * Mutations run one at a time so replies land in call order and the backend
+ * never gets overlapping read-modify-write calls. Await a turn, then call the
+ * returned release in `finally` so a failure does not block the next mutation.
+ */
+let mutationTail: Promise<void> = Promise.resolve();
+
+async function takeMutationTurn(): Promise<() => void> {
+  const previous = mutationTail;
+  let release!: () => void;
+  mutationTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  return release;
+}
+
 interface HotkeyState {
   /** action → chord (only bound actions). */
   bindings: Record<string, HotkeyChord>;
@@ -95,42 +112,57 @@ export const useHotkeyStore = create<HotkeyStore>()(
     },
 
     setBinding: async (action, chord) => {
-      const result = await invoke<SetHotkeyResult>("set_hotkey_binding", {
-        action,
-        chord,
-      });
-      loadGuard.invalidate();
-      set((state) => {
-        state.bindings = normalizeBindings(result.bindings);
-        state.recordingAction = null;
-        state.loaded = true;
-        state.loading = false;
-      });
-      return result.replaced_action ?? null;
+      const release = await takeMutationTurn();
+      try {
+        const result = await invoke<SetHotkeyResult>("set_hotkey_binding", {
+          action,
+          chord,
+        });
+        loadGuard.invalidate();
+        set((state) => {
+          state.bindings = normalizeBindings(result.bindings);
+          state.recordingAction = null;
+          state.loaded = true;
+          state.loading = false;
+        });
+        return result.replaced_action ?? null;
+      } finally {
+        release();
+      }
     },
 
     clearBinding: async (action) => {
-      const bindings = await invoke<Record<string, HotkeyChord>>("clear_hotkey_binding", {
-        action,
-      });
-      loadGuard.invalidate();
-      set((state) => {
-        state.bindings = normalizeBindings(bindings);
-        if (state.recordingAction === action) state.recordingAction = null;
-        state.loaded = true;
-        state.loading = false;
-      });
+      const release = await takeMutationTurn();
+      try {
+        const bindings = await invoke<Record<string, HotkeyChord>>("clear_hotkey_binding", {
+          action,
+        });
+        loadGuard.invalidate();
+        set((state) => {
+          state.bindings = normalizeBindings(bindings);
+          if (state.recordingAction === action) state.recordingAction = null;
+          state.loaded = true;
+          state.loading = false;
+        });
+      } finally {
+        release();
+      }
     },
 
     resetDefaults: async () => {
-      const bindings = await invoke<Record<string, HotkeyChord>>("reset_hotkey_defaults");
-      loadGuard.invalidate();
-      set((state) => {
-        state.bindings = normalizeBindings(bindings);
-        state.recordingAction = null;
-        state.loaded = true;
-        state.loading = false;
-      });
+      const release = await takeMutationTurn();
+      try {
+        const bindings = await invoke<Record<string, HotkeyChord>>("reset_hotkey_defaults");
+        loadGuard.invalidate();
+        set((state) => {
+          state.bindings = normalizeBindings(bindings);
+          state.recordingAction = null;
+          state.loaded = true;
+          state.loading = false;
+        });
+      } finally {
+        release();
+      }
     },
   })),
 );
