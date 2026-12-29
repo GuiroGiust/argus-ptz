@@ -319,7 +319,14 @@ pub async fn update_camera(
     state: State<'_, AppState>,
     source: CameraSource,
 ) -> CmdResult<()> {
-    let (saved, report) = update_camera_in(&state, source)?;
+    let _ = state;
+    let app_for_update = app.clone();
+    let (saved, report) = tokio::task::spawn_blocking(move || {
+        let state = app_for_update.state::<AppState>();
+        update_camera_in(&state, source)
+    })
+    .await
+    .map_err(|e| AppErrorDto::from(AppError::Internal(format!("update task failed: {e}"))))??;
     emit_camera_mutation(&app, crate::events::CAMERA_UPDATED, &saved, &report);
     Ok(())
 }
@@ -333,7 +340,14 @@ pub async fn remove_camera(
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
-    let report = remove_camera_in(&state, uuid)?;
+    let _ = state;
+    let app_for_remove = app.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let state = app_for_remove.state::<AppState>();
+        remove_camera_in(&state, uuid)
+    })
+    .await
+    .map_err(|e| AppErrorDto::from(AppError::Internal(format!("remove task failed: {e}"))))??;
 
     emit_camera_mutation(&app, crate::events::CAMERA_REMOVED, &id, &report);
 
