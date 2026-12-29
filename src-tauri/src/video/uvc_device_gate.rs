@@ -318,14 +318,14 @@ mod tests {
         let result = with_control_access(
             name,
             index,
-            || -> Result<(), AppError> { Err(video_err("device busy")) },
+            || -> Result<(), AppError> { Err(video_err("device busy (0x80070020)")) },
             || {
                 let _ = retries.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             },
         );
 
-        assert_eq!(expect_video_error(result), "device busy");
+        assert_eq!(expect_video_error(result), "device busy (0x80070020)");
         assert_eq!(retries.load(Ordering::SeqCst), 0);
         assert!(!gate.should_yield());
         gate.set_video_holding(false);
