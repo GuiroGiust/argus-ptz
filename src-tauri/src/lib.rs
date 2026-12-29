@@ -188,6 +188,20 @@ pub fn run() {
                             crate::events::CAMERA_STATUS_CHANGED,
                             serde_json::json!({ "id": id.to_string(), "status": format!("{status:?}") }),
                         );
+                        let apply_handle = emit_handle.clone();
+                        crate::services::CameraManager::spawn_reapply_on_reconnect(
+                            &status,
+                            move || {
+                                let handle = apply_handle.clone();
+                                async move {
+                                    let state = handle.state::<AppState>();
+                                    commands::uvc_image_commands::apply_saved_uvc_image(
+                                        &state, id,
+                                    )
+                                    .await;
+                                }
+                            },
+                        );
                     },
                 );
                 app.manage(ReconnectLoop(std::sync::Mutex::new(Some(reconnect))));
