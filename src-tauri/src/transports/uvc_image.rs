@@ -154,11 +154,10 @@ mod backend {
                         || want.to_lowercase().contains(&friendly.to_lowercase()));
                 let index_match = want.is_empty() && index == device_index;
                 if name_match || index_match {
-                    let filter: IBaseFilter = moniker.BindToObject(&bind_ctx, None).map_err(|e| {
-                        AppError::Internal(format!(
-                            "Failed to bind video filter for '{friendly}': {e} (device may be busy)"
-                        ))
-                    })?;
+                    let filter: IBaseFilter =
+                        moniker.BindToObject(&bind_ctx, None).map_err(|e| {
+                            crate::video::uvc_device_gate::bind_error(&friendly, &e, e.code().0)
+                        })?;
                     return Ok((filter, friendly));
                 }
                 index += 1;
