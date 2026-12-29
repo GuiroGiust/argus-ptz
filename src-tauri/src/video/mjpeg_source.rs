@@ -175,7 +175,11 @@ impl VideoSource for MjpegHttpSource {
                                 ring.push(packet);
                             }
                             if thumbnail.load(Ordering::Relaxed) {
-                                thread::sleep(Duration::from_millis(500));
+                                super::uvc_source::sleep_interruptible(
+                                    Duration::from_millis(500),
+                                    &running,
+                                    || false,
+                                );
                             }
                         }
                         Ok(None) => parts = None,

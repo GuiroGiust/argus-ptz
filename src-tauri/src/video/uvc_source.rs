@@ -457,14 +457,14 @@ const SLEEP_SLICE: Duration = Duration::from_millis(10);
 
 /// Sleep `total` in ~10 ms slices. Returns early when `running` is cleared or
 /// `should_yield()` is true. `true` means the full duration elapsed.
-fn sleep_interruptible(
+pub(crate) fn sleep_interruptible(
     total: Duration,
     running: &AtomicBool,
     mut should_yield: impl FnMut() -> bool,
 ) -> bool {
     let deadline = Instant::now() + total;
     loop {
-        if start_cancelled(running) || should_yield() {
+        if !running.load(Ordering::SeqCst) || should_yield() {
             return false;
         }
         let now = Instant::now();
@@ -899,7 +899,11 @@ impl VideoSource for UvcVideoSource {
                             ring.push(packet);
 
                             if thumbnail_active.load(Ordering::Relaxed) {
-                                thread::sleep(Duration::from_millis(500));
+                                sleep_interruptible(
+                                    Duration::from_millis(500),
+                                    &running,
+                                    || device_gate.should_yield(),
+                                );
                             }
                         }
                         Err(e) => {
@@ -1405,5 +1409,43 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(tried, vec![(1280, 720)], "cancelled start must not try later modes");
         assert_eq!(result.unwrap_err().0, 1);
+    }
+
+    #[test]
+    fn sleep_interruptible_returns_early_when_running_cleared() {
+        let running = Arc::new(AtomicBool::new(true));
+        let flag = running.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            flag.store(false, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        let finished = sleep_interruptible(Duration::from_millis(500), &running, || false);
+        assert!(!finished, "cleared running must cut the sleep short");
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "sleep must return well under 500 ms after running is cleared, elapsed={:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn sleep_interruptible_returns_early_when_yield_requested() {
+        let running = AtomicBool::new(true);
+        let yielded = Arc::new(AtomicBool::new(false));
+        let flag = yielded.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        let finished =
+            sleep_interruptible(Duration::from_millis(500), &running, || yielded.load(Ordering::SeqCst));
+        assert!(!finished, "yield must cut the sleep short");
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "sleep must return well under 500 ms after yield, elapsed={:?}",
+            start.elapsed()
+        );
     }
 }
