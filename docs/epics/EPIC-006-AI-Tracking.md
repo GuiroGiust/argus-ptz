@@ -11,32 +11,99 @@ This epic integrates machine learning capabilities to detect and track subjects 
 
 ## User Stories
 
-### US-006-1: AI Detection & Tracking Service
+### US-006-1: AI Detection & Tracking Service (model-agnostic)
 **As a** camera operator  
-**I want** the system to detect and track human subjects in the camera video feed  
-**So that** camera pan, tilt, and zoom can follow subjects automatically without manual control.
+**I want** the system to detect and track human subjects in the camera video feed, with the detection model replaceable later  
+**So that** camera pan, tilt, and zoom can follow subjects automatically, and a better or differently licensed model can be adopted without rewriting tracking code.
 
 **Acceptance Criteria:**
-- [ ] `TrackingService` compiles and runs model inferences at >20 FPS.
-- [ ] Detects human bounding boxes using YOLOv8-nano or equivalent networks.
-- [ ] Option to utilize local GPU acceleration (DirectML/CUDA) via `ort`.
-- [ ] Fallback support for Python JSON-RPC stdin/stdout sidecars.
+- [ ] A `Detector` trait in Rust returns person/object boxes for a frame. The trait and `Detection` type name no model, runtime, or vendor.
+- [ ] `TrackingService` runs detection at >20 FPS on the target laptop (needs-laptop), and inference stays < 30 ms / frame (ROADMAP Phase 6).
+- [ ] The active model is chosen by a descriptor file. Swapping to another ONNX model of a supported decoder family needs only a descriptor/config change, no code change or rebuild.
+- [ ] Output decoders are pluggable by descriptor `decoder` kind: `yolo_anchor_free` (raw YOLOX-style head with objectness), `nanodet_gfl` (NanoDet-Plus distribution head; needed for the fallback model), `yolo_e2e` (NMS-free `(N, K, 6)` output), `detr_set` (labels/boxes/scores set output).
+- [ ] Execution provider is configurable: `cpu`, `directml`, `cuda`. If the chosen GPU provider fails to register or run, the detector falls back to CPU and logs the reason once.
+- [ ] GPU provider output is checked against CPU output on first load for the active model (same boxes within tolerance); on mismatch, fall back to CPU. (D-FINE-N on DirectML is reported wrong: https://github.com/Peterande/D-FINE/issues/327.)
+- [ ] The Python JSON-RPC stdin/stdout sidecar is a `Detector` implementation behind the same trait, used when the ONNX runtime library is missing or fails to load.
+- [ ] Shipped default descriptor points at **YOLOX-Tiny (416)**; fallback descriptor points at **NanoDet-Plus-m (416)**. Both Apache-2.0. Ultralytics weights (AGPL-3.0) are not shipped unless Guiro decides on licensing.
+- [ ] Detections are returned as normalized boxes (0.0-1.0 of frame width/height) so `tracking_geometry.rs` (`BoundingBox`, `union_box`) and the PID loop do not depend on model input size.
+- [ ] Memory: the runtime and model load only when tracking is enabled and unload when it is disabled. SPEC §8.1 (< 250 MB with 4 cameras) is unchanged and must be re-measured with tracking on (needs-laptop, argus-perf).
+
+**Model descriptor (example shape, JSON or TOML):**
+```json
+{
+  "id": "default",
+  "backend": "onnx",
+  "model_path": "models/detector-default.onnx",
+  "input": { "width": 416, "height": 416, "layout": "nchw", "color": "bgr", "resize": "letterbox", "pad_value": 114, "scale": 1.0, "mean": [0, 0, 0], "std": [1, 1, 1] },
+  "decoder": { "kind": "yolo_anchor_free", "decoded_in_model": false, "strides": [8, 16, 32], "nms_iou": 0.45 },
+  "classes": { "person_ids": [0], "keep_ids": [0] },
+  "thresholds": { "confidence": 0.5 },
+  "execution_provider": ["directml", "cpu"]
+}
+```
+- `backend`: `onnx` or `sidecar`.
+- class ids differ by export (e.g. D-FINE COCO person = 0, RF-DETR person = 1), so `person_ids` lives in the descriptor.
+- a descriptor that fails validation (missing file, unknown decoder, bad input size, person id outside class map) is rejected with a clear error; tracking stays off rather than guessing.
 
 **Tasks:**
 
-**Task 1.1 - Implement TrackingService Trait & ONNX Inference**
-- Description: Configure model weights, set up the `ort` crate workspace, and run inference loops on incoming frame streams.
-- Files to create/modify: `src-tauri/src/services/tracking_service.rs` (new file)
+**Task 1.1 - Define the Detector Trait & Detection Types**
+- Description: Add `trait Detector: Send { fn detect(&mut self, frame: &Frame) -> Result<Vec<Detection>, DetectorError>; }` with `Detection { bbox: NormalizedBox, class_id: u32, confidence: f32 }`, plus a `MockDetector` for tests. Reuse or convert to `tracking_geometry::BoundingBox`.
+- Files to create/modify: `src-tauri/src/services/detector/mod.rs` (new), `src-tauri/src/services/mod.rs`
 - Dependencies: EPIC-001, EPIC-004
-- Acceptance: Inference logs verify object bounding box detections on incoming frames.
+- Acceptance: `MockDetector` drives the tracking path in tests with no model loaded.
+- Estimated effort: S
+
+**Task 1.2 - Model Descriptor Parse & Validation**
+- Description: Load and validate the descriptor (fields above), resolve `model_path` relative to the app resources dir, and expose the shipped default and fallback descriptors.
+- Files to create/modify: `src-tauri/src/services/detector/descriptor.rs` (new), `src-tauri/resources/tracking/*.json` (new)
+- Dependencies: Task 1.1
+- Acceptance: valid descriptors parse; invalid ones fail with a named error.
+- Estimated effort: S
+
+**Task 1.3 - Pluggable Output Decoders & Preprocessing**
+- Description: Letterbox/resize, color and normalization from the descriptor; decoders `yolo_anchor_free`, `nanodet_gfl`, `yolo_e2e`, `detr_set`; confidence filter, class filter, NMS where the decoder needs it; map boxes back to normalized frame coordinates.
+- Files to create/modify: `src-tauri/src/services/detector/preprocess.rs` (new), `src-tauri/src/services/detector/decoders/*.rs` (new)
+- Dependencies: Task 1.2
+- Acceptance: fixed output tensors decode to expected boxes in unit tests.
 - Estimated effort: M
 
-**Task 1.2 - Establish Python Sidecar Alternative**
-- Description: Provide launch scripting to start a python helper script to run detections when ONNX DLL bindings are missing.
-- Files to create/modify: `src-tauri/src/services/tracking_sidecar.rs` (new file)
-- Dependencies: Task 1.1
-- Acceptance: Executable starts and parses stdout frames.
+**Task 1.4 - ONNX Detector (`ort`) with Execution-Provider Fallback**
+- Description: `OrtDetector` builds a session from the descriptor, tries providers in the descriptor order, falls back to CPU, runs the CPU-vs-GPU sanity check, and calls the chosen decoder. Use `load-dynamic` so a missing `onnxruntime.dll` does not stop app start.
+- Files to create/modify: `src-tauri/src/services/detector/ort_detector.rs` (new), `src-tauri/Cargo.toml`
+- Dependencies: Task 1.3
+- Acceptance: inference logs verify object bounding box detections on incoming frames; provider fallback is logged.
 - Estimated effort: M
+
+**Task 1.5 - Python Sidecar Detector**
+- Description: `SidecarDetector` implements `Detector`, starts the python helper when the ONNX runtime is missing, and exchanges frames/results as JSON-RPC over stdin/stdout. Sidecar output is converted to the same normalized `Detection` list.
+- Files to create/modify: `src-tauri/src/services/detector/sidecar_detector.rs` (new)
+- Dependencies: Task 1.1
+- Acceptance: helper starts, frames are parsed, and results match the `Detection` shape used by the ONNX path.
+- Estimated effort: M
+
+**Task 1.6 - TrackingService Wiring & Model Selection**
+- Description: `TrackingService` owns a `Box<dyn Detector>` picked by config (`backend` + descriptor id), feeds latest frames only (drop stale frames), filters to person detections, and passes boxes to US-006-2.
+- Files to create/modify: `src-tauri/src/services/tracking_service.rs` (new file)
+- Dependencies: Tasks 1.4, 1.5
+- Acceptance: changing the descriptor id switches models with no code change.
+- Estimated effort: S
+
+**Done-when tests (Linux, no hardware, no model download):**
+- [ ] `mock_detector_feeds_tracking`: `MockDetector` returns fixed boxes; `TrackingService` emits them unchanged.
+- [ ] `decode_yolo_anchor_free_fixed_tensor`, `decode_nanodet_gfl_fixed_tensor`, `decode_yolo_e2e_fixed_tensor`, `decode_detr_set_fixed_tensor`: fixed tensors decode to expected normalized boxes, classes, scores.
+- [ ] `letterbox_maps_boxes_back_to_frame`: padded resize round-trips box coordinates.
+- [ ] `descriptor_parse_valid` and `descriptor_reject_invalid` (unknown decoder, zero input size, person id out of range, missing model path).
+- [ ] `swap_model_by_config`: two descriptors with different decoder kinds and input sizes, same `MockDetector`/fake session, produce the same normalized box for the same scene; no code change between them.
+- [ ] `provider_fallback_to_cpu`: a provider list whose first entry is unavailable selects CPU (provider registry stubbed).
+- [ ] `sidecar_detector_parses_response`: canned JSON-RPC lines decode to `Detection`s.
+- [ ] gates: `cargo test --lib` on Linux, `npx tsc --noEmit`, `npx vitest run`.
+
+**Needs-laptop checks (not box-verifiable):**
+- [ ] >20 FPS and < 30 ms / frame for default and fallback descriptors on CPU and DirectML.
+- [ ] working-set delta with tracking on, 1 and 4 cameras, stays within SPEC §8.1 (budget unchanged).
+
+**Memory note:** `onnxruntime.dll` is 14.2 MB (CPU build) / 17.3 MB (DirectML build) on disk, plus `DirectML.dll` 18.5 MB; default YOLOX-Tiny ONNX is 20.2 MB, fallback NanoDet-Plus-m ONNX 3.8 MB, D-FINE-N ONNX 15.3 MB (sources in the eval). Runtime working-set cost is not published; measure it. Load one session shared across cameras, keep one pending frame, and unload on tracking off.
 
 ---
 
