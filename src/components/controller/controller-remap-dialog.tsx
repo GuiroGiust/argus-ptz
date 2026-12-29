@@ -168,21 +168,38 @@ const FOCUSABLE = "a[href], button, input, select, textarea, [tabindex]";
 
 /** Rendered, enabled, tabbable controls; skips hidden/inert subtrees and disabled fieldsets. */
 function tabbables(root: HTMLElement): HTMLElement[] {
+  const shown = new Map<HTMLElement, boolean>();
   return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
     (el) =>
       el.tabIndex >= 0 &&
       !el.hasAttribute("disabled") &&
       !el.closest("fieldset[disabled], [hidden], [inert]") &&
-      isRendered(el, root),
+      isRendered(el, root, shown),
   );
 }
 
-function isRendered(el: HTMLElement, root: HTMLElement): boolean {
-  for (let node: HTMLElement | null = el; node && node !== root.parentElement; node = node.parentElement) {
-    const style = window.getComputedStyle(node);
-    if (style.display === "none" || style.visibility === "hidden") return false;
+/**
+ * True when el is displayed and visible. Uses checkVisibility where the engine
+ * has it; otherwise walks ancestors once per tabbables() call via `shown`.
+ */
+function isRendered(el: HTMLElement, root: HTMLElement, shown: Map<HTMLElement, boolean>): boolean {
+  if (typeof el.checkVisibility === "function") {
+    return el.checkVisibility({ visibilityProperty: true });
   }
-  return true;
+  // visibility inherits, so the element's own computed value is enough.
+  if (window.getComputedStyle(el).visibility === "hidden") return false;
+  return isDisplayed(el, root, shown);
+}
+
+function isDisplayed(node: HTMLElement, root: HTMLElement, shown: Map<HTMLElement, boolean>): boolean {
+  const cached = shown.get(node);
+  if (cached !== undefined) return cached;
+  const parent = node.parentElement;
+  const result =
+    window.getComputedStyle(node).display !== "none" &&
+    (node === root || parent === null || isDisplayed(parent, root, shown));
+  shown.set(node, result);
+  return result;
 }
 
 export function ControllerRemapDialog() {
