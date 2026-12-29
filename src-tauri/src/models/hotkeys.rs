@@ -244,7 +244,26 @@ pub fn load_hotkey_bindings(app_data_dir: &Path) -> Result<HotkeyBindingsFile, S
 
 pub(crate) use crate::models::persist::write_atomic;
 
-pub fn save_hotkey_bindings(app_data_dir: &Path, file: &HotkeyBindingsFile) -> Result<(), String> {
+static HOTKEY_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Proof that the process-wide hotkey lock is held.
+pub struct HotkeyFileLock {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) fn hotkey_file_lock() -> HotkeyFileLock {
+    HotkeyFileLock {
+        _guard: HOTKEY_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    }
+}
+
+pub fn save_hotkey_bindings(
+    app_data_dir: &Path,
+    file: &HotkeyBindingsFile,
+    _lock: &HotkeyFileLock,
+) -> Result<(), String> {
     std::fs::create_dir_all(app_data_dir)
         .map_err(|e| format!("Failed to create app data dir: {e}"))?;
     let path = hotkey_bindings_path(app_data_dir);
@@ -265,6 +284,26 @@ pub struct SetHotkeyResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn save_hotkey_bindings(dir: &Path, file: &HotkeyBindingsFile) -> Result<(), String> {
+        let lock = hotkey_file_lock();
+        super::save_hotkey_bindings(dir, file, &lock)
+    }
+
+    #[test]
+    fn hotkey_save_token_holds_process_lock() {
+        let lock = hotkey_file_lock();
+        assert!(matches!(
+            HOTKEY_FILE_LOCK.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let file = HotkeyBindingsFile::default();
+        super::save_hotkey_bindings(dir.path(), &file, &lock).unwrap();
+        assert_eq!(load_hotkey_bindings(dir.path()).unwrap(), file);
+        drop(lock);
+        let _lock = hotkey_file_lock();
+    }
 
     #[test]
     fn display_order_ctrl_alt_shift_key() {

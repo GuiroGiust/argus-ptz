@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
 
 use tauri::{AppHandle, Manager};
 
+use crate::models::hotkeys::hotkey_file_lock;
 use crate::models::{
     default_hotkey_bindings, find_chord_conflict, load_hotkey_bindings, save_hotkey_bindings,
     AppError, AppErrorDto, HotkeyBindingsFile, HotkeyChord, SetHotkeyResult,
@@ -19,14 +19,6 @@ fn app_data_dir(app: &AppHandle) -> CmdResult<PathBuf> {
             "Failed to resolve app data dir: {e}"
         )))
     })
-}
-
-static HOTKEY_FILE_LOCK: Mutex<()> = Mutex::new(());
-
-fn hotkey_file_lock() -> MutexGuard<'static, ()> {
-    HOTKEY_FILE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
 }
 
 async fn run_hotkey_update<T: Send + 'static>(
@@ -70,7 +62,7 @@ fn set_hotkey_binding_in_dir(
     action: String,
     chord: HotkeyChord,
 ) -> CmdResult<SetHotkeyResult> {
-    let _guard = hotkey_file_lock();
+    let guard = hotkey_file_lock();
     let mut file = load_hotkey_bindings(dir).map_err(AppError::Internal)?;
     let replaced = find_chord_conflict(&file.bindings, &chord, Some(&action));
     if let Some(ref other) = replaced {
@@ -78,7 +70,7 @@ fn set_hotkey_binding_in_dir(
     }
     file.bindings.insert(action, chord);
     file.version = 1;
-    save_hotkey_bindings(dir, &file).map_err(AppError::Internal)?;
+    save_hotkey_bindings(dir, &file, &guard).map_err(AppError::Internal)?;
     Ok(SetHotkeyResult {
         bindings: file.bindings,
         replaced_action: replaced,
@@ -99,10 +91,10 @@ fn clear_hotkey_binding_in_dir(
     dir: &Path,
     action: &str,
 ) -> CmdResult<HashMap<String, HotkeyChord>> {
-    let _guard = hotkey_file_lock();
+    let guard = hotkey_file_lock();
     let mut file = load_hotkey_bindings(dir).map_err(AppError::Internal)?;
     file.bindings.remove(action);
-    save_hotkey_bindings(dir, &file).map_err(AppError::Internal)?;
+    save_hotkey_bindings(dir, &file, &guard).map_err(AppError::Internal)?;
     Ok(file.bindings)
 }
 
@@ -113,12 +105,12 @@ pub async fn reset_hotkey_defaults(app: AppHandle) -> CmdResult<HashMap<String, 
 }
 
 fn reset_hotkey_defaults_in_dir(dir: &Path) -> CmdResult<HashMap<String, HotkeyChord>> {
-    let _guard = hotkey_file_lock();
+    let guard = hotkey_file_lock();
     let file = HotkeyBindingsFile {
         version: 1,
         bindings: default_hotkey_bindings(),
     };
-    save_hotkey_bindings(dir, &file).map_err(AppError::Internal)?;
+    save_hotkey_bindings(dir, &file, &guard).map_err(AppError::Internal)?;
     Ok(file.bindings)
 }
 
@@ -154,7 +146,9 @@ mod tests {
             }
             let mut lost = None;
             for round in 0..100 {
-                save_hotkey_bindings(path, &initial).unwrap();
+                let lock = hotkey_file_lock();
+                save_hotkey_bindings(path, &initial, &lock).unwrap();
+                drop(lock);
                 barrier.wait();
                 barrier.wait();
                 let saved = load_hotkey_bindings(path).unwrap();
