@@ -287,16 +287,20 @@ async fn run_monitor<P: LatencyProbe>(probe: P, token: Arc<RunToken>) {
     }
 }
 
+fn latency_udp_target(control: &ControlConnectionSettings) -> Result<std::net::SocketAddr, String> {
+    let port = if control.port == 0 { 52381 } else { control.port };
+    if control.ip_address.trim().is_empty() {
+        return Err("No IP configured".into());
+    }
+    format!("{}:{}", control.ip_address.trim(), port)
+        .parse()
+        .map_err(|e| format!("Bad address: {e}"))
+}
+
 async fn measure_rtt(control: &ControlConnectionSettings) -> Result<f64, String> {
     match &control.protocol {
         CameraProtocol::ViscaUdp => {
-            let port = if control.port == 0 { 52381 } else { control.port };
-            if control.ip_address.trim().is_empty() {
-                return Err("No IP configured".into());
-            }
-            let target: std::net::SocketAddr = format!("{}:{}", control.ip_address.trim(), port)
-                .parse()
-                .map_err(|e| format!("Bad address: {e}"))?;
+            let target = latency_udp_target(control)?;
 
             let socket = UdpSocket::bind("0.0.0.0:0")
                 .await
@@ -688,10 +692,17 @@ mod tests {
 
     #[tokio::test]
     async fn port_zero_uses_52381() {
+        // Check the default without binding 52381, which Windows may allocate
+        // as an ephemeral port to another parallel test or process.
+        let target = super::latency_udp_target(&udp_control("127.0.0.1", 0)).unwrap();
+        assert_eq!(target, "127.0.0.1:52381".parse().unwrap());
+        let explicit = super::latency_udp_target(&udp_control("127.0.0.1", 12345)).unwrap();
+        assert_eq!(explicit, "127.0.0.1:12345".parse().unwrap());
+
         let reply = framed_reply(super::PROBE_SEQUENCE, &[0x90, 0x50, 0x00, 0x01, 0xFF]);
-        let ms = rtt_with_reply("127.0.0.1:52381", Some(0), &reply)
+        let ms = rtt_with_reply("127.0.0.1:0", None, &reply)
             .await
-            .expect("port 0 reaches 52381");
+            .expect("explicit port reaches its UDP server");
         assert!((0.0..800.0).contains(&ms), "rtt {ms} ms");
     }
 
