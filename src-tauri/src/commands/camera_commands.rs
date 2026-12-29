@@ -662,6 +662,20 @@ pub async fn probe_control_connection_with_uvc(
     }
 }
 
+fn release_flight_and_spawn_image_apply<F, Fut>(
+    flight: crate::state::InFlight<'_>,
+    connected: bool,
+    apply: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    drop(flight);
+    if connected {
+        tokio::spawn(apply());
+    }
+}
+
 #[tauri::command]
 pub async fn connect_camera(
     app: AppHandle,
@@ -705,7 +719,7 @@ pub async fn connect_camera(
     }
 
     // Single-flight with the §8.4 reconnect loop: one connect/probe per camera at a time.
-    let Some(_flight) = state.reconnect_gate.try_begin(uuid) else {
+    let Some(flight) = state.reconnect_gate.try_begin(uuid) else {
         tracing::debug!(id = %id, "connect_camera: connect/probe already in flight");
         return Err(AppErrorDto::from(AppError::Internal(
             "Connect already in progress".into(),
@@ -736,9 +750,13 @@ pub async fn connect_camera(
             emit_camera_status(&app, &id, &format!("{status:?}"));
         }
         tracing::info!(id = %id, "connect_camera: protocol None — Connected (no transport)");
-        if connected {
-            super::uvc_image_commands::apply_saved_uvc_image(&state, uuid).await;
-        }
+        release_flight_and_spawn_image_apply(flight, connected, {
+            let app = app.clone();
+            move || async move {
+                let state = app.state::<AppState>();
+                super::uvc_image_commands::apply_saved_uvc_image(&state, uuid).await;
+            }
+        });
         return Ok(());
     }
 
@@ -758,9 +776,13 @@ pub async fn connect_camera(
                 emit_camera_status(&app, &id, &format!("{status:?}"));
             }
             tracing::info!(id = %id, %msg, "connect_camera: ok");
-            if connected {
-                super::uvc_image_commands::apply_saved_uvc_image(&state, uuid).await;
-            }
+            release_flight_and_spawn_image_apply(flight, connected, {
+                let app = app.clone();
+                move || async move {
+                    let state = app.state::<AppState>();
+                    super::uvc_image_commands::apply_saved_uvc_image(&state, uuid).await;
+                }
+            });
             Ok(())
         }
         Err(e) => {
@@ -1920,5 +1942,79 @@ mod camera_lifecycle_tests {
         let (state, _dir) = new_state();
         let err = update_camera_in(&state, uvc_camera()).unwrap_err();
         assert_eq!(err.code, "CameraNotFound");
+    }
+}
+
+#[cfg(test)]
+mod apply_on_connect_tests {
+    use super::release_flight_and_spawn_image_apply;
+    use crate::state::ReconnectGate;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn connect_does_not_wait_for_image_apply() {
+        let gate = Arc::new(ReconnectGate::default());
+        let id = Uuid::new_v4();
+        let flight = gate.try_begin(id).expect("slot starts free");
+
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (done_tx, mut done_rx) = oneshot::channel::<()>();
+
+        release_flight_and_spawn_image_apply(flight, true, {
+            let gate = Arc::clone(&gate);
+            move || {
+                let guard = gate
+                    .try_begin(id)
+                    .expect("gate slot must be free before apply is invoked");
+                drop(guard);
+                async move {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                    let _ = done_tx.send(());
+                }
+            }
+        });
+
+        assert!(
+            done_rx.try_recv().is_err(),
+            "helper must return before apply completes"
+        );
+        let guard = gate
+            .try_begin(id)
+            .expect("gate is free after helper returns");
+        drop(guard);
+
+        tokio::time::timeout(Duration::from_secs(1), started_rx)
+            .await
+            .expect("apply should start")
+            .expect("started signal");
+        let guard = gate
+            .try_begin(id)
+            .expect("gate stays free while apply is blocked");
+        drop(guard);
+
+        release_tx.send(()).expect("release apply");
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("apply should finish")
+            .expect("done signal");
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_for_apply = Arc::clone(&called);
+        let flight = gate.try_begin(id).expect("slot is free again");
+        release_flight_and_spawn_image_apply(flight, false, move || {
+            called_for_apply.store(true, Ordering::SeqCst);
+            async {}
+        });
+        assert!(!called.load(Ordering::SeqCst), "apply must not run");
+        let guard = gate
+            .try_begin(id)
+            .expect("gate is released when disconnected");
+        drop(guard);
     }
 }
