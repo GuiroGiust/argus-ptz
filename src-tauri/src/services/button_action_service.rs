@@ -588,27 +588,46 @@ where
     })
     .await
     .map_err(|e| AppError::Internal(format!("UVC image action join error: {e}")))??;
-    record_uvc_image_action(state, camera_id, updated);
+    record_uvc_image_action(state, camera_id, updated).await;
     Ok(())
 }
 
-fn record_uvc_image_action(state: &AppState, camera_id: uuid::Uuid, updated: Option<UvcImageProp>) {
+async fn record_uvc_image_action(
+    state: &AppState,
+    camera_id: uuid::Uuid,
+    updated: Option<UvcImageProp>,
+) {
     let Some(updated) = updated else {
         return;
     };
-    match state.camera_manager.write() {
-        Ok(mut mgr) => {
-            if let Err(e) = mgr.record_uvc_image_prop(
-                &camera_id,
-                updated.id.clone(),
-                updated.value,
-                Some(updated.auto),
-            ) {
+    let snapshot = match state.camera_manager.write() {
+        Ok(mut mgr) => match mgr.record_uvc_image_prop(
+            &camera_id,
+            updated.id.clone(),
+            updated.value,
+            Some(updated.auto),
+        ) {
+            Ok(snapshot) => Some(snapshot),
+            Err(e) => {
                 tracing::warn!(error = %e, camera_id = %camera_id, "uvc image prop set on device but not recorded");
+                None
             }
-        }
+        },
         Err(e) => {
             tracing::warn!(error = %e, camera_id = %camera_id, "camera_manager lock poisoned; uvc image prop not recorded");
+            None
+        }
+    };
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    match tokio::task::spawn_blocking(move || snapshot.save()).await {
+        Ok(crate::services::PersistReport::Failed { message }) => {
+            tracing::warn!(error = %message, camera_id = %camera_id, "uvc image prop recorded but save failed");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, camera_id = %camera_id, "uvc image save task failed");
         }
     }
 }
@@ -1265,7 +1284,7 @@ mod tests {
         (result, calls, get_calls)
     }
 
-    fn run_and_record_uvc(
+    async fn run_and_record_uvc(
         state: &AppState,
         camera_id: uuid::Uuid,
         caps: UvcImageCaps,
@@ -1280,7 +1299,7 @@ mod tests {
             Ok(updated) => updated.clone(),
             Err(_) => None,
         };
-        record_uvc_image_action(state, camera_id, updated);
+        record_uvc_image_action(state, camera_id, updated).await;
         (result, calls, get_calls)
     }
 
@@ -1397,8 +1416,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn uvc_exposure_step_records_new_value_manual() {
+    #[tokio::test]
+    async fn uvc_exposure_step_records_new_value_manual() {
         let (state, tmpdir, id) = state_with_active_camera();
         {
             let mut mgr = state.camera_manager.write().unwrap();
@@ -1410,7 +1429,8 @@ mod tests {
             props: vec![uvc_prop("exposure", -13, 0, 1, value, true)],
         };
 
-        let (result, calls, _) = run_and_record_uvc(&state, id, exposure_caps(-6), "Exposure Up");
+        let (result, calls, _) =
+            run_and_record_uvc(&state, id, exposure_caps(-6), "Exposure Up").await;
         let updated = result.unwrap().expect("device set succeeds");
         assert_eq!(updated.id, "exposure");
         assert_eq!(updated.value, -5);
@@ -1421,7 +1441,8 @@ mod tests {
             Some((-5, Some(false)))
         );
 
-        let (result, calls, _) = run_and_record_uvc(&state, id, exposure_caps(-5), "Exposure Down");
+        let (result, calls, _) =
+            run_and_record_uvc(&state, id, exposure_caps(-5), "Exposure Down").await;
         let updated = result.unwrap().expect("device set succeeds");
         assert_eq!(updated.value, -6);
         assert_eq!(calls, [("exposure".to_string(), -6, Some(false))]);
@@ -1443,14 +1464,15 @@ mod tests {
         assert_eq!(stored.auto, Some(false));
     }
 
-    #[test]
-    fn uvc_auto_exposure_records_auto_on() {
+    #[tokio::test]
+    async fn uvc_auto_exposure_records_auto_on() {
         let (state, _tmpdir, id) = state_with_active_camera();
         let exposure_caps = UvcImageCaps {
             device_name: "Test UVC".to_string(),
             props: vec![uvc_prop("exposure", -13, 0, 1, -6, true)],
         };
-        let (result, calls, _) = run_and_record_uvc(&state, id, exposure_caps, "Auto Exposure");
+        let (result, calls, _) =
+            run_and_record_uvc(&state, id, exposure_caps, "Auto Exposure").await;
         let updated = result.unwrap().expect("device set succeeds");
         assert!(updated.auto);
         assert_eq!(calls, [("exposure".to_string(), -6, Some(true))]);
@@ -1464,7 +1486,7 @@ mod tests {
             props: vec![uvc_prop("white_balance", 2800, 6500, 50, 5000, true)],
         };
         let (result, calls, _) =
-            run_and_record_uvc(&state, id, white_balance_caps, "White Balance One Shot");
+            run_and_record_uvc(&state, id, white_balance_caps, "White Balance One Shot").await;
         let updated = result.unwrap().expect("device set succeeds");
         assert!(updated.auto);
         assert_eq!(calls, [("white_balance".to_string(), 5000, Some(true))]);
@@ -1474,14 +1496,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn uvc_white_balance_kelvin_records_manual_value() {
+    #[tokio::test]
+    async fn uvc_white_balance_kelvin_records_manual_value() {
         let (state, _tmpdir, id) = state_with_active_camera();
         let caps = UvcImageCaps {
             device_name: "Test UVC".to_string(),
             props: vec![uvc_prop("white_balance", 2800, 6500, 50, 5000, true)],
         };
-        let (result, calls, _) = run_and_record_uvc(&state, id, caps, "White Balance 3200K");
+        let (result, calls, _) = run_and_record_uvc(&state, id, caps, "White Balance 3200K").await;
         let updated = result.unwrap().expect("device set succeeds");
         assert_eq!(updated.id, "white_balance");
         assert_eq!(updated.value, 3200);
@@ -1493,8 +1515,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn uvc_failed_set_records_nothing() {
+    #[tokio::test]
+    async fn uvc_failed_set_records_nothing() {
         let (state, _tmpdir, id) = state_with_active_camera();
         {
             let mut mgr = state.camera_manager.write().unwrap();
@@ -1537,7 +1559,7 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(set_calls, 1);
-        record_uvc_image_action(&state, id, result.ok().flatten());
+        record_uvc_image_action(&state, id, result.ok().flatten()).await;
         assert_unchanged();
 
         let mut get_calls = 0;
@@ -1553,7 +1575,7 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(get_calls, 1);
-        record_uvc_image_action(&state, id, result.ok().flatten());
+        record_uvc_image_action(&state, id, result.ok().flatten()).await;
         assert_unchanged();
 
         let missing_caps = UvcImageCaps {
@@ -1561,7 +1583,7 @@ mod tests {
             props: vec![uvc_prop("brightness", 0, 255, 1, 100, false)],
         };
         let (result, calls, get_calls) =
-            run_and_record_uvc(&state, id, missing_caps, "Exposure Up");
+            run_and_record_uvc(&state, id, missing_caps, "Exposure Up").await;
         assert!(result.unwrap().is_none());
         assert_eq!(get_calls, 1);
         assert!(calls.is_empty());
@@ -1572,13 +1594,14 @@ mod tests {
             props: vec![uvc_prop("exposure", -13, 0, 1, -6, false)],
         };
         let (result, calls, get_calls) =
-            run_and_record_uvc(&state, id, no_auto_caps, "Auto Exposure");
+            run_and_record_uvc(&state, id, no_auto_caps, "Auto Exposure").await;
         assert!(result.unwrap().is_none());
         assert_eq!(get_calls, 1);
         assert!(calls.is_empty());
         assert_unchanged();
 
-        let (result, calls, get_calls) = run_and_record_uvc(&state, id, caps(), "Not A UVC Action");
+        let (result, calls, get_calls) =
+            run_and_record_uvc(&state, id, caps(), "Not A UVC Action").await;
         assert!(result.unwrap().is_none());
         assert_eq!(get_calls, 0);
         assert!(calls.is_empty());
@@ -1602,7 +1625,7 @@ mod tests {
             .unwrap()
             .remove_camera(&id)
             .unwrap();
-        record_uvc_image_action(&state, id, updated);
+        record_uvc_image_action(&state, id, updated).await;
         assert!(state
             .camera_manager
             .read()
@@ -1920,6 +1943,48 @@ mod tests {
             err.to_string()
                 .contains("UVC image controls are only supported on Windows"),
             "unexpected error: {err}"
+        );
+    }
+    #[tokio::test]
+    async fn record_uvc_image_prop_persists_without_blocking_worker() {
+        use std::sync::{Arc, Mutex};
+
+        let (state, tmpdir, id) = state_with_active_camera();
+        let path = tmpdir.path().join("CameraSources.json");
+        let before = std::fs::read(&path).unwrap();
+        let snapshot = state
+            .camera_manager
+            .write()
+            .unwrap()
+            .record_uvc_image_prop(&id, "exposure".into(), -3, Some(false))
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(snapshot);
+
+        let worker = std::thread::current().id();
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&observations);
+        let manager = Arc::downgrade(&state.camera_manager);
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .set_save_writer(move |path, content| {
+                let manager = manager.upgrade().unwrap();
+                let free = manager.try_write().is_ok();
+                seen.lock()
+                    .unwrap()
+                    .push((std::thread::current().id() != worker, free));
+                crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
+            });
+
+        record_uvc_image_action(&state, id, Some(uvc_prop("exposure", -13, 0, 1, -5, true))).await;
+
+        assert_eq!(*observations.lock().unwrap(), [(true, true)]);
+        let loaded = CameraManager::load(tmpdir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            loaded.get_camera(&id).unwrap().uvc_image.as_ref().unwrap()["exposure"].value,
+            -5
         );
     }
 }

@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use std::future::Future;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::time::{interval_at, Duration, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
@@ -14,7 +15,6 @@ use crate::models::{
 };
 use crate::state::ReconnectGate;
 
-#[cfg(test)]
 type SaveWriter = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
 
 /// Outcome of writing `CameraSources.json`. Validation errors are not this type:
@@ -29,6 +29,103 @@ pub enum PersistReport {
     Recovered,
 }
 
+struct PersistState {
+    written_seq: u64,
+    dirty: bool,
+    last: PersistReport,
+}
+
+struct Persistence {
+    seq: AtomicU64,
+    state: Mutex<PersistState>,
+}
+
+impl Persistence {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            state: Mutex::new(PersistState {
+                written_seq: 0,
+                dirty: false,
+                last: PersistReport::Saved,
+            }),
+        }
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn save(
+        &self,
+        seq: u64,
+        data_dir: &Path,
+        persist_path: &Path,
+        content: Result<String, AppError>,
+        save_writer: Option<&SaveWriter>,
+    ) -> PersistReport {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= state.written_seq {
+            return state.last.clone();
+        }
+        let had_dirty = state.dirty;
+        let report = match content
+            .and_then(|content| write_sources(data_dir, persist_path, &content, save_writer))
+        {
+            Ok(()) => {
+                state.written_seq = seq;
+                if had_dirty {
+                    PersistReport::Recovered
+                } else {
+                    PersistReport::Saved
+                }
+            }
+            Err(e) => {
+                let message = match &e {
+                    AppError::Internal(inner) => inner.clone(),
+                    other => other.to_string(),
+                };
+                warn!(
+                    error = %message,
+                    path = %persist_path.display(),
+                    "Failed to save camera sources; keeping in-memory state"
+                );
+                PersistReport::Failed { message }
+            }
+        };
+        state.dirty = matches!(&report, PersistReport::Failed { .. });
+        state.last = report.clone();
+        report
+    }
+}
+
+/// Owned snapshot of all cameras taken while recording a UVC image prop.
+pub struct CameraSaveSnapshot {
+    seq: u64,
+    data_dir: PathBuf,
+    persist_path: PathBuf,
+    content: String,
+    persistence: Arc<Persistence>,
+    #[cfg(test)]
+    save_writer: Option<SaveWriter>,
+}
+
+impl CameraSaveSnapshot {
+    pub fn save(self) -> PersistReport {
+        #[cfg(test)]
+        let save_writer = self.save_writer.as_ref();
+        #[cfg(not(test))]
+        let save_writer = None;
+        self.persistence.save(
+            self.seq,
+            &self.data_dir,
+            &self.persist_path,
+            Ok(self.content),
+            save_writer,
+        )
+    }
+}
+
 pub struct CameraManager {
     cameras: HashMap<Uuid, CameraSource>,
     active_camera_id: Option<Uuid>,
@@ -39,9 +136,7 @@ pub struct CameraManager {
     user_disconnects: HashMap<Uuid, u64>,
     /// Runtime-only generation of recorded UVC image settings per camera.
     uvc_image_generations: HashMap<Uuid, u64>,
-    /// Spec §8.4: a failed write is retried on the next save. Memory is not rolled back.
-    persist_dirty: bool,
-    last_persist: PersistReport,
+    persistence: Arc<Persistence>,
     /// Test double for the atomic write. Production always uses `write_atomic`.
     #[cfg(test)]
     save_writer: Option<SaveWriter>,
@@ -64,8 +159,7 @@ impl CameraManager {
             persist_path,
             user_disconnects: HashMap::new(),
             uvc_image_generations: HashMap::new(),
-            persist_dirty: false,
-            last_persist: PersistReport::Saved,
+            persistence: Arc::new(Persistence::new()),
             #[cfg(test)]
             save_writer: None,
         }
@@ -133,64 +227,38 @@ impl CameraManager {
     /// [`PersistReport::Failed`]. Callers keep the in-memory change (spec §8.4).
     /// The next successful save after a failure is [`PersistReport::Recovered`] once.
     pub fn save(&mut self) -> PersistReport {
-        let report = match self.write_sources() {
-            Ok(()) => {
-                if self.persist_dirty {
-                    self.persist_dirty = false;
-                    PersistReport::Recovered
-                } else {
-                    PersistReport::Saved
-                }
-            }
-            Err(e) => {
-                let message = match &e {
-                    AppError::Internal(inner) => inner.clone(),
-                    other => other.to_string(),
-                };
-                warn!(
-                    error = %message,
-                    path = %self.persist_path.display(),
-                    "Failed to save camera sources; keeping in-memory state"
-                );
-                self.persist_dirty = true;
-                PersistReport::Failed { message }
-            }
-        };
-        self.last_persist = report.clone();
-        report
+        let seq = self.persistence.next_seq();
+        let content = serialize_sources(&self.cameras);
+        let save_writer = self.active_save_writer();
+        self.persistence.save(
+            seq,
+            &self.data_dir,
+            &self.persist_path,
+            content,
+            save_writer,
+        )
     }
 
-    fn write_sources(&self) -> Result<(), AppError> {
-        std::fs::create_dir_all(&self.data_dir)
-            .map_err(|e| AppError::Internal(format!("Failed to create data directory: {e}")))?;
-
-        let sources: Vec<&CameraSource> = self.cameras.values().collect();
-        let content = serde_json::to_string_pretty(&sources)
-            .map_err(|e| AppError::Internal(format!("Failed to serialize camera data: {e}")))?;
-
-        // Temp file, fsync, then rename via the shared helper. A crash or power loss
-        // mid-write cannot truncate the previous JSON. The helper keeps the
-        // Windows/OneDrive fallback: if rename fails, write in place and drop the temp.
-        self.write_payload(&content)?;
-
-        info!(path = %self.persist_path.display(), count = %sources.len(), "Camera sources saved");
-
-        Ok(())
-    }
-
-    fn write_payload(&self, content: &str) -> Result<(), AppError> {
+    fn active_save_writer(&self) -> Option<&SaveWriter> {
         #[cfg(test)]
-        if let Some(writer) = &self.save_writer {
-            return writer(self.persist_path.as_path(), content)
-                .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}")));
+        {
+            self.save_writer.as_ref()
         }
-        write_atomic(&self.persist_path, content)
-            .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}")))
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            None
+        }
     }
 
     /// Outcome of the most recent [`Self::save`]. `Saved` until the first attempt.
     pub fn persist_report(&self) -> PersistReport {
-        self.last_persist.clone()
+        self.persistence
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last
+            .clone()
     }
 
     #[cfg(test)]
@@ -212,12 +280,26 @@ impl CameraManager {
         self.active_camera_id = other.active_camera_id;
         self.data_dir = other.data_dir;
         self.persist_path = other.persist_path;
-        self.persist_dirty = other.persist_dirty;
-        self.last_persist = other.last_persist;
         #[cfg(test)]
         {
             self.save_writer = other.save_writer;
         }
+        let (dirty, last) = {
+            let state = other
+                .persistence
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (state.dirty, state.last.clone())
+        };
+        let mut state = self
+            .persistence
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.written_seq = self.persistence.seq.load(Ordering::SeqCst);
+        state.dirty = dirty;
+        state.last = last;
     }
 
     pub fn get_cameras(&self) -> Vec<CameraSource> {
@@ -271,15 +353,14 @@ impl CameraManager {
         Ok(())
     }
 
-    /// Remember the last-set UVC image prop for a camera and persist it.
-    /// A failed write keeps the in-memory change (spec §8.4), like other mutators.
+    /// Remember the last-set UVC image prop for a camera and return a snapshot to save.
     pub fn record_uvc_image_prop(
         &mut self,
         id: &Uuid,
         prop_id: String,
         value: i32,
         auto: Option<bool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<CameraSaveSnapshot, AppError> {
         let cam = self
             .cameras
             .get_mut(id)
@@ -289,8 +370,16 @@ impl CameraManager {
             .insert(prop_id, crate::models::camera::UvcImageSetting { value, auto });
         let generation = self.uvc_image_generations.entry(*id).or_insert(0);
         *generation = generation.wrapping_add(1);
-        self.save();
-        Ok(())
+        let content = serialize_sources(&self.cameras)?;
+        Ok(CameraSaveSnapshot {
+            seq: self.persistence.next_seq(),
+            data_dir: self.data_dir.clone(),
+            persist_path: self.persist_path.clone(),
+            content,
+            persistence: Arc::clone(&self.persistence),
+            #[cfg(test)]
+            save_writer: self.save_writer.clone(),
+        })
     }
 
     pub fn remove_camera(&mut self, id: &Uuid) -> Result<CameraSource, AppError> {
@@ -458,6 +547,31 @@ impl CameraManager {
     {
         run_reconnect_loop_with(manager, gate, probe, video_present, on_change)
     }
+}
+
+fn serialize_sources(cameras: &HashMap<Uuid, CameraSource>) -> Result<String, AppError> {
+    let sources: Vec<&CameraSource> = cameras.values().collect();
+    serde_json::to_string_pretty(&sources)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize camera data: {e}")))
+}
+
+fn write_sources(
+    data_dir: &Path,
+    persist_path: &Path,
+    content: &str,
+    save_writer: Option<&SaveWriter>,
+) -> Result<(), AppError> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| AppError::Internal(format!("Failed to create data directory: {e}")))?;
+    let result = match save_writer {
+        Some(writer) => writer(persist_path, content)
+            .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}"))),
+        None => write_atomic(persist_path, content)
+            .map_err(|e| AppError::Internal(format!("Failed to write camera data: {e}"))),
+    };
+    result?;
+    info!(path = %persist_path.display(), bytes = content.len(), "Camera sources saved");
+    Ok(())
 }
 
 struct ParsedCameraSources {
@@ -997,7 +1111,7 @@ mod tests {
         assert!(manager.add_camera(source).is_ok());
         assert_eq!(manager.camera_count(), 1);
         assert_eq!(manager.get_camera(&id).unwrap().source_name, "Kept");
-        assert!(manager.persist_dirty);
+        assert!(manager.persistence.state.lock().unwrap().dirty);
         assert_failed_read_only(&manager.persist_report());
         assert!(
             !manager.persist_path.exists(),
@@ -1011,7 +1125,7 @@ mod tests {
             "duplicate id is still a validation error"
         );
         assert_eq!(manager.camera_count(), 1);
-        assert!(manager.persist_dirty);
+        assert!(manager.persistence.state.lock().unwrap().dirty);
         assert_failed_read_only(&manager.persist_report());
     }
 
@@ -1022,23 +1136,23 @@ mod tests {
         let source = create_test_source("Retry");
         let id = source.id;
         manager.add_camera(source).unwrap();
-        assert!(manager.persist_dirty);
+        assert!(manager.persistence.state.lock().unwrap().dirty);
         assert_failed_read_only(&manager.persist_report());
 
         manager.clear_save_writer();
         assert_eq!(manager.save(), PersistReport::Recovered);
-        assert!(!manager.persist_dirty);
+        assert!(!manager.persistence.state.lock().unwrap().dirty);
         let on_disk = std::fs::read_to_string(dir.path().join("CameraSources.json")).unwrap();
         assert!(on_disk.contains("Retry"));
 
         assert_eq!(manager.save(), PersistReport::Saved);
-        assert!(!manager.persist_dirty);
+        assert!(!manager.persistence.state.lock().unwrap().dirty);
 
         let mut updated = create_test_source("Retry Saved");
         updated.id = id;
         manager.update_camera(updated).unwrap();
         assert_eq!(manager.persist_report(), PersistReport::Saved);
-        assert!(!manager.persist_dirty);
+        assert!(!manager.persistence.state.lock().unwrap().dirty);
     }
 
     #[test]
@@ -1056,7 +1170,7 @@ mod tests {
         updated.id = id;
         assert!(manager.update_camera(updated).is_ok());
         assert_eq!(manager.get_camera(&id).unwrap().source_name, "Renamed");
-        assert!(manager.persist_dirty);
+        assert!(manager.persistence.state.lock().unwrap().dirty);
         assert_failed_read_only(&manager.persist_report());
         assert_eq!(
             std::fs::read_to_string(&manager.persist_path).unwrap(),
@@ -1066,7 +1180,7 @@ mod tests {
         assert!(manager
             .update_camera(create_test_source("Missing"))
             .is_err());
-        assert!(manager.persist_dirty);
+        assert!(manager.persistence.state.lock().unwrap().dirty);
         assert_failed_read_only(&manager.persist_report());
         assert_eq!(
             std::fs::read_to_string(&manager.persist_path).unwrap(),
@@ -1076,7 +1190,7 @@ mod tests {
         assert!(manager.remove_camera(&id).is_ok());
         assert_eq!(manager.camera_count(), 0);
         assert!(manager.get_active_camera_id().is_none());
-        assert!(manager.persist_dirty);
+        assert!(manager.persistence.state.lock().unwrap().dirty);
         assert_failed_read_only(&manager.persist_report());
         assert_eq!(
             std::fs::read_to_string(&manager.persist_path).unwrap(),
@@ -1091,7 +1205,7 @@ mod tests {
 
         manager.clear_save_writer();
         assert_eq!(manager.save(), PersistReport::Recovered);
-        assert!(!manager.persist_dirty);
+        assert!(!manager.persistence.state.lock().unwrap().dirty);
         let after = std::fs::read_to_string(&manager.persist_path).unwrap();
         assert!(!after.contains("Stable"));
         assert!(!after.contains("Renamed"));
@@ -1910,7 +2024,8 @@ mod tests {
                 .unwrap();
             manager
                 .record_uvc_image_prop(&id, "white_balance".into(), 4500, Some(true))
-                .unwrap();
+                .unwrap()
+                .save();
         }
 
         let manager = CameraManager::load(data_dir).unwrap();
@@ -1925,6 +2040,80 @@ mod tests {
         assert_eq!(stored["brightness"].auto, None);
         assert_eq!(stored["white_balance"].value, 4500);
         assert_eq!(stored["white_balance"].auto, Some(true));
+    }
+
+    #[test]
+    fn older_uvc_snapshot_does_not_overwrite_newer() {
+        let (mut manager, dir) = create_manager();
+        let a = create_test_source("A");
+        let b = create_test_source("B");
+        let (a_id, b_id) = (a.id, b.id);
+        manager.add_camera(a).unwrap();
+        manager.add_camera(b).unwrap();
+
+        let older = manager
+            .record_uvc_image_prop(&a_id, "brightness".into(), 10, None)
+            .unwrap();
+        let newer = manager
+            .record_uvc_image_prop(&a_id, "brightness".into(), 20, None)
+            .unwrap();
+        assert_eq!(newer.save(), PersistReport::Saved);
+        older.save();
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            loaded
+                .get_camera(&a_id)
+                .unwrap()
+                .uvc_image
+                .as_ref()
+                .unwrap()["brightness"]
+                .value,
+            20
+        );
+
+        let older = manager
+            .record_uvc_image_prop(&a_id, "brightness".into(), 30, None)
+            .unwrap();
+        let newer = manager
+            .record_uvc_image_prop(&b_id, "brightness".into(), 40, None)
+            .unwrap();
+        newer.save();
+        older.save();
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert!(loaded.get_camera(&b_id).unwrap().uvc_image.is_some());
+
+        let pending = manager
+            .record_uvc_image_prop(&a_id, "brightness".into(), 50, None)
+            .unwrap();
+        manager.remove_camera(&a_id).unwrap();
+        pending.save();
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert!(loaded.get_camera(&a_id).is_none());
+    }
+
+    #[test]
+    fn failed_newer_save_lets_older_pending_land() {
+        let (mut manager, dir) = create_manager();
+        let source = create_test_source("Recover");
+        let id = source.id;
+        manager.add_camera(source).unwrap();
+
+        let older = manager
+            .record_uvc_image_prop(&id, "brightness".into(), 10, None)
+            .unwrap();
+        manager.set_save_writer(|_, _| Err("read-only".into()));
+        let newer = manager
+            .record_uvc_image_prop(&id, "brightness".into(), 20, None)
+            .unwrap();
+        assert_failed_read_only(&newer.save());
+        assert!(manager.persistence.state.lock().unwrap().dirty);
+        assert_eq!(older.save(), PersistReport::Recovered);
+        assert!(!manager.persistence.state.lock().unwrap().dirty);
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            loaded.get_camera(&id).unwrap().uvc_image.as_ref().unwrap()["brightness"].value,
+            10
+        );
     }
 
     fn uvc_map(
