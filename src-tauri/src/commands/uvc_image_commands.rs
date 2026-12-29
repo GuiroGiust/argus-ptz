@@ -91,16 +91,34 @@ pub async fn set_uvc_image_prop(
 ) -> CmdResult<UvcImageProp> {
     let (name, index, target_camera_id) =
         resolve_uvc_identity(&state, camera_id, device_name, device_index)?;
+    let manager = std::sync::Arc::clone(&state.camera_manager);
     let updated = tokio::task::spawn_blocking(move || {
-        uvc_image::set_image_prop(&name, index, &prop_id, value, auto)
+        set_and_record_uvc_image_prop(&manager, target_camera_id, auto, || {
+            uvc_image::set_image_prop(&name, index, &prop_id, value, auto)
+        })
     })
     .await
     .map_err(|e| AppErrorDto::from(AppError::Internal(format!("join: {e}"))))?
     .map_err(AppErrorDto::from)?;
+    Ok(updated)
+}
+
+// Held across the device write and recording, so a restore cannot interleave.
+fn set_and_record_uvc_image_prop(
+    manager: &std::sync::RwLock<crate::services::CameraManager>,
+    target_camera_id: Option<Uuid>,
+    auto: Option<bool>,
+    set: impl FnOnce() -> Result<UvcImageProp, AppError>,
+) -> Result<UvcImageProp, AppError> {
+    let lock = target_camera_id.map(uvc_image::image_op_lock);
+    let _guard = lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
+    let updated = set()?;
 
     // Only a successful device set is remembered; a record failure never fails the set.
     if let Some(id) = target_camera_id {
-        match state.camera_manager.write() {
+        match manager.write() {
             Ok(mut mgr) => {
                 if let Err(e) = mgr.record_uvc_image_prop(
                     &id,
@@ -132,10 +150,16 @@ fn saved_props_to_apply(cam: &crate::models::CameraSource) -> Vec<(String, i32, 
         .collect()
 }
 
-async fn apply_saved_uvc_image_with<F>(state: &AppState, camera_id: Uuid, mut setter: F)
-where
-    F: FnMut(&str, u32, &str, i32, Option<bool>) -> Result<(), AppError> + Send + 'static,
-{
+type BatchRun = dyn FnOnce(
+        &str,
+        u32,
+        &[uvc_image::BatchProp],
+        &mut dyn FnMut(&uvc_image::BatchProp) -> uvc_image::BatchCheck,
+    ) -> Result<(), AppError>
+    + Send;
+
+async fn apply_saved_uvc_image_batch(state: &AppState, camera_id: Uuid, run: Box<BatchRun>) {
+    let restore_epoch = uvc_image::begin_restore(camera_id);
     let (props, generation, disconnect_epoch) = {
         let mgr = match state.camera_manager.read() {
             Ok(mgr) => mgr,
@@ -148,15 +172,20 @@ where
                 return;
             }
         };
-        if matches!(
-            mgr.camera_status(&camera_id),
-            None | Some(CameraConnectionStatus::Disconnected)
-        ) {
-            return;
-        }
         let Some(cam) = mgr.get_camera(&camera_id) else {
             return;
         };
+        if matches!(
+            mgr.camera_status(&camera_id),
+            None | Some(
+                CameraConnectionStatus::Disconnected
+                    | CameraConnectionStatus::Error
+                    | CameraConnectionStatus::Connecting
+            )
+        ) {
+            tracing::debug!(camera_id = %camera_id, "uvc image apply: skipped; camera not connected");
+            return;
+        }
         (
             saved_props_to_apply(cam),
             mgr.uvc_image_generation(&camera_id),
@@ -181,48 +210,57 @@ where
 
     let manager = std::sync::Arc::clone(&state.camera_manager);
     let join = tokio::task::spawn_blocking(move || {
-        for (prop_id, value, auto) in props {
-            let should_write = {
-                let mgr = match manager.read() {
-                    Ok(mgr) => mgr,
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            camera_id = %camera_id,
-                            "uvc image apply: camera_manager lock poisoned"
-                        );
-                        break;
-                    }
-                };
-                if mgr.get_camera(&camera_id).is_none()
-                    || matches!(
-                        mgr.camera_status(&camera_id),
-                        None | Some(CameraConnectionStatus::Disconnected)
-                    )
-                    || mgr.user_disconnect_epoch(&camera_id) != disconnect_epoch
-                {
-                    break;
-                }
-                if mgr.uvc_image_generation(&camera_id) == generation {
-                    true
-                } else {
-                    mgr.get_camera(&camera_id)
-                        .and_then(|cam| cam.uvc_image.as_ref())
-                        .and_then(|saved| saved.get(&prop_id))
-                        .is_some_and(|setting| setting.value == value && setting.auto == auto)
+        let lock = uvc_image::image_op_lock(camera_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut check = |prop: &uvc_image::BatchProp| {
+            let (prop_id, value, auto) = prop;
+            let mgr = match manager.read() {
+                Ok(mgr) => mgr,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        camera_id = %camera_id,
+                        "uvc image apply: camera_manager lock poisoned"
+                    );
+                    return uvc_image::BatchCheck::Stop;
                 }
             };
-            if !should_write {
-                continue;
+            let Some(cam) = mgr.get_camera(&camera_id) else {
+                tracing::debug!(camera_id = %camera_id, %prop_id, "uvc image apply: stopped; camera removed");
+                return uvc_image::BatchCheck::Stop;
+            };
+            if matches!(
+                mgr.camera_status(&camera_id),
+                None | Some(
+                    CameraConnectionStatus::Disconnected
+                        | CameraConnectionStatus::Error
+                        | CameraConnectionStatus::Connecting
+                )
+            ) || mgr.user_disconnect_epoch(&camera_id) != disconnect_epoch
+                || uvc_image::restore_epoch(camera_id) != restore_epoch
+            {
+                tracing::debug!(camera_id = %camera_id, %prop_id, "uvc image apply: stopped; camera disconnected or reconnected");
+                return uvc_image::BatchCheck::Stop;
             }
-            if let Err(e) = setter(&name, index, &prop_id, value, auto) {
-                tracing::warn!(
-                    error = %e,
-                    camera_id = %camera_id,
-                    prop_id = %prop_id,
-                    "uvc image apply: failed to set saved prop"
-                );
+            if mgr.uvc_image_generation(&camera_id) == generation
+                || cam
+                    .uvc_image
+                    .as_ref()
+                    .and_then(|saved| saved.get(prop_id))
+                    .is_some_and(|setting| setting.value == *value && setting.auto == *auto)
+            {
+                uvc_image::BatchCheck::Write
+            } else {
+                tracing::debug!(camera_id = %camera_id, %prop_id, "uvc image apply: skipped; saved prop changed");
+                uvc_image::BatchCheck::Skip
             }
+        };
+        if let Err(e) = run(&name, index, &props, &mut check) {
+            tracing::warn!(
+                error = %e,
+                camera_id = %camera_id,
+                "uvc image apply: failed to restore saved props"
+            );
         }
     })
     .await;
@@ -236,11 +274,63 @@ where
     }
 }
 
-pub(crate) async fn apply_saved_uvc_image(state: &AppState, camera_id: Uuid) {
-    apply_saved_uvc_image_with(state, camera_id, |name, index, prop_id, value, auto| {
-        uvc_image::set_image_prop(name, index, prop_id, value, auto).map(|_| ())
-    })
+#[cfg(test)]
+async fn apply_saved_uvc_image_with<F>(state: &AppState, camera_id: Uuid, setter: F)
+where
+    F: FnMut(&str, u32, &str, i32, Option<bool>) -> Result<(), AppError> + Send + 'static,
+{
+    apply_saved_uvc_image_batch(
+        state,
+        camera_id,
+        Box::new(move |name, index, props, check| {
+            struct TestDevice<F> {
+                name: String,
+                index: u32,
+                setter: F,
+            }
+            impl<F> uvc_image::BatchDevice for TestDevice<F>
+            where
+                F: FnMut(&str, u32, &str, i32, Option<bool>) -> Result<(), AppError>,
+            {
+                fn set(
+                    &mut self,
+                    prop_id: &str,
+                    value: i32,
+                    auto: Option<bool>,
+                ) -> Result<UvcImageProp, AppError> {
+                    (self.setter)(&self.name, self.index, prop_id, value, auto)?;
+                    Ok(UvcImageProp {
+                        id: prop_id.to_string(),
+                        label: String::new(),
+                        min: 0,
+                        max: 0,
+                        step: 1,
+                        default: 0,
+                        value,
+                        supports_auto: false,
+                        auto: auto.unwrap_or(false),
+                        source: String::new(),
+                    })
+                }
+            }
+            let mut setter = Some(setter);
+            uvc_image::set_image_props_with(name, index, props, check, || {
+                setter
+                    .take()
+                    .map(|setter| TestDevice {
+                        name: name.to_string(),
+                        index,
+                        setter,
+                    })
+                    .ok_or_else(|| AppError::Internal("test device already opened".into()))
+            })
+        }),
+    )
     .await;
+}
+
+pub(crate) async fn apply_saved_uvc_image(state: &AppState, camera_id: Uuid) {
+    apply_saved_uvc_image_batch(state, camera_id, Box::new(uvc_image::set_image_props)).await;
 }
 
 #[cfg(test)]
@@ -843,6 +933,176 @@ mod tests {
                 ("contrast".to_string(), 20, Some(true)),
                 ("saturation".to_string(), 30, Some(false)),
             ]
+        );
+    }
+    fn batch_test_prop(id: &str, value: i32, auto: bool) -> UvcImageProp {
+        UvcImageProp {
+            id: id.into(),
+            label: String::new(),
+            min: 0,
+            max: 100,
+            step: 1,
+            default: 0,
+            value,
+            supports_auto: true,
+            auto,
+            source: String::new(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_and_user_set_serialize() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let (state, _tmp) = loaded_state();
+        let state = Arc::new(state);
+        let id = add_camera(&state, "UvcCam", 6, "CtrlCam", "SrcCam");
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "brightness".into(), 10, None)
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "contrast".into(), 20, None)
+                .unwrap();
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let restore_state = Arc::clone(&state);
+        let restore_events = Arc::clone(&events);
+        let restore = tokio::spawn(async move {
+            apply_saved_uvc_image_with(&restore_state, id, move |_, _, prop, _, _| {
+                restore_events
+                    .lock()
+                    .unwrap()
+                    .push(format!("restore {prop}"));
+                if prop == "brightness" {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(())
+            })
+            .await;
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let user_manager = Arc::clone(&state.camera_manager);
+        let user_events = Arc::clone(&events);
+        let user = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            set_and_record_uvc_image_prop(&user_manager, Some(id), Some(false), || {
+                user_events.lock().unwrap().push("user contrast".into());
+                Ok(batch_test_prop("contrast", 99, false))
+            })
+            .unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let manager_free = state.camera_manager.try_write().is_ok();
+        let before_release = events.lock().unwrap().clone();
+        release_tx.send(()).unwrap();
+        restore.await.unwrap();
+        user.await.unwrap();
+
+        assert!(
+            manager_free,
+            "restore must not hold the manager lock during a write"
+        );
+        assert_eq!(before_release, ["restore brightness"]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["restore brightness", "restore contrast", "user contrast"]
+        );
+        let mgr = state.camera_manager.read().unwrap();
+        assert_eq!(
+            mgr.get_camera(&id)
+                .unwrap()
+                .uvc_image
+                .as_ref()
+                .unwrap()
+                .get("contrast")
+                .unwrap()
+                .value,
+            99
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_stops_on_reconnect_epoch() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let (state, _tmp) = loaded_state();
+        let state = Arc::new(state);
+        let id = add_camera(&state, "UvcCam", 7, "CtrlCam", "SrcCam");
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "brightness".into(), 10, None)
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "contrast".into(), 20, None)
+                .unwrap();
+        }
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_cl = Arc::clone(&calls);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let old_state = Arc::clone(&state);
+        let old = tokio::spawn(async move {
+            apply_saved_uvc_image_with(&old_state, id, move |_, _, prop, _, _| {
+                calls_cl.lock().unwrap().push(format!("old {prop}"));
+                if prop == "brightness" {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(())
+            })
+            .await;
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.update_camera_status(&id, CameraConnectionStatus::Error);
+            mgr.update_camera_status(&id, CameraConnectionStatus::Connected);
+        }
+        let before = crate::transports::uvc_image::restore_epoch(id);
+        let new_state = Arc::clone(&state);
+        let new_calls = Arc::clone(&calls);
+        let new = tokio::spawn(async move {
+            apply_saved_uvc_image_with(&new_state, id, move |_, _, prop, _, _| {
+                new_calls.lock().unwrap().push(format!("new {prop}"));
+                Ok(())
+            })
+            .await;
+        });
+        tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while crate::transports::uvc_image::restore_epoch(id) == before {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .await
+        .unwrap();
+
+        release_tx.send(()).unwrap();
+        old.await.unwrap();
+        new.await.unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["old brightness", "new brightness", "new contrast"]
         );
     }
 }

@@ -1,11 +1,28 @@
 //! UVC image pipeline controls — `IAMVideoProcAmp` + camera exposure (EPIC-007).
 //! Windows DirectShow; dual-open via `uvc_device_gate`.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::models::AppError;
 
 pub type ImageResult<T> = Result<T, AppError>;
+
+pub(crate) type BatchProp = (String, i32, Option<bool>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchCheck {
+    Write,
+    Skip,
+    Stop,
+}
+
+pub(crate) trait BatchDevice {
+    fn set(&mut self, prop_id: &str, value: i32, auto: Option<bool>) -> ImageResult<UvcImageProp>;
+}
 
 /// One discoverable / settable image property.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +72,118 @@ pub fn set_image_prop(
         || backend::set_prop(device_name, device_index, &id, value, auto),
         || backend::set_prop(device_name, device_index, &id, value, auto),
     )
+}
+
+struct BatchShared<'a, O> {
+    check: &'a mut dyn FnMut(&BatchProp) -> BatchCheck,
+    open: O,
+}
+
+fn run_batch<D, O>(
+    props: &[BatchProp],
+    shared: &std::cell::RefCell<BatchShared<'_, O>>,
+) -> ImageResult<()>
+where
+    D: BatchDevice,
+    O: FnMut() -> ImageResult<D>,
+{
+    let mut shared = shared.borrow_mut();
+    let Some(first) = props.first() else {
+        return Ok(());
+    };
+    if (shared.check)(first) == BatchCheck::Stop {
+        return Ok(());
+    }
+    let mut device = (shared.open)()?;
+    for prop in props {
+        match (shared.check)(prop) {
+            BatchCheck::Write => {
+                if let Err(e) = device.set(&prop.0, prop.1, prop.2) {
+                    tracing::warn!(
+                        error = %e,
+                        prop_id = %prop.0,
+                        "UVC image prop set failed"
+                    );
+                }
+            }
+            BatchCheck::Skip => {}
+            BatchCheck::Stop => break,
+        }
+    }
+    drop(device);
+    Ok(())
+}
+
+pub(crate) fn set_image_props_with<D, O>(
+    device_name: &str,
+    device_index: u32,
+    props: &[BatchProp],
+    check: &mut dyn FnMut(&BatchProp) -> BatchCheck,
+    open: O,
+) -> ImageResult<()>
+where
+    D: BatchDevice,
+    O: FnMut() -> ImageResult<D>,
+{
+    if props.is_empty() {
+        return Ok(());
+    }
+    let shared = std::cell::RefCell::new(BatchShared { check, open });
+    crate::video::uvc_device_gate::with_control_access(
+        device_name,
+        device_index,
+        || run_batch::<D, O>(props, &shared),
+        || run_batch::<D, O>(props, &shared),
+    )
+}
+
+pub(crate) fn set_image_props(
+    device_name: &str,
+    device_index: u32,
+    props: &[BatchProp],
+    check: &mut dyn FnMut(&BatchProp) -> BatchCheck,
+) -> ImageResult<()> {
+    set_image_props_with(device_name, device_index, props, check, || {
+        backend::open_batch_device(device_name, device_index)
+    })
+}
+
+fn image_op_locks() -> &'static Mutex<HashMap<Uuid, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<Uuid, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Per-camera lock serializing UVC image operations.
+///
+/// Lock order: image-op lock -> device gate -> short camera-manager access.
+/// Never hold the camera-manager lock while waiting for the image-op lock.
+pub(crate) fn image_op_lock(camera_id: Uuid) -> Arc<Mutex<()>> {
+    let mut map = image_op_locks().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(camera_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn restore_epochs() -> &'static Mutex<HashMap<Uuid, u64>> {
+    static EPOCHS: OnceLock<Mutex<HashMap<Uuid, u64>>> = OnceLock::new();
+    EPOCHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register a new restore for a camera and return its epoch.
+pub(crate) fn begin_restore(camera_id: Uuid) -> u64 {
+    let mut epochs = restore_epochs().lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = epochs.entry(camera_id).or_insert(0);
+    *epoch = epoch.wrapping_add(1);
+    *epoch
+}
+
+pub(crate) fn restore_epoch(camera_id: Uuid) -> u64 {
+    restore_epochs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&camera_id)
+        .copied()
+        .unwrap_or(0)
 }
 
 // ── Platform backends ────────────────────────────────────────────────────────
@@ -347,16 +476,13 @@ mod backend {
         })
     }
 
-    pub fn set_prop(
-        device_name: &str,
-        device_index: u32,
+    fn set_prop_on_filter(
+        filter: &IBaseFilter,
+        friendly: &str,
         prop_id: &str,
         value: i32,
         auto: Option<bool>,
     ) -> ImageResult<UvcImageProp> {
-        let _com = ComGuard::init()?;
-        let (filter, friendly) = open_filter(device_name, device_index)?;
-
         let procamp_map: &[(&str, i32, &str)] = &[
             ("brightness", PA_BRIGHTNESS, "Brightness"),
             ("contrast", PA_CONTRAST, "Contrast"),
@@ -428,6 +554,48 @@ mod backend {
             "Unknown image property id: {prop_id}"
         )))
     }
+
+    pub fn set_prop(
+        device_name: &str,
+        device_index: u32,
+        prop_id: &str,
+        value: i32,
+        auto: Option<bool>,
+    ) -> ImageResult<UvcImageProp> {
+        let _com = ComGuard::init()?;
+        let (filter, friendly) = open_filter(device_name, device_index)?;
+        set_prop_on_filter(&filter, &friendly, prop_id, value, auto)
+    }
+
+    pub(super) struct BatchFilter {
+        filter: IBaseFilter,
+        friendly: String,
+        _com: ComGuard,
+    }
+
+    impl BatchDevice for BatchFilter {
+        fn set(
+            &mut self,
+            prop_id: &str,
+            value: i32,
+            auto: Option<bool>,
+        ) -> ImageResult<UvcImageProp> {
+            set_prop_on_filter(&self.filter, &self.friendly, prop_id, value, auto)
+        }
+    }
+
+    pub(super) fn open_batch_device(
+        device_name: &str,
+        device_index: u32,
+    ) -> ImageResult<BatchFilter> {
+        let com = ComGuard::init()?;
+        let (filter, friendly) = open_filter(device_name, device_index)?;
+        Ok(BatchFilter {
+            filter,
+            friendly,
+            _com: com,
+        })
+    }
 }
 
 #[cfg(not(windows))]
@@ -447,6 +615,30 @@ mod backend {
         _value: i32,
         _auto: Option<bool>,
     ) -> ImageResult<UvcImageProp> {
+        Err(AppError::Internal(
+            "UVC image controls are only supported on Windows".into(),
+        ))
+    }
+
+    pub(super) struct BatchUnsupported;
+
+    impl BatchDevice for BatchUnsupported {
+        fn set(
+            &mut self,
+            _prop_id: &str,
+            _value: i32,
+            _auto: Option<bool>,
+        ) -> ImageResult<UvcImageProp> {
+            Err(AppError::Internal(
+                "UVC image controls are only supported on Windows".into(),
+            ))
+        }
+    }
+
+    pub(super) fn open_batch_device(
+        _device_name: &str,
+        _device_index: u32,
+    ) -> ImageResult<BatchUnsupported> {
         Err(AppError::Internal(
             "UVC image controls are only supported on Windows".into(),
         ))
@@ -476,4 +668,86 @@ mod tests {
         assert_eq!(back.id, "brightness");
         assert_eq!(back.max, 255);
     }
+    #[test]
+    fn batch_apply_yields_at_most_once_for_n_props() {
+        use std::cell::{Cell, RefCell};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct Device<'a>(&'a RefCell<Vec<String>>);
+        impl BatchDevice for Device<'_> {
+            fn set(
+                &mut self,
+                prop_id: &str,
+                value: i32,
+                auto: Option<bool>,
+            ) -> ImageResult<UvcImageProp> {
+                self.0.borrow_mut().push(prop_id.to_string());
+                if prop_id == "contrast" {
+                    return Err(AppError::Internal("unsupported property".into()));
+                }
+                Ok(UvcImageProp {
+                    id: prop_id.to_string(),
+                    label: String::new(),
+                    min: 0,
+                    max: 100,
+                    step: 1,
+                    default: 0,
+                    value,
+                    supports_auto: false,
+                    auto: auto.unwrap_or(false),
+                    source: String::new(),
+                })
+            }
+        }
+
+        let name = "uvc-image-batch-test";
+        let index = 61;
+        let gate = crate::video::uvc_device_gate::gate_for(name, index);
+        gate.set_video_holding(true);
+        let yields = Arc::new(AtomicUsize::new(0));
+        let helper_gate = Arc::clone(&gate);
+        let helper_yields = Arc::clone(&yields);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let helper_done = Arc::clone(&done);
+        let helper = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !helper_done.load(Ordering::SeqCst) {
+                if helper_gate.should_yield() && helper_gate.video_holding() {
+                    helper_yields.fetch_add(1, Ordering::SeqCst);
+                    helper_gate.set_video_holding(false);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        let written = RefCell::new(Vec::new());
+        let opens = Cell::new(0);
+        let props: Vec<BatchProp> = ["brightness", "contrast", "saturation", "sharpness"]
+            .into_iter()
+            .map(|id| (id.to_string(), 10, Some(false)))
+            .collect();
+        let result = set_image_props_with(name, index, &props, &mut |_| BatchCheck::Write, || {
+            if gate.video_holding() {
+                Err(AppError::Internal("device busy 0x80070020".into()))
+            } else {
+                opens.set(opens.get() + 1);
+                Ok(Device(&written))
+            }
+        });
+        done.store(true, Ordering::SeqCst);
+        helper.join().unwrap();
+        gate.set_video_holding(false);
+
+        result.unwrap();
+        assert_eq!(yields.load(Ordering::SeqCst), 1);
+        assert_eq!(opens.get(), 1);
+        assert_eq!(
+            *written.borrow(),
+            ["brightness", "contrast", "saturation", "sharpness"]
+        );
+        assert!(!gate.should_yield());
+    }
+
 }
