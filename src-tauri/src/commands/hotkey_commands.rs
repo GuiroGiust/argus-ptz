@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, Manager};
 
-use crate::models::hotkeys::{hotkey_file_lock, load_hotkey_bindings_locked};
+use crate::models::hotkeys::{
+    hotkey_file_lock, load_hotkey_bindings_locked, load_hotkey_bindings_snapshot,
+};
 use crate::models::{
-    default_hotkey_bindings, find_chord_conflict, load_hotkey_bindings, save_hotkey_bindings,
+    default_hotkey_bindings, find_chord_conflict, save_hotkey_bindings,
     AppError, AppErrorDto, HotkeyBindingsFile, HotkeyChord, SetHotkeyResult,
 };
 
@@ -32,7 +34,7 @@ async fn run_hotkey_update<T: Send + 'static>(
 #[tauri::command]
 pub async fn get_hotkey_bindings(app: AppHandle) -> CmdResult<HashMap<String, HotkeyChord>> {
     let dir = app_data_dir(&app)?;
-    let file = load_hotkey_bindings(&dir).map_err(AppError::Internal)?;
+    let file = load_hotkey_bindings_snapshot(&dir).map_err(AppError::Internal)?;
     Ok(file.bindings)
 }
 
@@ -151,7 +153,7 @@ mod tests {
                 drop(lock);
                 barrier.wait();
                 barrier.wait();
-                let saved = load_hotkey_bindings(path).unwrap();
+                let saved = load_hotkey_bindings_snapshot(path).unwrap();
                 if (saved.bindings.contains_key("Pan Left")
                     || saved.bindings.contains_key("Pan Right"))
                     && lost.is_none()
