@@ -278,6 +278,36 @@ struct OpenTiming {
     attempts: u32,
 }
 
+/// Walk open candidates until one succeeds. Stops before the next candidate when
+/// start is cancelled. Returns attempts and the last error on failure.
+fn walk_open_candidates<T>(
+    candidates: impl IntoIterator<Item = (u32, u32)>,
+    running: &AtomicBool,
+    mut try_one: impl FnMut(u32, u32) -> Result<T, String>,
+) -> Result<(T, u32, u32, u32), (u32, String)> {
+    let mut attempts = 0u32;
+    let mut last_err = String::new();
+    for (w, h) in candidates {
+        if start_cancelled(running) {
+            if last_err.is_empty() {
+                last_err = "start cancelled".into();
+            }
+            return Err((attempts, last_err));
+        }
+        attempts += 1;
+        match try_one(w, h) {
+            Ok(v) => return Ok((v, w, h, attempts)),
+            Err(e) => {
+                last_err = e;
+                if is_hardware_mft_exhausted(&last_err) {
+                    break;
+                }
+            }
+        }
+    }
+    Err((attempts, last_err))
+}
+
 /// Try to open the device at Closest to each candidate size until one works.
 fn open_camera_resilient_timed(
     mode_key: &str,
@@ -285,13 +315,13 @@ fn open_camera_resilient_timed(
     prefer_w: u32,
     prefer_h: u32,
     fps: u32,
+    running: &AtomicBool,
 ) -> Result<(Camera, u32, u32, OpenTiming), AppError> {
     let candidates =
         open_candidates_cached(prefer_w, prefer_h, cached_open_mode(mode_key, prefer_w, prefer_h));
     let mut timing = OpenTiming::default();
 
-    let mut last_err = String::new();
-    for (w, h) in candidates {
+    match walk_open_candidates(candidates, running, |w, h| {
         timing.attempts += 1;
         let camera_format = CameraFormat::new(Resolution::new(w, h), FrameFormat::MJPEG, fps);
         let requested = RequestedFormat::with_formats(
@@ -310,31 +340,29 @@ fn open_camera_resilient_timed(
                         // for now store requested snap as baseline.
                         tracing::info!("UVC open ok device={device_index} requested={w}x{h}@{fps}");
                         remember_open_mode(mode_key, prefer_w, prefer_h, (w, h));
-                        return Ok((cam, w, h, timing));
+                        Ok(cam)
                     }
                     Err(e) => {
                         timing.type_ms += t_type.elapsed().as_millis() as u64;
-                        last_err = format!("open_stream {w}x{h}: {e}");
+                        let last_err = format!("open_stream {w}x{h}: {e}");
                         tracing::debug!("UVC open_stream failed {w}x{h}: {e}");
-                        if is_hardware_mft_exhausted(&last_err) {
-                            break;
-                        }
+                        Err(last_err)
                     }
                 }
             }
             Err(e) => {
                 timing.source_ms += t_source.elapsed().as_millis() as u64;
-                last_err = format!("Camera::new {w}x{h}: {e}");
+                let last_err = format!("Camera::new {w}x{h}: {e}");
                 tracing::debug!("UVC Camera::new failed {w}x{h}: {e}");
-                if is_hardware_mft_exhausted(&last_err) {
-                    break;
-                }
+                Err(last_err)
             }
         }
+    }) {
+        Ok((cam, w, h, _)) => Ok((cam, w, h, timing)),
+        Err((_, last_err)) => Err(AppError::VideoError(format!(
+            "Failed to open camera index {device_index}: {last_err}"
+        ))),
     }
-    Err(AppError::VideoError(format!(
-        "Failed to open camera index {device_index}: {last_err}"
-    )))
 }
 
 fn open_camera_resilient(
@@ -343,8 +371,10 @@ fn open_camera_resilient(
     prefer_w: u32,
     prefer_h: u32,
     fps: u32,
+    running: &AtomicBool,
 ) -> Result<(Camera, u32, u32), AppError> {
-    open_camera_resilient_timed(mode_key, device_index, prefer_w, prefer_h, fps).map(|(c, w, h, _)| (c, w, h))
+    open_camera_resilient_timed(mode_key, device_index, prefer_w, prefer_h, fps, running)
+        .map(|(c, w, h, _)| (c, w, h))
 }
 
 /// Per-device capture-thread session: `claimed` while a capture thread for the
@@ -421,6 +451,28 @@ fn claim_device_session(key: &str) -> Result<DeviceSessionGuard, AppError> {
 /// True when start was cancelled (timed out, stopped or dropped) meanwhile.
 fn start_cancelled(running: &AtomicBool) -> bool {
     !running.load(Ordering::Acquire)
+}
+
+const SLEEP_SLICE: Duration = Duration::from_millis(10);
+
+/// Sleep `total` in ~10 ms slices. Returns early when `running` is cleared or
+/// `should_yield()` is true. `true` means the full duration elapsed.
+fn sleep_interruptible(
+    total: Duration,
+    running: &AtomicBool,
+    mut should_yield: impl FnMut() -> bool,
+) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        if start_cancelled(running) || should_yield() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        thread::sleep((deadline - now).min(SLEEP_SLICE));
+    }
 }
 
 /// Track a handle whose source is gone; joined by a later claim once finished.
@@ -579,7 +631,13 @@ impl VideoSource for UvcVideoSource {
                     tracing::info!(
                         "[{thread_name}] waiting for the other camera to reopen at {MULTI_CAM_FPS} fps"
                     );
-                    thread::sleep(PEER_DOWNSHIFT_WAIT);
+                    sleep_interruptible(PEER_DOWNSHIFT_WAIT, &running, || false);
+                    if start_cancelled(&running) {
+                        let _ = tx.send(Err(AppError::VideoError(
+                            "UVC start cancelled".into(),
+                        )));
+                        return;
+                    }
                 }
 
                 // Open once at a standard mode. Do NOT re-open on every ResizeObserver
@@ -588,7 +646,14 @@ impl VideoSource for UvcVideoSource {
                 // May temporarily release for UVC PTZ control (dual-open gate).
                 let open_fps = plan.fps;
                 let (cam0, open_w, open_h, mut opened_fps, open_timing) =
-                    match open_camera_resilient_timed(&mode_key, device_index, width, height, open_fps) {
+                    match open_camera_resilient_timed(
+                        &mode_key,
+                        device_index,
+                        width,
+                        height,
+                        open_fps,
+                        &running,
+                    ) {
                         Ok((cam, w, h, timing)) => (cam, w, h, open_fps, timing),
                         Err(e) if is_hardware_mft_exhausted(&e.to_string()) => {
                             UVC_FPS_CAP.store(MULTI_CAM_FPS, Ordering::SeqCst);
@@ -596,13 +661,20 @@ impl VideoSource for UvcVideoSource {
                             tracing::warn!(
                                 "[{thread_name}] open hit 0xC00D3704 at {open_fps} fps ({e}); retrying at {retry_fps} fps"
                             );
-                            thread::sleep(PEER_DOWNSHIFT_WAIT);
+                            sleep_interruptible(PEER_DOWNSHIFT_WAIT, &running, || false);
+                            if start_cancelled(&running) {
+                                let _ = tx.send(Err(AppError::VideoError(
+                                    "UVC start cancelled".into(),
+                                )));
+                                return;
+                            }
                             match open_camera_resilient_timed(
                                 &mode_key,
                                 device_index,
                                 width,
                                 height,
                                 retry_fps,
+                                &running,
                             ) {
                                 Ok((cam, w, h, timing)) => (cam, w, h, retry_fps, timing),
                                 Err(e2) => {
@@ -658,7 +730,14 @@ impl VideoSource for UvcVideoSource {
                         camera = None;
                         device_gate.set_video_holding(false);
                         set_slot_fps(&mut slot, 0);
-                        match open_camera_resilient(&mode_key, device_index, width, height, cap) {
+                        match open_camera_resilient(
+                            &mode_key,
+                            device_index,
+                            width,
+                            height,
+                            cap,
+                            &running,
+                        ) {
                             Ok((c, ow, oh)) => {
                                 camera = Some(c);
                                 opened_fps = cap;
@@ -703,7 +782,14 @@ impl VideoSource for UvcVideoSource {
                             break;
                         }
                         let resume_fps = capped_fps(fps);
-                        match open_camera_resilient(&mode_key, device_index, width, height, resume_fps) {
+                        match open_camera_resilient(
+                            &mode_key,
+                            device_index,
+                            width,
+                            height,
+                            resume_fps,
+                            &running,
+                        ) {
                             Ok((c, _, _)) => {
                                 camera = Some(c);
                                 opened_fps = resume_fps;
@@ -727,6 +813,7 @@ impl VideoSource for UvcVideoSource {
                                         width,
                                         height,
                                         resume_fps,
+                                        &running,
                                     ) {
                                         camera = Some(c);
                                         opened_fps = resume_fps;
@@ -827,7 +914,10 @@ impl VideoSource for UvcVideoSource {
                                     drop(camera.take());
                                     device_gate.set_video_holding(false);
                                     set_slot_fps(&mut slot, 0);
-                                    thread::sleep(PEER_DOWNSHIFT_WAIT);
+                                    sleep_interruptible(PEER_DOWNSHIFT_WAIT, &running, || false);
+                                    if start_cancelled(&running) {
+                                        break;
+                                    }
                                     let retry_fps = capped_fps(opened_fps.min(MULTI_CAM_FPS));
                                     match open_camera_resilient(
                                         &mode_key,
@@ -835,6 +925,7 @@ impl VideoSource for UvcVideoSource {
                                         width,
                                         height,
                                         retry_fps,
+                                        &running,
                                     ) {
                                         Ok((c, _, _)) => {
                                             camera = Some(c);
@@ -1296,5 +1387,23 @@ mod tests {
         });
         drop(claim_device_session(key).expect("claim reaps"));
         assert_eq!(session_handle_count(key), 0);
+    }
+
+    #[test]
+    fn cancelled_start_stops_trying_further_candidates() {
+        let running = AtomicBool::new(true);
+        let mut tried = Vec::new();
+        let result = walk_open_candidates(
+            [(1280, 720), (1920, 1080), (640, 480), (640, 360), (320, 240)],
+            &running,
+            |w, h| {
+                tried.push((w, h));
+                running.store(false, Ordering::SeqCst);
+                Err::<(), _>(format!("fail {w}x{h}"))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(tried, vec![(1280, 720)], "cancelled start must not try later modes");
+        assert_eq!(result.unwrap_err().0, 1);
     }
 }
