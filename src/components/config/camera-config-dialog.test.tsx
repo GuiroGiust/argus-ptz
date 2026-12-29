@@ -42,17 +42,20 @@ const cameraBag = vi.hoisted(() => {
         return null;
       }
     }),
-    updateCamera: vi.fn(async (source: CameraSource) => {
+    updateCamera: vi.fn(async (source: CameraSource): Promise<boolean> => {
+      state.error = null;
+      notify();
       try {
         await tauri.updateCamera(source);
         state.cameras = state.cameras.map((camera) =>
           camera.id === source.id ? source : camera,
         );
-        state.error = null;
         notify();
+        return true;
       } catch (err) {
         state.error = tauri.getErrorMessage(err);
         notify();
+        return false;
       }
     }),
     removeCamera: vi.fn(async (id: string): Promise<boolean> => {
@@ -941,6 +944,60 @@ describe("CameraConfigPanel", () => {
     expect(screen.queryByText("delete failed late")).toBeNull();
     expect(cameraSelect().value).toBe(camB.id);
     expect((screen.getByPlaceholderText("My Camera") as HTMLInputElement).value).toBe("Cam B");
+  });
+
+  it("a late successful update does not clear an unrelated store error", async () => {
+    const camA = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    const camB = makeCamera({ id: "cam-b", source_name: "Cam B" });
+    cameraBag.state.cameras = [camA, camB];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: camA.id } });
+    let resolveSave: () => void = () => {};
+    tauri.updateCamera.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    fireEvent.change(cameraSelect(), { target: { value: camB.id } });
+
+    await act(async () => {
+      cameraBag.state.error = "connect failed";
+      cameraBag.notify();
+      resolveSave();
+    });
+    await flush();
+
+    expect(screen.getByText("connect failed")).toBeTruthy();
+    expect(cameraSelect().value).toBe(camB.id);
+  });
+
+  it("a late failed update still clears its own error", async () => {
+    const camA = makeCamera({ id: "cam-a", source_name: "Cam A" });
+    const camB = makeCamera({ id: "cam-b", source_name: "Cam B" });
+    cameraBag.state.cameras = [camA, camB];
+    await renderPanel();
+
+    fireEvent.change(cameraSelect(), { target: { value: camA.id } });
+    let rejectSave: (err: Error) => void = () => {};
+    tauri.updateCamera.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    fireEvent.change(cameraSelect(), { target: { value: camB.id } });
+
+    await act(async () => {
+      rejectSave(new Error("save failed late"));
+    });
+    await flush();
+
+    expect(screen.queryByText("save failed late")).toBeNull();
+    expect(cameraSelect().value).toBe(camB.id);
   });
 
   it("a save failure on the same camera still shows", async () => {

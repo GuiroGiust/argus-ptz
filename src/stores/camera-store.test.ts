@@ -479,6 +479,21 @@ describe("camera store", () => {
     expect(useCameraStore.getState().error).not.toBe("[object Object]");
   });
 
+  it("updateCamera resolves true on success and false on failure", async () => {
+    const { live, snapshot } = dialogSaveScene();
+    useCameraStore.setState({ cameras: [live], activeCameraId: "cam-1" });
+    h.invoke.mockResolvedValue(undefined);
+
+    const ok = await useCameraStore.getState().updateCamera(snapshot);
+    expect(ok).toBe(true);
+
+    h.invoke.mockRejectedValue(dto);
+    const next = camera({ id: "cam-1", source_name: "Renamed again" });
+    const failed = await useCameraStore.getState().updateCamera(next);
+    expect(failed).toBe(false);
+    expect(useCameraStore.getState().error).toBe(dto.message);
+  });
+
   it("removeCamera returns false and keeps the camera when remove_camera rejects", async () => {
     useCameraStore.setState({
       cameras: [camera({ id: "cam-1" })],
