@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn((command: string) => {
@@ -326,12 +326,49 @@ function pressedListenCalls(): unknown[][] {
   return vi.mocked(listen).mock.calls.filter((call) => call[0] === EVENTS.CONTROLLER_BUTTON_PRESSED);
 }
 
+// Role queries over the whole mapping table cost ~1 s per pass. Find a cheap
+// candidate, then run the role query only inside its small parent so the
+// role, accessible-name and hidden checks still apply.
+function controllerSelect(): HTMLSelectElement {
+  return screen.getAllByRole("combobox")[0] as HTMLSelectElement;
+}
+
+function optionCount(label: string): number {
+  const parents = new Set<HTMLElement>();
+  for (const option of document.querySelectorAll("option")) {
+    if (option.textContent === label && option.parentElement) parents.add(option.parentElement);
+  }
+  let count = 0;
+  for (const parent of parents) {
+    count += within(parent).queryAllByRole("option", { name: label }).length;
+  }
+  return count;
+}
+
+function roleButtonNear(candidate: Element | null | undefined, name: string): HTMLElement {
+  const parent = candidate?.parentElement;
+  if (!parent) throw new Error(`no button candidate for ${name}`);
+  return within(parent).getByRole("button", { name });
+}
+
+function buttonByText(text: string): HTMLElement {
+  return roleButtonNear(screen.getByText(text).closest("button"), text);
+}
+
+function recordButton(): HTMLElement {
+  return roleButtonNear(screen.getAllByText("Record", { selector: "button" })[0], "Record");
+}
+
+function closeDialogButton(): HTMLElement {
+  return roleButtonNear(document.querySelector('button[aria-label="Close dialog"]'), "Close dialog");
+}
+
 describe("ControllerRemapDialog record listener", () => {
   it("does not re-subscribe the record listener when the mapping table changes", async () => {
     useUiStore.getState().openRemapDialog();
     render(<ControllerRemapDialog />);
-    fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
-    fireEvent.click(screen.getAllByRole("button", { name: "Record" })[0]);
+    fireEvent.click(buttonByText("Button Mappings"));
+    fireEvent.click(recordButton());
 
     await act(async () => {
       await Promise.resolve();
@@ -373,20 +410,18 @@ describe("ControllerRemapDialog record listener", () => {
     render(<ControllerRemapDialog />);
 
     await waitFor(() => {
-      expect((screen.getAllByRole("combobox")[0] as HTMLSelectElement).value).toBe(
-        "054C:09CC:test",
-      );
+      expect(controllerSelect().value).toBe("054C:09CC:test");
     });
-    fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
+    fireEvent.click(buttonByText("Button Mappings"));
     await waitFor(() => {
-      expect(screen.getAllByRole("option", { name: "X" }).length).toBeGreaterThan(0);
+      expect(optionCount("X")).toBeGreaterThan(0);
     });
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Record" })[0]);
+    fireEvent.click(recordButton());
     expect(pressedListenCalls()).toHaveLength(1);
     expect(resolvePressed).toBeTypeOf("function");
 
-    fireEvent.click(screen.getByRole("button", { name: "Close dialog" }));
+    fireEvent.click(closeDialogButton());
 
     await act(async () => {
       resolvePressed?.(pressedUnlisten);
@@ -403,7 +438,7 @@ describe("ControllerRemapDialog record listener", () => {
     await act(async () => {
       useUiStore.getState().openRemapDialog();
     });
-    fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
+    fireEvent.click(buttonByText("Button Mappings"));
     expect(button1ForAction("Select Camera 1").value).toBe("");
   });
 
@@ -438,16 +473,14 @@ describe("ControllerRemapDialog record listener", () => {
     render(<ControllerRemapDialog />);
 
     await waitFor(() => {
-      expect((screen.getAllByRole("combobox")[0] as HTMLSelectElement).value).toBe(
-        "054C:09CC:test",
-      );
+      expect(controllerSelect().value).toBe("054C:09CC:test");
     });
-    fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
+    fireEvent.click(buttonByText("Button Mappings"));
     await waitFor(() => {
-      expect(screen.getAllByRole("option", { name: "X" }).length).toBeGreaterThan(0);
+      expect(optionCount("X")).toBeGreaterThan(0);
     });
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Record" })[0]);
+    fireEvent.click(recordButton());
     expect(pressed).toHaveLength(1);
 
     await act(async () => {
@@ -455,7 +488,7 @@ describe("ControllerRemapDialog record listener", () => {
       await Promise.resolve();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Close dialog" }));
+    fireEvent.click(closeDialogButton());
     expect(pressed[0].unlisten).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -465,11 +498,11 @@ describe("ControllerRemapDialog record listener", () => {
     await act(async () => {
       useUiStore.getState().openRemapDialog();
     });
-    fireEvent.click(screen.getByRole("button", { name: "Button Mappings" }));
+    fireEvent.click(buttonByText("Button Mappings"));
     expect(button1ForAction("Select Camera 1").value).toBe("");
 
     if (!screen.queryByText(/Listening/)) {
-      fireEvent.click(screen.getAllByRole("button", { name: "Record" })[0]);
+      fireEvent.click(recordButton());
     }
 
     await waitFor(() => {
