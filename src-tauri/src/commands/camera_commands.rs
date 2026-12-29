@@ -731,10 +731,14 @@ pub async fn connect_camera(
             mgr.mark_control_connected(&uuid)
         };
         state.reconnect_gate.set_auto_reconnect(uuid, true);
+        let connected = status.is_some();
         if let Some(status) = status {
             emit_camera_status(&app, &id, &format!("{status:?}"));
         }
         tracing::info!(id = %id, "connect_camera: protocol None — Connected (no transport)");
+        if connected {
+            super::uvc_image_commands::apply_saved_uvc_image(&state, uuid).await;
+        }
         return Ok(());
     }
 
@@ -749,10 +753,14 @@ pub async fn connect_camera(
                 mgr.mark_control_connected(&uuid)
             };
             state.reconnect_gate.set_auto_reconnect(uuid, true);
+            let connected = status.is_some();
             if let Some(status) = status {
                 emit_camera_status(&app, &id, &format!("{status:?}"));
             }
             tracing::info!(id = %id, %msg, "connect_camera: ok");
+            if connected {
+                super::uvc_image_commands::apply_saved_uvc_image(&state, uuid).await;
+            }
             Ok(())
         }
         Err(e) => {

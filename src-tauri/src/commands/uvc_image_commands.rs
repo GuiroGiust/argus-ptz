@@ -119,6 +119,86 @@ pub async fn set_uvc_image_prop(
     Ok(updated)
 }
 
+fn saved_props_to_apply(cam: &crate::models::CameraSource) -> Vec<(String, i32, Option<bool>)> {
+    if super::camera_commands::normalize_video_protocol(&cam.video.protocol) != "Uvc" {
+        return Vec::new();
+    }
+    let Some(saved) = &cam.uvc_image else {
+        return Vec::new();
+    };
+    saved
+        .iter()
+        .map(|(prop_id, setting)| (prop_id.clone(), setting.value, setting.auto))
+        .collect()
+}
+
+async fn apply_saved_uvc_image_with<F>(state: &AppState, camera_id: Uuid, mut setter: F)
+where
+    F: FnMut(&str, u32, &str, i32, Option<bool>) -> Result<(), AppError> + Send + 'static,
+{
+    let props = {
+        let mgr = match state.camera_manager.read() {
+            Ok(mgr) => mgr,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    camera_id = %camera_id,
+                    "uvc image apply: camera_manager lock poisoned"
+                );
+                return;
+            }
+        };
+        match mgr.get_camera(&camera_id) {
+            Some(cam) => saved_props_to_apply(cam),
+            None => return,
+        }
+    };
+    if props.is_empty() {
+        return;
+    }
+
+    let (name, index) = match resolve_uvc_identity(state, Some(camera_id.to_string()), None, None) {
+        Ok((name, index, _)) => (name, index),
+        Err(e) => {
+            tracing::warn!(
+                error = ?e,
+                camera_id = %camera_id,
+                "uvc image apply: could not resolve device identity"
+            );
+            return;
+        }
+    };
+
+    let join = tokio::task::spawn_blocking(move || {
+        for (prop_id, value, auto) in props {
+            if let Err(e) = setter(&name, index, &prop_id, value, auto) {
+                tracing::warn!(
+                    error = %e,
+                    camera_id = %camera_id,
+                    prop_id = %prop_id,
+                    "uvc image apply: failed to set saved prop"
+                );
+            }
+        }
+    })
+    .await;
+
+    if let Err(e) = join {
+        tracing::warn!(
+            error = %e,
+            camera_id = %camera_id,
+            "uvc image apply: blocking task failed"
+        );
+    }
+}
+
+pub(crate) async fn apply_saved_uvc_image(state: &AppState, camera_id: Uuid) {
+    apply_saved_uvc_image_with(state, camera_id, |name, index, prop_id, value, auto| {
+        uvc_image::set_image_prop(name, index, prop_id, value, auto).map(|_| ())
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +384,244 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept.2, Some(unknown));
+    }
+
+    #[test]
+    fn saved_props_to_apply_lists_each_saved_prop_with_auto() {
+        let (state, _tmp) = loaded_state();
+        let id = add_camera(&state, "UvcCam", 5, "CtrlCam", "SrcCam");
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "brightness".into(), 10, None)
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "contrast".into(), -2, Some(true))
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "exposure".into(), 300, Some(false))
+                .unwrap();
+        }
+
+        let cam = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(&id)
+            .unwrap()
+            .clone();
+        let props = saved_props_to_apply(&cam);
+
+        assert_eq!(
+            props,
+            vec![
+                ("brightness".to_string(), 10, None),
+                ("contrast".to_string(), -2, Some(true)),
+                ("exposure".to_string(), 300, Some(false)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn camera_without_saved_props_applies_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (state, _tmp) = loaded_state();
+        let none_id = add_camera(&state, "NoneCam", 1, "CtrlCam", "SrcCam");
+
+        let empty_id = add_camera(&state, "EmptyCam", 2, "CtrlCam", "SrcCam");
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            let mut cam = mgr.get_camera(&empty_id).unwrap().clone();
+            mgr.remove_camera(&empty_id).unwrap();
+            cam.uvc_image = Some(std::collections::BTreeMap::new());
+            mgr.add_camera(cam).unwrap();
+        }
+
+        let non_uvc_id = add_camera(&state, "NdiCam", 3, "CtrlCam", "SrcCam");
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&non_uvc_id, "brightness".into(), 7, Some(true))
+                .unwrap();
+            let mut cam = mgr.get_camera(&non_uvc_id).unwrap().clone();
+            cam.video.protocol = "Ndi".into();
+            mgr.update_camera(cam).unwrap();
+        }
+
+        for id in [none_id, empty_id, non_uvc_id] {
+            let cam = state
+                .camera_manager
+                .read()
+                .unwrap()
+                .get_camera(&id)
+                .unwrap()
+                .clone();
+            assert!(saved_props_to_apply(&cam).is_empty());
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_cl = Arc::clone(&calls);
+            apply_saved_uvc_image_with(&state, id, move |_, _, _, _, _| {
+                calls_cl.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_failure_does_not_fail_connect() {
+        use std::sync::{Arc, Mutex};
+
+        let (state, _tmp) = loaded_state();
+        let id = add_camera(&state, "UvcCam", 4, "CtrlCam", "SrcCam");
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "brightness".into(), 10, None)
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "contrast".into(), 20, Some(true))
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "exposure".into(), 30, Some(false))
+                .unwrap();
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_cl = Arc::clone(&calls);
+        let mut first = true;
+        apply_saved_uvc_image_with(&state, id, move |name, index, prop_id, value, auto| {
+            calls_cl.lock().unwrap().push((
+                name.to_string(),
+                index,
+                prop_id.to_string(),
+                value,
+                auto,
+            ));
+            if first {
+                first = false;
+                return Err(AppError::Internal("injected failure".into()));
+            }
+            Ok(())
+        })
+        .await;
+
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls
+                .iter()
+                .map(|(_, _, prop_id, _, _)| prop_id.clone())
+                .collect::<Vec<_>>(),
+            vec!["brightness", "contrast", "exposure"]
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .map(|(_, _, _, value, _)| *value)
+                .collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+        assert!(calls
+            .iter()
+            .all(|(name, index, _, _, _)| name == "UvcCam" && *index == 4));
+
+        apply_saved_uvc_image(&state, id).await;
+    }
+
+    #[tokio::test]
+    async fn apply_does_not_rewrite_saved_props() {
+        use std::sync::{Arc, Mutex};
+
+        let (state, tmp) = loaded_state();
+        let id = add_camera(&state, "UvcCam", 9, "CtrlCam", "SrcCam");
+        let expected_props = vec![
+            ("brightness".to_string(), 12, None),
+            ("contrast".to_string(), -3, Some(true)),
+            ("exposure".to_string(), 44, Some(false)),
+        ];
+        {
+            let mut mgr = state.camera_manager.write().unwrap();
+            mgr.record_uvc_image_prop(&id, "brightness".into(), 12, None)
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "contrast".into(), -3, Some(true))
+                .unwrap();
+            mgr.record_uvc_image_prop(&id, "exposure".into(), 44, Some(false))
+                .unwrap();
+        }
+
+        let snapshot = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(&id)
+            .unwrap()
+            .uvc_image
+            .clone();
+        assert!(snapshot.is_some());
+
+        let mut removed = 0;
+        for entry in std::fs::read_dir(tmp.path()).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(path.is_file());
+            std::fs::remove_file(path).unwrap();
+            removed += 1;
+        }
+        assert!(removed > 0);
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_cl = Arc::clone(&calls);
+        apply_saved_uvc_image_with(&state, id, move |name, index, prop_id, value, auto| {
+            calls_cl.lock().unwrap().push((
+                name.to_string(),
+                index,
+                prop_id.to_string(),
+                value,
+                auto,
+            ));
+            Ok(())
+        })
+        .await;
+
+        let calls_cl = Arc::clone(&calls);
+        apply_saved_uvc_image_with(&state, id, move |name, index, prop_id, value, auto| {
+            calls_cl.lock().unwrap().push((
+                name.to_string(),
+                index,
+                prop_id.to_string(),
+                value,
+                auto,
+            ));
+            Err(AppError::Internal("injected failure".into()))
+        })
+        .await;
+
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), expected_props.len() * 2);
+        for chunk in calls.chunks(expected_props.len()) {
+            assert_eq!(
+                chunk
+                    .iter()
+                    .map(|(name, index, prop_id, value, auto)| (
+                        name.as_str(),
+                        *index,
+                        prop_id.as_str(),
+                        *value,
+                        *auto
+                    ))
+                    .collect::<Vec<_>>(),
+                expected_props
+                    .iter()
+                    .map(|(prop_id, value, auto)| ("UvcCam", 9, prop_id.as_str(), *value, *auto))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let after = state
+            .camera_manager
+            .read()
+            .unwrap()
+            .get_camera(&id)
+            .unwrap()
+            .uvc_image
+            .clone();
+        assert_eq!(after, snapshot);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 }
