@@ -347,6 +347,8 @@ export const useCameraStore = create<CameraStore>()(
       });
       try {
         await api.selectActiveCamera(id);
+        // A newer select was requested meanwhile: this success is stale.
+        if (request !== selectRequestSeq) return;
         noteActiveDuringLoad(id);
         set((state) => {
           state.cameras.forEach((c) => {
