@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 
 import type { ControlConnectionSettings } from "../../lib/constants";
 import { ControlConnectionForm } from "./control-connection-form";
@@ -232,5 +233,61 @@ describe("ControlConnectionForm port", () => {
     expect(portField().value).toBe("70000");
     expect(screen.getByText(PORT_ERROR)).toBeTruthy();
     expect(onChange).not.toHaveBeenCalled();
+  });
+});
+
+describe("ControlConnectionForm serial port scan", () => {
+  type Scan = { resolve: (ports: unknown) => void; reject: (reason: unknown) => void };
+
+  function queueScans(): Scan[] {
+    const scans: Scan[] = [];
+    vi.mocked(invoke).mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          scans.push({ resolve, reject });
+        }),
+    );
+    return scans;
+  }
+
+  function setProtocol(protocol: string) {
+    fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: protocol } });
+  }
+
+  async function settle(fn: () => void) {
+    await act(async () => {
+      fn();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  function serialToOtherToSerial(): Scan[] {
+    const scans = queueScans();
+    render(<ProtocolHarness initial={settings({ protocol: "ViscaSerial" })} onChange={vi.fn()} />);
+    setProtocol("ViscaUdp");
+    setProtocol("ViscaSerial");
+    expect(scans).toHaveLength(2);
+    return scans;
+  }
+
+  it("a stale serial port list reply does not replace the newer list", async () => {
+    const [older, newer] = serialToOtherToSerial();
+
+    await settle(() => newer.resolve([{ name: "COM4", port_type: "usb" }]));
+    await settle(() => older.resolve([{ name: "COM1", port_type: "usb" }]));
+
+    expect(screen.getByRole("option", { name: /COM4/ })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /COM1/ })).toBeNull();
+  });
+
+  it("a stale serial port scan failure does not wipe the newer list", async () => {
+    const [older, newer] = serialToOtherToSerial();
+
+    await settle(() => newer.resolve([{ name: "COM4", port_type: "usb" }]));
+    await settle(() => older.reject({ code: "Internal", message: "scan failed", detail: null }));
+
+    expect(screen.getByRole("option", { name: /COM4/ })).toBeTruthy();
+    expect(screen.queryByText("scan failed")).toBeNull();
   });
 });
