@@ -9,6 +9,7 @@ interface ObsSettings {
   port: number;
   password: string;
   scene_by_camera: Record<string, string>;
+  controller_select_switches_obs_scene: boolean;
 }
 
 /** Port stays a string so an emptied field is not snapped back to 4455 mid-edit. */
@@ -18,6 +19,7 @@ interface ObsDraft {
   port: string;
   password: string;
   scene_by_camera: Record<string, string>;
+  controller_select_switches_obs_scene: boolean;
 }
 
 const empty: ObsDraft = {
@@ -26,6 +28,7 @@ const empty: ObsDraft = {
   port: "4455",
   password: "",
   scene_by_camera: {},
+  controller_select_switches_obs_scene: false,
 };
 
 const PORT_ERROR = "Port must be an integer from 1 to 65535";
@@ -37,6 +40,7 @@ function draftFromSettings(s: ObsSettings): ObsDraft {
     port: String(s.port),
     password: s.password,
     scene_by_camera: s.scene_by_camera ?? {},
+    controller_select_switches_obs_scene: s.controller_select_switches_obs_scene ?? false,
   };
 }
 
@@ -59,6 +63,7 @@ function draftToSettings(
       port,
       password: draft.password,
       scene_by_camera: draft.scene_by_camera,
+      controller_select_switches_obs_scene: draft.controller_select_switches_obs_scene,
     },
   };
 }
@@ -237,6 +242,23 @@ export function ObsSettingsPanel() {
           ))}
         </div>
       </div>
+
+      <label className="flex items-start gap-2 text-xs text-content-primary">
+        <input
+          type="checkbox"
+          checked={draft.controller_select_switches_obs_scene}
+          onChange={(e) =>
+            edit((s) => ({ ...s, controller_select_switches_obs_scene: e.target.checked }))
+          }
+          className="accent-accent mt-0.5"
+        />
+        <span>
+          Switch OBS scene when the controller selects a camera
+          <span className="block text-[10px] text-content-secondary/70">
+            Needs a scene set for that camera above.
+          </span>
+        </span>
+      </label>
 
       <div className="flex gap-2">
         <button
