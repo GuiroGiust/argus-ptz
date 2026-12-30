@@ -61,32 +61,30 @@ export function ControlConnectionForm({
   const isNetwork = !isNone && !isSerial && !isUvc && !isNdi;
 
   const [serialPorts, setSerialPorts] = useState<SerialPortDto[]>([]);
-  const portsGuardRef = useRef(createLatestGuard());
+  // Lazy init: one guard per mount, not a discarded guard per render.
+  const [portsGuard] = useState(createLatestGuard);
   const [portsLoading, setPortsLoading] = useState(false);
   const [portsError, setPortsError] = useState<string | null>(null);
   // String draft so 70000 / -5 never become a non-u16 on the camera.
   const [portText, setPortText] = useState(() => portFieldText(value.port));
   const [portError, setPortError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const guard = portsGuardRef.current;
-    return () => guard.invalidate();
-  }, []);
+  useEffect(() => () => portsGuard.invalidate(), [portsGuard]);
 
   const refreshSerialPorts = useCallback(async () => {
-    const token = portsGuardRef.current.begin();
+    const token = portsGuard.begin();
     setPortsLoading(true);
     setPortsError(null);
     try {
       const list = await invoke<SerialPortDto[]>("list_serial_ports");
-      if (!portsGuardRef.current.isCurrent(token)) return;
+      if (!portsGuard.isCurrent(token)) return;
       setSerialPorts(list ?? []);
     } catch (e) {
-      if (!portsGuardRef.current.isCurrent(token)) return;
+      if (!portsGuard.isCurrent(token)) return;
       setSerialPorts([]);
       setPortsError(getErrorMessage(e));
     } finally {
-      if (portsGuardRef.current.isCurrent(token)) setPortsLoading(false);
+      if (portsGuard.isCurrent(token)) setPortsLoading(false);
     }
   }, []);
 

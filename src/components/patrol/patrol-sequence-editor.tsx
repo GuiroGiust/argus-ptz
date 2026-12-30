@@ -38,7 +38,8 @@ export function PatrolSequenceEditor() {
   const [error, setError] = useState<string | null>(null);
   const startingRef = useRef(false);
   const mountedRef = useRef(true);
-  const runningQueryGuardRef = useRef(createLatestGuard());
+  // Lazy init: one guard per mount, not a discarded guard per render.
+  const [runningQueryGuard] = useState(createLatestGuard);
   const prevActiveCameraIdRef = useRef<string | null | undefined>(undefined);
 
   const hasMissingStep = steps.some(
@@ -66,21 +67,20 @@ export function PatrolSequenceEditor() {
 
   useEffect(() => {
     let cancelled = false;
-    const guard = runningQueryGuardRef.current;
-    const token = guard.begin();
+    const token = runningQueryGuard.begin();
     void isPatrolRunning()
       .then((isRunning) => {
-        if (!cancelled && guard.isCurrent(token)) setRunning(isRunning);
+        if (!cancelled && runningQueryGuard.isCurrent(token)) setRunning(isRunning);
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
-      guard.invalidate();
+      runningQueryGuard.invalidate();
     };
   }, [isPatrolRunning]);
 
   useTauriEvent<PatrolProgress>(EVENTS.PATROL_PROGRESS, (p) => {
-    runningQueryGuardRef.current.invalidate();
+    runningQueryGuard.invalidate();
     setProgress(p);
     setRunning(p.running);
   });
@@ -121,7 +121,7 @@ export function PatrolSequenceEditor() {
         })),
       );
       if (mountedRef.current) {
-        runningQueryGuardRef.current.invalidate();
+        runningQueryGuard.invalidate();
         setRunning(true);
       }
     } catch (e) {
@@ -136,7 +136,7 @@ export function PatrolSequenceEditor() {
     try {
       await stopPatrol();
       if (mountedRef.current) {
-        runningQueryGuardRef.current.invalidate();
+        runningQueryGuard.invalidate();
         setRunning(false);
       }
     } catch (e) {
