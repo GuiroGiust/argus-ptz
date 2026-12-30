@@ -143,13 +143,15 @@ export function ObsSettingsPanel() {
       return;
     }
     if (!begin()) return;
+    const startedGen = editGenRef.current;
     setError(null);
     setStatus("Testing…");
     try {
       // Test writes the draft first (same side effect as Save), then probes OBS.
       await setObsSettings(parsed.settings);
       const msg = await testObsConnection();
-      setStatus(`Saved. ${msg}`);
+      // The draft changed since the test started: it was not what got saved.
+      setStatus(editGenRef.current === startedGen ? `Saved. ${msg}` : null);
     } catch (e) {
       setStatus(null);
       setError(getErrorMessage(e));

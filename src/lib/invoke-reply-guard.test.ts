@@ -924,10 +924,6 @@ const COMPONENT_REPLY_BASELINE: Record<string, { count: number; reason: string }
     count: 1,
     reason: "toggle reply sets enabled; it invalidates the mount-query guard but is not itself checked",
   },
-  "../components/obs/obs-settings-panel.tsx#test": {
-    count: 1,
-    reason: "test reply message written to status text, no guard",
-  },
   "../components/ptz/preset-grid.tsx#handleAdd": {
     count: 1,
     reason: "clears the new-preset name after savePreset resolves, no guard",

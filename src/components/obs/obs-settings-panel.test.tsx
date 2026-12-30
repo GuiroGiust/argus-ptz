@@ -235,4 +235,26 @@ describe("ObsSettingsPanel", () => {
     expect(screen.queryByText("Saved")).toBeNull();
     expect(field("Host").value).toBe("obs.local");
   });
+
+  it("a test connection that finishes after the draft changed does not show Saved", async () => {
+    const probe = deferred<string>();
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_obs_settings") return Promise.resolve(LOADED);
+      if (cmd === "test_obs_connection") return probe.promise;
+      return Promise.resolve();
+    });
+    render(<ObsSettingsPanel />);
+    expect(await screen.findByDisplayValue("10.0.0.8")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    fireEvent.change(field("Host"), { target: { value: "obs.local" } });
+
+    await act(async () => {
+      probe.resolve("connected");
+      await probe.promise;
+    });
+    expect(screen.queryByText("Saved. connected")).toBeNull();
+    expect(screen.queryByText("Testing…")).toBeNull();
+    expect(field("Host").value).toBe("obs.local");
+  });
 });
