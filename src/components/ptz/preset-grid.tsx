@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useTauri } from "../../hooks/use-tauri";
-import { useCameraStore } from "../../stores/camera-store";
+import { isStillOn, selectionTokenFor, useCameraStore } from "../../stores/camera-store";
 import type { CameraPreset } from "../../lib/constants";
 
 interface PresetGridProps {
@@ -64,14 +64,16 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
 
   const handleRecall = useCallback(
     async (number: number) => {
-      if (!activeCameraId || !canControl || busy) return;
-      const startedOn = activeCameraId;
+      const startedOn = selectionTokenFor(useCameraStore.getState(), activeCameraId);
+      if (!startedOn) return;
+      const cameraId = startedOn.id;
+      if (!canControl || busy) return;
       setBusy(true);
       setError(null);
       try {
-        await recallPreset(activeCameraId, number);
+        await recallPreset(cameraId, number);
       } catch (e) {
-        if (useCameraStore.getState().activeCameraId !== startedOn) return;
+        if (!isStillOn(useCameraStore.getState(), startedOn)) return;
         setError(getErrorMessage(e));
       } finally {
         setBusy(false);
@@ -82,13 +84,16 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
 
   const handleSaveSlot = useCallback(
     async (number: number, name?: string): Promise<boolean> => {
-      if (!activeCameraId || !activeCamera || busy) return false;
-      const startedOn = activeCameraId;
+      const startedOn = selectionTokenFor(useCameraStore.getState(), activeCameraId);
+      if (!startedOn) return false;
+      const cameraId = startedOn.id;
+      const camera = useCameraStore.getState().cameras.find((c) => c.id === cameraId);
+      if (!camera || busy) return false;
       setBusy(true);
       setError(null);
       try {
-        const existing = activeCamera.presets.find((p) => p.number === number);
-        await savePreset(activeCameraId, {
+        const existing = camera.presets.find((p) => p.number === number);
+        await savePreset(cameraId, {
           number,
           name: name?.trim() || existing?.name || `Preset ${number}`,
           pan: existing?.pan ?? 0,
@@ -99,7 +104,7 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
         // save_preset emits camera-updated; use-camera-events upserts the camera.
         return true;
       } catch (e) {
-        if (useCameraStore.getState().activeCameraId === startedOn) {
+        if (isStillOn(useCameraStore.getState(), startedOn)) {
           setError(getErrorMessage(e));
         }
         return false;
@@ -107,7 +112,7 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
         setBusy(false);
       }
     },
-    [activeCameraId, activeCamera, busy, savePreset, getErrorMessage],
+    [activeCameraId, busy, savePreset, getErrorMessage],
   );
 
   const handleTileActivate = useCallback(
@@ -122,37 +127,42 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
   );
 
   const handleAdd = useCallback(async () => {
-    if (!activeCameraId) return;
-    const startedOn = activeCameraId;
-    const next =
-      presets.length === 0 ? 1 : Math.max(...presets.map((p) => p.number)) + 1;
+    const state = useCameraStore.getState();
+    const startedOn = selectionTokenFor(state, activeCameraId);
+    if (!startedOn) return;
+    const cameraId = startedOn.id;
+    const camera = state.cameras.find((c) => c.id === cameraId);
+    if (!camera) return;
+    const numbers = camera.presets.map((p) => p.number);
+    const next = numbers.length === 0 ? 1 : Math.max(...numbers) + 1;
     const saved = await handleSaveSlot(next, newName || `Preset ${next}`);
     // A late add on the old camera must not clear a name typed for the new one.
-    if (saved && useCameraStore.getState().activeCameraId === startedOn) setNewName("");
-  }, [activeCameraId, presets, handleSaveSlot, newName]);
+    if (saved && isStillOn(useCameraStore.getState(), startedOn)) setNewName("");
+  }, [activeCameraId, handleSaveSlot, newName]);
 
   const handleDelete = useCallback(
     async (e: React.MouseEvent, number: number) => {
       e.stopPropagation();
       e.preventDefault();
-      if (!activeCameraId) return;
-      const startedOn = activeCameraId;
+      const startedOn = selectionTokenFor(useCameraStore.getState(), activeCameraId);
+      if (!startedOn) return;
+      const cameraId = startedOn.id;
       setBusy(true);
       setError(null);
       try {
-        await deletePreset(activeCameraId, number);
+        await deletePreset(cameraId, number);
         // delete_preset emits only preset-deleted, so drop the slot locally.
         // Read the camera after the await so a CAMERA_UPDATED that landed
         // in-flight (name, speed, offset, is_active) is not overwritten.
         // upsertCamera itself preserves only status.
-        const current = useCameraStore.getState().cameras.find((c) => c.id === activeCameraId);
+        const current = useCameraStore.getState().cameras.find((c) => c.id === cameraId);
         if (!current) return;
         upsertCamera({
           ...current,
           presets: current.presets.filter((p) => p.number !== number),
         });
       } catch (err) {
-        if (useCameraStore.getState().activeCameraId !== startedOn) return;
+        if (!isStillOn(useCameraStore.getState(), startedOn)) return;
         setError(getErrorMessage(err));
       } finally {
         setBusy(false);
@@ -166,15 +176,17 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
     async (e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      if (!activeCameraId || busy) return;
-      const startedOn = activeCameraId;
+      const startedOn = selectionTokenFor(useCameraStore.getState(), activeCameraId);
+      if (!startedOn) return;
+      const cameraId = startedOn.id;
+      if (busy) return;
       setBusy(true);
       setError(null);
       try {
-        const next = await setPresetOffsetFromCurrent(activeCameraId);
-        patchPresetOffset(activeCameraId, parseOffset(next));
+        const next = await setPresetOffsetFromCurrent(cameraId);
+        patchPresetOffset(cameraId, parseOffset(next));
       } catch (err) {
-        if (useCameraStore.getState().activeCameraId !== startedOn) return;
+        if (!isStillOn(useCameraStore.getState(), startedOn)) return;
         setError(getErrorMessage(err));
       } finally {
         setBusy(false);
@@ -188,15 +200,17 @@ export const PresetGrid = memo(function PresetGrid({ compact = false, fillHeight
     async (e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      if (!activeCameraId || busy) return;
-      const startedOn = activeCameraId;
+      const startedOn = selectionTokenFor(useCameraStore.getState(), activeCameraId);
+      if (!startedOn) return;
+      const cameraId = startedOn.id;
+      if (busy) return;
       setBusy(true);
       setError(null);
       try {
-        await clearPresetOffset(activeCameraId);
-        patchPresetOffset(activeCameraId, [0, 0, 0]);
+        await clearPresetOffset(cameraId);
+        patchPresetOffset(cameraId, [0, 0, 0]);
       } catch (err) {
-        if (useCameraStore.getState().activeCameraId !== startedOn) return;
+        if (!isStillOn(useCameraStore.getState(), startedOn)) return;
         setError(getErrorMessage(err));
       } finally {
         setBusy(false);

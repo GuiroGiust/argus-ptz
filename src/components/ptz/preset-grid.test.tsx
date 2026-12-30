@@ -56,12 +56,14 @@ const probe = vi.hoisted(() => {
 const cameraState = vi.hoisted(() => {
   const state: {
     activeCameraId: string | null;
+    selectionEpoch: number;
     cameras: TestCamera[];
     patchPresetOffset: ReturnType<typeof vi.fn>;
     fetchCameras: ReturnType<typeof vi.fn>;
     upsertCamera: ReturnType<typeof vi.fn<(source: TestCamera) => void>>;
   } = {
     activeCameraId: "cam-1",
+    selectionEpoch: 0,
     cameras: [
       {
         id: "cam-1",
@@ -116,7 +118,10 @@ vi.mock("../../stores/camera-store", async () => {
     },
     { getState: () => cameraState },
   );
-  return { useCameraStore };
+  const { isStillOn, selectionTokenFor } = await vi.importActual<
+    typeof import("../../stores/camera-store")
+  >("../../stores/camera-store");
+  return { useCameraStore, isStillOn, selectionTokenFor };
 });
 
 function restoreCamera() {
@@ -460,6 +465,7 @@ describe("PresetGrid camera switch", () => {
         },
       ];
     }
+    if (cameraState.activeCameraId !== id) cameraState.selectionEpoch += 1;
     cameraState.activeCameraId = id;
     act(() => {
       probe.emit();
@@ -563,6 +569,97 @@ describe("PresetGrid camera switch", () => {
     await settle();
 
     expect(screen.getByLabelText<HTMLInputElement>("New preset name").value).toBe("");
+  });
+
+  it("a late add from the first visit to a camera does not clear the name typed on the second visit", async () => {
+    seedPresets(preset());
+    let resolveSave!: () => void;
+    tauri.savePreset.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    render(<PresetGrid />);
+    fireEvent.change(screen.getByLabelText("New preset name"), { target: { value: "Door" } });
+    fireEvent.click(screen.getByRole("button", { name: "+ Add" }));
+
+    switchTo("cam-2");
+    switchTo("cam-1");
+    fireEvent.change(screen.getByLabelText("New preset name"), { target: { value: "Gate" } });
+
+    await act(async () => {
+      resolveSave();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText<HTMLInputElement>("New preset name").value).toBe("Gate");
+  });
+
+  it("a failed add from the first visit to a camera does not show its error on the second visit", async () => {
+    seedPresets(preset());
+    let rejectSave!: (reason: unknown) => void;
+    tauri.savePreset.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    render(<PresetGrid />);
+    fireEvent.click(screen.getByRole("button", { name: "+ Add" }));
+
+    switchTo("cam-2");
+    switchTo("cam-1");
+
+    await act(async () => {
+      rejectSave({ code: "Internal", message: "preset save failed", detail: null });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("preset save failed")).toBeNull();
+  });
+
+  /** Store moves to cam-2 without an emit, so the grid still shows cam-1's tiles. */
+  function switchStoreWithoutRender() {
+    cameraState.cameras = [
+      ...cameraState.cameras,
+      {
+        id: "cam-2",
+        presets: [preset({ id: "cam-2-p1", name: "Gate" })],
+        preset_offset: [0, 0, 0],
+        control: { protocol: "Uvc" },
+      },
+    ];
+    cameraState.selectionEpoch += 1;
+    cameraState.activeCameraId = "cam-2";
+  }
+
+  it("a delete click after the store switched but before re-render does nothing", async () => {
+    seedPresets(preset());
+    render(<PresetGrid />);
+    switchStoreWithoutRender();
+
+    fireEvent.click(screen.getByTitle("Delete preset"));
+    await settle();
+
+    expect(tauri.deletePreset).not.toHaveBeenCalled();
+    expect(cameraState.upsertCamera).not.toHaveBeenCalled();
+    expect(cameraState.cameras.find((c) => c.id === "cam-2")?.presets).toEqual([
+      preset({ id: "cam-2-p1", name: "Gate" }),
+    ]);
+  });
+
+  it("a recall click after the store switched but before re-render does nothing", async () => {
+    seedPresets(preset());
+    render(<PresetGrid />);
+    switchStoreWithoutRender();
+
+    fireEvent.click(screen.getByTitle("Recall Wide"));
+    await settle();
+
+    expect(tauri.recallPreset).not.toHaveBeenCalled();
   });
 
   it("re-render with the same active camera keeps the typed name", () => {

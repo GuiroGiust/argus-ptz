@@ -7,6 +7,8 @@ import { useTauri } from "../hooks/use-tauri";
 interface CameraState {
   cameras: CameraSource[];
   activeCameraId: string | null;
+  /** Bumps whenever activeCameraId changes. */
+  selectionEpoch: number;
   loading: boolean;
   error: string | null;
 }
@@ -135,6 +137,7 @@ export const useCameraStore = create<CameraStore>()(
   immer((set, get) => ({
     cameras: [],
     activeCameraId: null,
+    selectionEpoch: 0,
     loading: false,
     error: null,
 
@@ -508,3 +511,38 @@ export const useCameraStore = create<CameraStore>()(
     },
   })),
 );
+
+// One place bumps the epoch, so every activeCameraId writer is covered. Same-id writes (echo upserts) do not bump.
+useCameraStore.subscribe((state, prev) => {
+  if (state.activeCameraId !== prev.activeCameraId && state.selectionEpoch === prev.selectionEpoch) {
+    useCameraStore.setState({ selectionEpoch: (state.selectionEpoch ?? 0) + 1 });
+  }
+});
+
+/** The part of camera state a reply token reads. */
+type CameraSelection = Pick<CameraState, "activeCameraId" | "selectionEpoch">;
+
+/** Which camera selection an async action started on; see isStillOn. */
+export interface SelectionToken {
+  id: string | null;
+  epoch: number;
+}
+
+export function selectionToken(state: CameraSelection): SelectionToken {
+  return { id: state.activeCameraId, epoch: state.selectionEpoch };
+}
+
+/** A token for the camera a component rendered; null if the store has moved on or nothing is selected. */
+export function selectionTokenFor(
+  state: CameraSelection,
+  renderedCameraId: string | null,
+): (SelectionToken & { id: string }) | null {
+  const id = state.activeCameraId;
+  if (id === null || renderedCameraId === null || id !== renderedCameraId) return null;
+  return { id, epoch: state.selectionEpoch };
+}
+
+/** True only if the same selection is current: A -> B -> A is a new selection. */
+export function isStillOn(state: CameraSelection, token: SelectionToken): boolean {
+  return state.activeCameraId === token.id && state.selectionEpoch === token.epoch;
+}

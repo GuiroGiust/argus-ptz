@@ -8,7 +8,7 @@ const h = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke }));
 
 import type { CameraPreset, CameraSource } from "../lib/constants";
-import { useCameraStore } from "./camera-store";
+import { isStillOn, selectionToken, selectionTokenFor, useCameraStore } from "./camera-store";
 
 const dto = { code: "Internal", message: "camera unavailable", detail: null };
 
@@ -1230,5 +1230,46 @@ describe("camera store", () => {
     resolveSecond([]);
     await fetch2;
     expect(useCameraStore.getState().loading).toBe(false);
+  });
+});
+
+describe("camera selection epoch", () => {
+  it("a token from the first visit to A is not still on after A -> B -> A", () => {
+    useCameraStore.getState().setActiveCameraId("cam-a");
+    const token = selectionToken(useCameraStore.getState());
+    expect(isStillOn(useCameraStore.getState(), token)).toBe(true);
+
+    useCameraStore.getState().setActiveCameraId("cam-b");
+    useCameraStore.getState().setActiveCameraId("cam-a");
+
+    expect(useCameraStore.getState().activeCameraId).toBe("cam-a");
+    expect(isStillOn(useCameraStore.getState(), token)).toBe(false);
+  });
+
+  it("bumps on every activeCameraId change, including clear", () => {
+    const start = useCameraStore.getState().selectionEpoch;
+    useCameraStore.getState().applyActiveCameraId("cam-a");
+    useCameraStore.getState().applyActiveCameraCleared();
+    useCameraStore.setState({ activeCameraId: "cam-b" });
+    expect(useCameraStore.getState().selectionEpoch).toBe(start + 3);
+  });
+
+  it("a same-id echo keeps the token valid", () => {
+    useCameraStore.getState().upsertCamera(camera({ id: "cam-a", is_active: true }));
+    const token = selectionToken(useCameraStore.getState());
+
+    useCameraStore.getState().upsertCamera(camera({ id: "cam-a", is_active: true }));
+
+    expect(isStillOn(useCameraStore.getState(), token)).toBe(true);
+  });
+
+  it("selectionTokenFor is null unless the rendered camera is the active one", () => {
+    useCameraStore.getState().setActiveCameraId("cam-a");
+    const state = useCameraStore.getState();
+    expect(selectionTokenFor(state, "cam-b")).toBeNull();
+    expect(selectionTokenFor(state, null)).toBeNull();
+    expect(selectionTokenFor(state, "cam-a")).toEqual(selectionToken(state));
+    useCameraStore.getState().setActiveCameraId(null);
+    expect(selectionTokenFor(useCameraStore.getState(), null)).toBeNull();
   });
 });
