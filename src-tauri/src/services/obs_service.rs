@@ -181,24 +181,6 @@ impl ObsService {
         Some((settings, scene_name))
     }
 
-    /// Switch OBS scene for a camera if mapping exists and OBS is enabled.
-    pub async fn on_camera_selected(
-        &self,
-        camera_id: &str,
-        camera_name: &str,
-    ) -> Result<(), AppError> {
-        let Some((settings, scene_name)) = self.mapped_obs_scene(camera_id, camera_name).await
-        else {
-            return Ok(());
-        };
-
-        // Bump before waiting so a select that arrives during connect or while
-        // queued supersedes this one. The send is skipped when that happens.
-        let generation = self.begin_camera_selection();
-        self.apply_camera_selection(camera_id, camera_name, &settings, &scene_name, generation)
-            .await
-    }
-
     /// Apply a scene switch for a generation allocated before the task was spawned.
     pub(crate) async fn on_camera_selected_with_generation(
         &self,
@@ -815,14 +797,21 @@ pub(crate) mod tests {
             .insert("cam-b".into(), "Scene B".into());
         let _ = svc.set_settings(settings).await;
 
+        let generation_a = svc.begin_camera_selection();
         let svc_a = Arc::clone(&svc);
-        let select_a =
-            tokio::spawn(async move { svc_a.on_camera_selected("cam-a", "Cam A").await });
+        let select_a = tokio::spawn(async move {
+            svc_a
+                .on_camera_selected_with_generation("cam-a", "Cam A", generation_a)
+                .await
+        });
         tokio::time::timeout(Duration::from_secs(2), accepted.notified())
             .await
             .expect("mock OBS did not accept the first select");
 
-        let select_b = svc.on_camera_selected("cam-b", "Cam B").await;
+        let generation_b = svc.begin_camera_selection();
+        let select_b = svc
+            .on_camera_selected_with_generation("cam-b", "Cam B", generation_b)
+            .await;
         let select_a = tokio::time::timeout(Duration::from_secs(3), select_a)
             .await
             .expect("select A hung")
@@ -910,9 +899,10 @@ pub(crate) mod tests {
         let _ = svc.set_settings(settings).await;
 
         let started = Instant::now();
+        let generation = svc.begin_camera_selection();
         let select = tokio::time::timeout(
             Duration::from_secs(2),
-            svc.on_camera_selected("cam-a", "Cam A"),
+            svc.on_camera_selected_with_generation("cam-a", "Cam A", generation),
         )
         .await;
         assert_obs_timeout(select, started.elapsed());
@@ -959,7 +949,8 @@ pub(crate) mod tests {
             .scene_by_camera
             .insert("cam-a".into(), "Scene A".into());
         let _ = svc.set_settings(settings).await;
-        svc.on_camera_selected("cam-a", "Cam A")
+        let generation = svc.begin_camera_selection();
+        svc.on_camera_selected_with_generation("cam-a", "Cam A", generation)
             .await
             .expect("disabled select is ok");
 
@@ -967,10 +958,12 @@ pub(crate) mod tests {
         settings.enabled = true;
         settings.scene_by_camera.clear();
         let _ = svc.set_settings(settings).await;
-        svc.on_camera_selected("cam-a", "Cam A")
+        let generation = svc.begin_camera_selection();
+        svc.on_camera_selected_with_generation("cam-a", "Cam A", generation)
             .await
             .expect("unmapped select is ok");
-        svc.on_camera_selected("cam-a", "Cam A")
+        let generation = svc.begin_camera_selection();
+        svc.on_camera_selected_with_generation("cam-a", "Cam A", generation)
             .await
             .expect("name-only select with no mapping is ok");
 

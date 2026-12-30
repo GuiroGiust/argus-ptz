@@ -140,19 +140,31 @@ impl<R: tauri::Runtime> CameraUpdatedSink for AppHandle<R> {
     }
 }
 
-async fn select_button_camera(state: &AppState, id: uuid::Uuid) -> Result<PersistReport, AppError> {
-    let snapshot = {
+async fn select_button_camera(
+    state: &AppState,
+    id: uuid::Uuid,
+) -> Result<(PersistReport, Option<u64>), AppError> {
+    let switches_obs = state
+        .obs_service
+        .get_settings()
+        .await
+        .controller_select_switches_obs_scene;
+    let (snapshot, generation) = {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        mgr.set_active_camera_deferred(id)
-            .map_err(|e| AppError::Internal(e.to_string()))?
+        let snapshot = mgr
+            .set_active_camera_deferred(id)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let generation = switches_obs.then(|| state.obs_service.begin_camera_selection());
+        (snapshot, generation)
     };
-    snapshot
+    let report = snapshot
         .save_blocking()
         .await
-        .map_err(|e| AppError::Internal(e.message))
+        .map_err(|e| AppError::Internal(e.message))?;
+    Ok((report, generation))
 }
 
 fn emit_selected(app: &AppHandle, id: &str, report: &PersistReport) {
@@ -173,9 +185,12 @@ async fn finish_camera_select(
     id: uuid::Uuid,
     emit: impl FnOnce(&str, &PersistReport),
 ) -> Result<Option<tauri::async_runtime::JoinHandle<()>>, AppError> {
-    let report = select_button_camera(state, id).await?;
+    let (report, generation) = select_button_camera(state, id).await?;
     emit(&id.to_string(), &report);
 
+    let Some(generation) = generation else {
+        return Ok(None);
+    };
     if !state
         .obs_service
         .get_settings()
@@ -199,6 +214,7 @@ async fn finish_camera_select(
             state,
             id.to_string(),
             camera_name,
+            generation,
             crate::commands::camera_commands::ObsSwitchSource::Controller,
         ),
     ))
@@ -1104,6 +1120,232 @@ mod tests {
             );
         }
         state.obs_service.set_settings(settings).await.unwrap();
+    }
+
+    struct BlockingFirstSaveGate {
+        state: std::sync::Mutex<BlockingFirstSaveState>,
+        cv: std::sync::Condvar,
+    }
+
+    struct BlockingFirstSaveState {
+        first_pending: bool,
+        entered: bool,
+        released: bool,
+    }
+
+    impl BlockingFirstSaveGate {
+        fn new() -> Self {
+            Self {
+                state: std::sync::Mutex::new(BlockingFirstSaveState {
+                    first_pending: true,
+                    entered: false,
+                    released: false,
+                }),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+
+        fn writer(
+            self: &std::sync::Arc<Self>,
+        ) -> impl Fn(&std::path::Path, &str) -> Result<(), String> + Send + Sync + 'static {
+            let gate = std::sync::Arc::clone(self);
+            move |_path, _content| {
+                let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.first_pending {
+                    state.first_pending = false;
+                    state.entered = true;
+                    gate.cv.notify_all();
+                    while !state.released {
+                        state = gate.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        fn wait_entered(&self, timeout: std::time::Duration) -> Result<(), String> {
+            let deadline = std::time::Instant::now() + timeout;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.entered {
+                    return Ok(());
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("first save writer did not enter before timeout".into());
+                }
+                let (guard, wait) = self
+                    .cv
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                if wait.timed_out() && !state.entered {
+                    return Err("first save writer did not enter before timeout".into());
+                }
+            }
+        }
+
+        fn release(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.released = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct SaveReleaseGuard(std::sync::Arc<BlockingFirstSaveGate>);
+
+    impl Drop for SaveReleaseGuard {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    async fn run_out_of_order_round(
+        state: &AppState,
+        cameras: &[CameraSource],
+        scenes: &tokio::sync::Mutex<Vec<String>>,
+    ) -> Result<(), String> {
+        use std::future::Future;
+
+        let gate = std::sync::Arc::new(BlockingFirstSaveGate::new());
+        {
+            let mut mgr = state.camera_manager.write().map_err(|e| e.to_string())?;
+            mgr.set_save_writer(gate.writer());
+        }
+        let release_guard = SaveReleaseGuard(std::sync::Arc::clone(&gate));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+        let mut a = Box::pin(finish_camera_select(state, cameras[1].id, |_, _| {}));
+        if a.as_mut().poll(&mut cx).is_ready() {
+            return Err("A finished before its save could block".into());
+        }
+        let active = state
+            .camera_manager
+            .read()
+            .map_err(|e| e.to_string())?
+            .get_active_camera_id();
+        if active != Some(cameras[1].id) {
+            return Err(format!(
+                "active camera after polling A was {active:?}, not A"
+            ));
+        }
+        gate.wait_entered(std::time::Duration::from_secs(5))?;
+
+        let mut b = Box::pin(finish_camera_select(state, cameras[2].id, |_, _| {}));
+        if b.as_mut().poll(&mut cx).is_ready() {
+            return Err("B finished before A's save was released".into());
+        }
+        let active = state
+            .camera_manager
+            .read()
+            .map_err(|e| e.to_string())?
+            .get_active_camera_id();
+        if active != Some(cameras[2].id) {
+            return Err(format!(
+                "active camera after polling B was {active:?}, not B"
+            ));
+        }
+        drop(release_guard);
+
+        let handle_b = b.await.map_err(|e| format!("B select failed: {e}"))?;
+        let task_b = handle_b.ok_or_else(|| "B did not spawn an OBS task".to_string())?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), task_b)
+            .await
+            .map_err(|_| "B OBS task hung".to_string())?
+            .map_err(|e| format!("B OBS task failed: {e}"))?;
+
+        let handle_a = a.await.map_err(|e| format!("A select failed: {e}"))?;
+        let task_a = handle_a.ok_or_else(|| "A did not spawn an OBS task".to_string())?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), task_a)
+            .await
+            .map_err(|_| "A OBS task hung".to_string())?
+            .map_err(|e| format!("A OBS task failed: {e}"))?;
+
+        let active = state
+            .camera_manager
+            .read()
+            .map_err(|e| e.to_string())?
+            .get_active_camera_id();
+        if active != Some(cameras[2].id) {
+            return Err(format!("final active camera was {active:?}, not B"));
+        }
+        let expected = format!("Scene {}", cameras[2].source_name);
+        let recorded = scenes.lock().await.clone();
+        if recorded.last().map(String::as_str) != Some(expected.as_str()) {
+            return Err(format!(
+                "final OBS scene was {recorded:?}, expected {expected:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn obs_scene_follows_active_camera_when_saves_finish_out_of_order() {
+        let (state, _tmpdir, cameras) = three_camera_state();
+        let (port, scenes) = crate::services::obs_service::tests::spawn_mock_obs().await;
+        obs_for(&state, port, &cameras, true).await;
+
+        let mut failures = Vec::new();
+        for round in 1..=300 {
+            scenes.lock().await.clear();
+            let result = run_out_of_order_round(&state, &cameras, &scenes).await;
+            state.camera_manager.write().unwrap().clear_save_writer();
+            if let Err(e) = result {
+                failures.push(format!("round {round}: {e}"));
+            }
+        }
+        println!(
+            "obs_scene_follows_active_camera_when_saves_finish_out_of_order: 300 rounds, {} failures",
+            failures.len()
+        );
+        for failure in &failures {
+            println!("  {failure}");
+        }
+        assert!(failures.is_empty(), "failures: {}", failures.join("; "));
+    }
+
+    #[tokio::test]
+    async fn controller_select_with_obs_toggle_off_preserves_pending_selector_scene() {
+        let (state, _tmpdir, cameras) = three_camera_state();
+        let (port, scenes) = crate::services::obs_service::tests::spawn_mock_obs().await;
+        obs_for(&state, port, &cameras, false).await;
+
+        let (name_a, generation_a, save_a) =
+            crate::commands::camera_commands::begin_selector_camera_selection(
+                &state,
+                cameras[1].id,
+            )
+            .expect("select A");
+        save_a.await.expect("save A");
+
+        // A's OBS switch has not started when the controller selects B.
+        let controller = finish_camera_select(&state, cameras[2].id, |_, _| {})
+            .await
+            .expect("controller select B");
+        assert!(controller.is_none());
+        assert_eq!(
+            state.camera_manager.read().unwrap().get_active_camera_id(),
+            Some(cameras[2].id)
+        );
+        assert!(scenes.lock().await.is_empty());
+
+        let handle_a = crate::commands::camera_commands::spawn_obs_scene_switch(
+            &state,
+            cameras[1].id.to_string(),
+            name_a,
+            generation_a,
+            crate::commands::camera_commands::ObsSwitchSource::Selector,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle_a)
+            .await
+            .expect("A switch hung")
+            .expect("A task");
+
+        assert_eq!(
+            *scenes.lock().await,
+            vec![format!("Scene {}", cameras[1].source_name)]
+        );
+        assert_eq!(state.obs_service.selection_seq_for_test(), generation_a);
     }
 
     #[tokio::test]
