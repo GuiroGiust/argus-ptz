@@ -39,20 +39,20 @@ export function LatencyDashboard() {
   const [last, setLast] = useState<number | null>(null);
   const [message, setMessage] = useState("Idle");
   const [error, setError] = useState<string | null>(null);
-  const runningQueryGuardRef = useRef(createLatestGuard());
+  // Lazy init: one guard per mount, not a discarded guard per render.
+  const [runningQueryGuard] = useState(createLatestGuard);
 
   useEffect(() => {
     let cancelled = false;
-    const guard = runningQueryGuardRef.current;
-    const token = guard.begin();
+    const token = runningQueryGuard.begin();
     void isLatencyMonitorRunning()
       .then((running) => {
-        if (!cancelled && guard.isCurrent(token)) setEnabled(running);
+        if (!cancelled && runningQueryGuard.isCurrent(token)) setEnabled(running);
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
-      guard.invalidate();
+      runningQueryGuard.invalidate();
     };
   }, [isLatencyMonitorRunning]);
 
@@ -84,7 +84,7 @@ export function LatencyDashboard() {
     setError(null);
     try {
       const next = await toggleLatencyMonitor(!enabled);
-      runningQueryGuardRef.current.invalidate();
+      runningQueryGuard.invalidate();
       setEnabled(next);
       if (!next) {
         historyCameraIdRef.current = null;
