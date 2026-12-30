@@ -1235,12 +1235,12 @@ describe("camera store", () => {
 
 describe("camera selection epoch", () => {
   it("a token from the first visit to A is not still on after A -> B -> A", () => {
-    useCameraStore.getState().setActiveCameraId("cam-a");
+    useCameraStore.getState().applyActiveCameraId("cam-a");
     const token = selectionToken(useCameraStore.getState());
     expect(isStillOn(useCameraStore.getState(), token)).toBe(true);
 
-    useCameraStore.getState().setActiveCameraId("cam-b");
-    useCameraStore.getState().setActiveCameraId("cam-a");
+    useCameraStore.getState().applyActiveCameraId("cam-b");
+    useCameraStore.getState().applyActiveCameraId("cam-a");
 
     expect(useCameraStore.getState().activeCameraId).toBe("cam-a");
     expect(isStillOn(useCameraStore.getState(), token)).toBe(false);
@@ -1264,12 +1264,12 @@ describe("camera selection epoch", () => {
   });
 
   it("selectionTokenFor is null unless the rendered camera is the active one", () => {
-    useCameraStore.getState().setActiveCameraId("cam-a");
+    useCameraStore.getState().applyActiveCameraId("cam-a");
     const state = useCameraStore.getState();
     expect(selectionTokenFor(state, "cam-b")).toBeNull();
     expect(selectionTokenFor(state, null)).toBeNull();
     expect(selectionTokenFor(state, "cam-a")).toEqual(selectionToken(state));
-    useCameraStore.getState().setActiveCameraId(null);
+    useCameraStore.getState().applyActiveCameraCleared();
     expect(selectionTokenFor(useCameraStore.getState(), null)).toBeNull();
   });
 });
@@ -1288,11 +1288,11 @@ describe("late failures after a camera switch", () => {
   }
 
   it("a late disconnect failure of the old camera does not show on the newly selected camera", async () => {
-    useCameraStore.getState().setActiveCameraId("cam-1");
+    useCameraStore.getState().applyActiveCameraId("cam-1");
     const fail = pendingFailure("disconnect_camera");
 
     const done = useCameraStore.getState().disconnectCamera("cam-1");
-    useCameraStore.getState().setActiveCameraId("cam-2");
+    useCameraStore.getState().applyActiveCameraId("cam-2");
     fail("disconnect failed");
     await done;
 
@@ -1300,11 +1300,11 @@ describe("late failures after a camera switch", () => {
   });
 
   it("the latest select's failure shows even if the selection moved meanwhile", async () => {
-    useCameraStore.getState().setActiveCameraId("cam-1");
+    useCameraStore.getState().applyActiveCameraId("cam-1");
     const fail = pendingFailure("select_active_camera");
 
     const done = useCameraStore.getState().selectActiveCamera("cam-2");
-    useCameraStore.getState().setActiveCameraId("cam-3");
+    useCameraStore.getState().applyActiveCameraId("cam-3");
     fail("select failed");
     await done;
 
@@ -1312,7 +1312,7 @@ describe("late failures after a camera switch", () => {
   });
 
   it("a disconnect failure on the same selection still shows", async () => {
-    useCameraStore.getState().setActiveCameraId("cam-1");
+    useCameraStore.getState().applyActiveCameraId("cam-1");
     const fail = pendingFailure("disconnect_camera");
 
     const done = useCameraStore.getState().disconnectCamera("cam-1");
@@ -1323,7 +1323,7 @@ describe("late failures after a camera switch", () => {
   });
 
   it("an older select failure does not show while a newer select is in flight", async () => {
-    useCameraStore.getState().setActiveCameraId("cam-1");
+    useCameraStore.getState().applyActiveCameraId("cam-1");
     const rejects = new Map<string, (reason: unknown) => void>();
     h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
       cmd === "select_active_camera"
@@ -1345,7 +1345,7 @@ describe("late failures after a camera switch", () => {
     useCameraStore.setState({
       cameras: [camera({ id: "cam-1" }), camera({ id: "cam-2" }), camera({ id: "cam-3" })],
     });
-    useCameraStore.getState().setActiveCameraId("cam-1");
+    useCameraStore.getState().applyActiveCameraId("cam-1");
     const resolves = new Map<string, (value: unknown) => void>();
     h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
       cmd === "select_active_camera"
@@ -1368,7 +1368,7 @@ describe("late failures after a camera switch", () => {
   });
 
   it("the latest select failure shows after an overlapping select moved the selection", async () => {
-    useCameraStore.getState().setActiveCameraId("cam-1");
+    useCameraStore.getState().applyActiveCameraId("cam-1");
     const replies = new Map<string, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
     h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
       cmd === "select_active_camera"

@@ -34,7 +34,6 @@ interface CameraActions {
   connectCamera: (id: string) => Promise<void>;
   disconnectCamera: (id: string) => Promise<void>;
   updateCameraStatus: (id: string, status: CameraConnectionStatus) => void;
-  setActiveCameraId: (id: string | null) => void;
   /** Apply active id from backend event (controller Select/Next) without re-invoking select. */
   applyActiveCameraId: (id: string) => void;
   upsertCamera: (source: CameraSource) => void;
@@ -451,12 +450,6 @@ export const useCameraStore = create<CameraStore>()(
       set((state) => {
         const camera = state.cameras.find((c) => c.id === id);
         if (camera) camera.status = status;
-      });
-    },
-
-    setActiveCameraId: (id) => {
-      set((state) => {
-        state.activeCameraId = id;
       });
     },
 
