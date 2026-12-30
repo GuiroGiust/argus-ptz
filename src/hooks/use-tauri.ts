@@ -224,6 +224,7 @@ export function useTauri() {
     port: number;
     password: string;
     scene_by_camera: Record<string, string>;
+    controller_select_switches_obs_scene: boolean;
   }> {
     return invoke("get_obs_settings");
   }
@@ -234,6 +235,7 @@ export function useTauri() {
     port: number;
     password: string;
     scene_by_camera: Record<string, string>;
+    controller_select_switches_obs_scene: boolean;
   }): Promise<void> {
     return invoke("set_obs_settings", { settings });
   }
