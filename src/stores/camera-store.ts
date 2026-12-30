@@ -338,6 +338,7 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     selectActiveCamera: async (id) => {
+      const startedOn = selectionToken(get());
       set((state) => {
         state.error = null;
       });
@@ -355,7 +356,7 @@ export const useCameraStore = create<CameraStore>()(
         void get().connectCamera(id);
       } catch (err) {
         set((state) => {
-          state.error = api.getErrorMessage(err);
+          if (isStillOn(state, startedOn)) state.error = api.getErrorMessage(err);
         });
       }
     },
@@ -428,12 +429,13 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     disconnectCamera: async (id) => {
+      const startedOn = selectionToken(get());
       try {
         await api.disconnectCamera(id);
         get().updateCameraStatus(id, "Disconnected");
       } catch (err) {
         set((state) => {
-          state.error = api.getErrorMessage(err);
+          if (isStillOn(state, startedOn)) state.error = api.getErrorMessage(err);
         });
       }
     },

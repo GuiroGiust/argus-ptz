@@ -1273,3 +1273,52 @@ describe("camera selection epoch", () => {
     expect(selectionTokenFor(useCameraStore.getState(), null)).toBeNull();
   });
 });
+
+describe("late failures after a camera switch", () => {
+  function pendingFailure(command: string) {
+    let reject!: (reason: unknown) => void;
+    h.invoke.mockImplementation((cmd: string) =>
+      cmd === command
+        ? new Promise((_resolve, rej) => {
+            reject = rej;
+          })
+        : Promise.resolve(undefined),
+    );
+    return (message: string) => reject({ code: "Internal", message, detail: null });
+  }
+
+  it("a late disconnect failure of the old camera does not show on the newly selected camera", async () => {
+    useCameraStore.getState().setActiveCameraId("cam-1");
+    const fail = pendingFailure("disconnect_camera");
+
+    const done = useCameraStore.getState().disconnectCamera("cam-1");
+    useCameraStore.getState().setActiveCameraId("cam-2");
+    fail("disconnect failed");
+    await done;
+
+    expect(useCameraStore.getState().error).toBeNull();
+  });
+
+  it("a late select failure does not show after the user moved to another camera", async () => {
+    useCameraStore.getState().setActiveCameraId("cam-1");
+    const fail = pendingFailure("select_active_camera");
+
+    const done = useCameraStore.getState().selectActiveCamera("cam-2");
+    useCameraStore.getState().setActiveCameraId("cam-3");
+    fail("select failed");
+    await done;
+
+    expect(useCameraStore.getState().error).toBeNull();
+  });
+
+  it("a disconnect failure on the same selection still shows", async () => {
+    useCameraStore.getState().setActiveCameraId("cam-1");
+    const fail = pendingFailure("disconnect_camera");
+
+    const done = useCameraStore.getState().disconnectCamera("cam-1");
+    fail("disconnect failed");
+    await done;
+
+    expect(useCameraStore.getState().error).toBe("disconnect failed");
+  });
+});
