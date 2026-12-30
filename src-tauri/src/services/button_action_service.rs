@@ -164,6 +164,113 @@ fn emit_selected(app: &AppHandle, id: &str, report: &PersistReport) {
     );
 }
 
+fn is_camera_select_action(action: &str) -> bool {
+    action.starts_with("Select Camera ") || matches!(action, "Camera Next" | "Camera Previous")
+}
+
+async fn finish_camera_select(
+    state: &AppState,
+    id: uuid::Uuid,
+    emit: impl FnOnce(&str, &PersistReport),
+) -> Result<Option<tauri::async_runtime::JoinHandle<()>>, AppError> {
+    let report = select_button_camera(state, id).await?;
+    emit(&id.to_string(), &report);
+
+    if !state
+        .obs_service
+        .get_settings()
+        .await
+        .controller_select_switches_obs_scene
+    {
+        return Ok(None);
+    }
+    let camera_name = match state.camera_manager.read() {
+        Ok(mgr) => mgr
+            .get_camera(&id)
+            .map(|c| c.source_name.clone())
+            .unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(error = %e, "OBS scene switch skipped/failed");
+            return Ok(None);
+        }
+    };
+    Ok(Some(
+        crate::commands::camera_commands::spawn_obs_scene_switch(
+            state,
+            id.to_string(),
+            camera_name,
+            crate::commands::camera_commands::ObsSwitchSource::Controller,
+        ),
+    ))
+}
+
+async fn execute_camera_select_action(
+    state: &AppState,
+    action: &str,
+    emit: impl FnOnce(&str, &PersistReport),
+) -> Result<Option<tauri::async_runtime::JoinHandle<()>>, AppError> {
+    match action {
+        // ── Camera selection ──────────────────────────────────────────────
+        a if a.starts_with("Select Camera ") => {
+            let num: u32 = a
+                .trim_start_matches("Select Camera ")
+                .parse()
+                .map_err(|_| AppError::Internal(format!("Invalid camera number in action: {a}")))?;
+            let cameras = {
+                let mgr = state
+                    .camera_manager
+                    .read()
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                mgr.get_cameras()
+            };
+            if let Some(camera) = cameras.get((num as usize).saturating_sub(1)) {
+                return finish_camera_select(state, camera.id, emit).await;
+            }
+            Ok(None)
+        }
+
+        "Camera Next" => {
+            let next_id = {
+                let mgr = state
+                    .camera_manager
+                    .read()
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let cameras = mgr.get_cameras();
+                if cameras.is_empty() {
+                    return Ok(None);
+                }
+                let active = mgr.get_active_camera_id();
+                let idx = active
+                    .and_then(|id| cameras.iter().position(|c| c.id == id))
+                    .unwrap_or(0);
+                cameras[(idx + 1) % cameras.len()].id
+            };
+            finish_camera_select(state, next_id, emit).await
+        }
+
+        "Camera Previous" => {
+            let prev_id = {
+                let mgr = state
+                    .camera_manager
+                    .read()
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let cameras = mgr.get_cameras();
+                if cameras.is_empty() {
+                    return Ok(None);
+                }
+                let active = mgr.get_active_camera_id();
+                let idx = active
+                    .and_then(|id| cameras.iter().position(|c| c.id == id))
+                    .unwrap_or(0);
+                cameras[(idx + cameras.len() - 1) % cameras.len()].id
+            };
+            finish_camera_select(state, prev_id, emit).await
+        }
+
+        _ => Ok(None),
+    }
+}
+
 /// Execute a Controller Remap action name (same strings as `DEFAULT_ACTIONS` in TS).
 /// Used by HID remap dispatch and the `dispatch_button_action` Tauri command (UI).
 pub async fn execute_action(
@@ -180,63 +287,11 @@ pub async fn execute_action(
 
     match action {
         // ── Camera selection ──────────────────────────────────────────────
-        a if a.starts_with("Select Camera ") => {
-            let num: u32 = a
-                .trim_start_matches("Select Camera ")
-                .parse()
-                .map_err(|_| AppError::Internal(format!("Invalid camera number in action: {a}")))?;
-            let cameras = {
-                let mgr = state
-                    .camera_manager
-                    .read()
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                mgr.get_cameras()
-            };
-            if let Some(camera) = cameras.get((num as usize).saturating_sub(1)) {
-                let id = camera.id.to_string();
-                let report = select_button_camera(state, camera.id).await?;
-                emit_selected(app_handle, &id, &report);
-            }
-        }
-
-        "Camera Next" => {
-            let next_id = {
-                let mgr = state
-                    .camera_manager
-                    .read()
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                let cameras = mgr.get_cameras();
-                if cameras.is_empty() {
-                    return Ok(());
-                }
-                let active = mgr.get_active_camera_id();
-                let idx = active
-                    .and_then(|id| cameras.iter().position(|c| c.id == id))
-                    .unwrap_or(0);
-                cameras[(idx + 1) % cameras.len()].id
-            };
-            let report = select_button_camera(state, next_id).await?;
-            emit_selected(app_handle, &next_id.to_string(), &report);
-        }
-
-        "Camera Previous" => {
-            let prev_id = {
-                let mgr = state
-                    .camera_manager
-                    .read()
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                let cameras = mgr.get_cameras();
-                if cameras.is_empty() {
-                    return Ok(());
-                }
-                let active = mgr.get_active_camera_id();
-                let idx = active
-                    .and_then(|id| cameras.iter().position(|c| c.id == id))
-                    .unwrap_or(0);
-                cameras[(idx + cameras.len() - 1) % cameras.len()].id
-            };
-            let report = select_button_camera(state, prev_id).await?;
-            emit_selected(app_handle, &prev_id.to_string(), &report);
+        a if is_camera_select_action(a) => {
+            execute_camera_select_action(state, a, |id, report| {
+                emit_selected(app_handle, id, report)
+            })
+            .await?;
         }
 
         // ── Presets ───────────────────────────────────────────────────────
@@ -1019,6 +1074,101 @@ mod tests {
 
     fn approx_eq(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    fn three_camera_state() -> (AppState, tempfile::TempDir, Vec<CameraSource>) {
+        let (state, tmpdir, id) = state_with_active_camera();
+        let cameras = {
+            let mut mgr = state.camera_manager.write().unwrap();
+            let first = mgr.get_camera(&id).unwrap().clone();
+            for name in ["Camera 2", "Camera 3"] {
+                let mut camera = first.clone();
+                camera.id = uuid::Uuid::new_v4();
+                camera.source_name = name.into();
+                camera.is_active = false;
+                mgr.add_camera(camera).unwrap();
+            }
+            mgr.get_cameras()
+        };
+        (state, tmpdir, cameras)
+    }
+
+    async fn obs_for(state: &AppState, port: u16, cameras: &[CameraSource], controller: bool) {
+        let mut settings = crate::services::obs_service::ObsSettings::default_local();
+        settings.enabled = true;
+        settings.port = port;
+        settings.controller_select_switches_obs_scene = controller;
+        for camera in cameras {
+            settings.scene_by_camera.insert(
+                camera.source_name.clone(),
+                format!("Scene {}", camera.source_name),
+            );
+        }
+        state.obs_service.set_settings(settings).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn controller_camera_select_switches_obs_scene_only_when_enabled() {
+        let (state, _tmpdir, cameras) = three_camera_state();
+        let (port, scenes) = crate::services::obs_service::tests::spawn_mock_obs().await;
+
+        // Active camera starts as Camera 1.
+        for enabled in [false, true] {
+            obs_for(&state, port, &cameras, enabled).await;
+            let mut expected = Vec::new();
+            for (action, idx) in [
+                ("Select Camera 3", 2),
+                ("Camera Next", 0),
+                ("Camera Previous", 2),
+            ] {
+                let mut emitted = Vec::new();
+                let task = execute_camera_select_action(&state, action, |id, _| {
+                    emitted.push(id.to_string())
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    state.camera_manager.read().unwrap().get_active_camera_id(),
+                    Some(cameras[idx].id),
+                    "{action}"
+                );
+                assert_eq!(emitted, vec![cameras[idx].id.to_string()]);
+                assert_eq!(task.is_some(), enabled, "{action}");
+                if let Some(task) = task {
+                    task.await.unwrap();
+                    expected.push(format!("Scene {}", cameras[idx].source_name));
+                }
+                assert_eq!(*scenes.lock().await, expected, "{action}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_camera_select_succeeds_when_obs_fails() {
+        let (state, _tmpdir, cameras) = three_camera_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+        obs_for(&state, port, &cameras, true).await;
+
+        for (action, idx) in [
+            ("Select Camera 2", 1),
+            ("Camera Next", 2),
+            ("Camera Previous", 1),
+        ] {
+            let task = execute_camera_select_action(&state, action, |_, _| {})
+                .await
+                .expect("OBS failure must not fail the camera switch");
+            assert_eq!(
+                state.camera_manager.read().unwrap().get_active_camera_id(),
+                Some(cameras[idx].id)
+            );
+            task.expect("scene switch spawned").await.unwrap();
+        }
     }
 
     #[test]

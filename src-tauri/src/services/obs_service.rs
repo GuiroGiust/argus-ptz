@@ -33,6 +33,8 @@ pub struct ObsSettings {
     pub password: String,
     /// Map camera source_name (or id string) → OBS scene name.
     pub scene_by_camera: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub controller_select_switches_obs_scene: bool,
 }
 
 impl ObsSettings {
@@ -43,6 +45,7 @@ impl ObsSettings {
             port: 4455,
             password: String::new(),
             scene_by_camera: std::collections::HashMap::new(),
+            controller_select_switches_obs_scene: false,
         }
     }
 }
@@ -393,7 +396,7 @@ async fn next_json(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -428,6 +431,57 @@ mod tests {
             loaded.scene_by_camera.get("cam-1").map(String::as_str),
             Some("Scene A")
         );
+    }
+
+    #[test]
+    fn controller_obs_scene_setting_defaults_false() {
+        assert!(!ObsSettings::default().controller_select_switches_obs_scene);
+        assert!(!ObsSettings::default_local().controller_select_switches_obs_scene);
+    }
+
+    #[tokio::test]
+    async fn old_obs_settings_without_controller_field_load_false() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(OBS_SETTINGS_FILE);
+        let old = r#"{"enabled":true,"host":"10.0.0.2","port":4456,"password":"","scene_by_camera":{"cam-1":"Scene A"}}"#;
+        crate::models::persist::write_atomic(&path, old).expect("write");
+
+        let svc = ObsService::default();
+        svc.init_persist(dir.path().to_path_buf()).await;
+        let mut loaded = svc.get_settings().await;
+        assert!(!loaded.controller_select_switches_obs_scene);
+        assert!(loaded.enabled);
+        assert_eq!(loaded.host, "10.0.0.2");
+        assert_eq!(
+            loaded.scene_by_camera.get("cam-1").map(String::as_str),
+            Some("Scene A")
+        );
+        assert!(path.exists());
+        assert!(corrupt_backups(dir.path()).is_empty());
+
+        loaded.controller_select_switches_obs_scene = true;
+        svc.set_settings(loaded).await.expect("save");
+        let reloaded = ObsService::default();
+        reloaded.init_persist(dir.path().to_path_buf()).await;
+        let reloaded = reloaded.get_settings().await;
+        assert!(reloaded.controller_select_switches_obs_scene);
+        assert_eq!(
+            serde_json::to_value(&reloaded).unwrap()["controller_select_switches_obs_scene"],
+            json!(true)
+        );
+    }
+
+    pub(crate) async fn spawn_mock_obs() -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let scenes = Arc::new(Mutex::new(Vec::new()));
+        let scenes_bg = scenes.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let _ = serve_obs_v5(sock, scenes_bg.clone()).await;
+            }
+        });
+        (port, scenes)
     }
 
     /// Hello with no `/d/authentication` must Identify without an auth field,
