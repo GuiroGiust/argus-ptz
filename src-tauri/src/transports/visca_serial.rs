@@ -8,7 +8,7 @@ use crate::transports::traits::{CameraTransport, TransportResult};
 use crate::transports::visca_commands::{
     build_pan_tilt_absolute, build_pan_tilt_drive, build_pan_tilt_position_inq,
     build_pan_tilt_stop, build_zoom_position_inq, build_zoom_stop, build_zoom_tele,
-    build_zoom_wide, parse_pan_tilt_position_reply, parse_zoom_position_reply,
+    build_zoom_wide, parse_pan_tilt_position_reply, parse_zoom_position_reply, visca_norm_to_raw,
 };
 
 /// VISCA-over-Serial transport.
@@ -176,8 +176,7 @@ impl CameraTransport for ViscaSerialTransport {
         tilt: f64,
         speed: f64,
     ) -> TransportResult<()> {
-        let pan_pos = (pan.clamp(-1.0, 1.0) * 32767.0 + 32767.0) as u32;
-        let tilt_pos = (tilt.clamp(-1.0, 1.0) * -32767.0 + 32767.0) as u32;
+        let (pan_pos, tilt_pos) = visca_norm_to_raw(pan, tilt);
         let cmd = build_pan_tilt_absolute(pan_pos, tilt_pos, speed);
         self.write_raw(&cmd).await
     }
@@ -193,8 +192,7 @@ impl CameraTransport for ViscaSerialTransport {
         zoom: f64,
         _focus: f64,
     ) -> TransportResult<()> {
-        let pan_pos = (pan.clamp(-1.0, 1.0) * 32767.0 + 32767.0) as u32;
-        let tilt_pos = (tilt.clamp(-1.0, 1.0) * -32767.0 + 32767.0) as u32;
+        let (pan_pos, tilt_pos) = visca_norm_to_raw(pan, tilt);
         let cmd = build_pan_tilt_absolute(pan_pos, tilt_pos, 0.5);
         self.write_raw(&cmd).await?;
 
@@ -348,12 +346,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn read_visca_frame_pan_tilt_reply_parses_to_pose() {
-        use crate::transports::visca_commands::{visca_raw_pan_to_norm, visca_raw_tilt_to_norm};
-
         let (mut reader, mut writer) = tokio::io::duplex(64);
-        // pan = tilt = 0x8000 (center). Same fixture as visca_commands.
+        // pan = 0x04C8 (half of +2448), tilt = 0x0288 (half of +1296).
         let reply = [
-            0x90, 0x50, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0xFF,
+            0x90, 0x50, 0x00, 0x04, 0x0C, 0x08, 0x00, 0x02, 0x08, 0x08, 0xFF,
         ];
         writer.write_all(&reply).await.unwrap();
 
@@ -364,7 +360,7 @@ mod tests {
         assert_eq!(frame, reply);
 
         let (pan, tilt) = parse_pan_tilt_position_reply(&frame).expect("pose");
-        assert!((pan - visca_raw_pan_to_norm(0x8000)).abs() < 1e-9);
-        assert!((tilt - visca_raw_tilt_to_norm(0x8000)).abs() < 1e-9);
+        assert!((pan - 0.5).abs() < 1e-9);
+        assert!((tilt + 0.5).abs() < 1e-9);
     }
 }
