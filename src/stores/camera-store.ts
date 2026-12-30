@@ -55,6 +55,8 @@ const connectInFlight = new Map<string, Promise<void>>();
 const removedWhileAddInFlight = new Set<string>();
 let addInFlightCount = 0;
 let fetchInFlightCount = 0;
+/** Bumped per selectActiveCamera call; only the latest select may report its failure. */
+let selectRequestSeq = 0;
 
 function plainCamera(source: CameraSource): CameraSource {
   return JSON.parse(JSON.stringify(source)) as CameraSource;
@@ -339,6 +341,7 @@ export const useCameraStore = create<CameraStore>()(
 
     selectActiveCamera: async (id) => {
       const startedOn = selectionToken(get());
+      const request = ++selectRequestSeq;
       set((state) => {
         state.error = null;
       });
@@ -356,7 +359,9 @@ export const useCameraStore = create<CameraStore>()(
         void get().connectCamera(id);
       } catch (err) {
         set((state) => {
-          if (isStillOn(state, startedOn)) state.error = api.getErrorMessage(err);
+          if (request === selectRequestSeq && isStillOn(state, startedOn)) {
+            state.error = api.getErrorMessage(err);
+          }
         });
       }
     },

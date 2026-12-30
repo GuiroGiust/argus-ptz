@@ -1321,4 +1321,23 @@ describe("late failures after a camera switch", () => {
 
     expect(useCameraStore.getState().error).toBe("disconnect failed");
   });
+
+  it("an older select failure does not show while a newer select is in flight", async () => {
+    useCameraStore.getState().setActiveCameraId("cam-1");
+    const rejects = new Map<string, (reason: unknown) => void>();
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "select_active_camera"
+        ? new Promise((_resolve, reject) => {
+            rejects.set(String(args?.id), reject);
+          })
+        : Promise.resolve(undefined),
+    );
+
+    const toB = useCameraStore.getState().selectActiveCamera("cam-2");
+    void useCameraStore.getState().selectActiveCamera("cam-3");
+    rejects.get("cam-2")?.({ code: "Internal", message: "select B failed", detail: null });
+    await toB;
+
+    expect(useCameraStore.getState().error).toBeNull();
+  });
 });
