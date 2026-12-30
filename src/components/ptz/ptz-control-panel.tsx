@@ -125,6 +125,10 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
   const draggingSplit = useRef(false);
   const splitDragEndRef = useRef<(() => void) | null>(null);
   const mouseAxesRef = useRef({ pan: 0, tilt: 0, zoom: 0 });
+  /** Bumped on every clear, so a set reply can tell its drag already ended. */
+  const holdGenRef = useRef(0);
+  /** holdGenRef value at the latest set, so a late reply skips the re-clear once a new drag began. */
+  const lastSendGenRef = useRef(0);
 
   const controlProtocol = activeCamera?.control?.protocol;
   /** Hide joystick when no active camera or control protocol is None (video-only). */
@@ -200,12 +204,23 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
       setPtzError(null);
       mouseAxesRef.current = { pan: p, tilt: t, zoom: z };
       const startedOn = selectionToken(useCameraStore.getState());
-      void setManualPtzAxes(p, t, z).catch((err) => {
-        if (!isStillOn(useCameraStore.getState(), startedOn)) return;
-        setPtzError(getErrorMessage(err));
-      });
+      const gen = holdGenRef.current;
+      lastSendGenRef.current = gen;
+      void setManualPtzAxes(p, t, z).then(
+        () => {
+          // The set may have reached the backend after the release's clear:
+          // clear again so the camera does not keep moving.
+          if (gen !== holdGenRef.current && lastSendGenRef.current !== holdGenRef.current) {
+            void clearManualPtzAxes().catch(() => {});
+          }
+        },
+        (err) => {
+          if (!isStillOn(useCameraStore.getState(), startedOn)) return;
+          setPtzError(getErrorMessage(err));
+        },
+      );
     },
-    [canPtz, setManualPtzAxes, getErrorMessage],
+    [canPtz, setManualPtzAxes, clearManualPtzAxes, getErrorMessage],
   );
 
   /** Latest sendCommand so the once-created throttle always calls the current one. */
@@ -228,6 +243,7 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
     mouseAxesRef.current = { pan: 0, tilt: 0, zoom: 0 };
     // Always drop the override. A None/Unknown/removed camera must not leave
     // stale axes armed; the head stop is only valid while this camera can PTZ.
+    holdGenRef.current += 1;
     void clearManualPtzAxes().catch(() => {});
     if (!canPtz) return;
     const startedOn = selectionToken(useCameraStore.getState());
@@ -289,6 +305,7 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
     return () => {
       axisIpcThrottleRef.current?.cancel();
       splitDragEndRef.current?.();
+      holdGenRef.current += 1;
       void clearManualPtzAxes().catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- unmount only
