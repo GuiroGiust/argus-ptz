@@ -140,31 +140,62 @@ impl<R: tauri::Runtime> CameraUpdatedSink for AppHandle<R> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ButtonCameraSelection {
+    Direct(uuid::Uuid),
+    Next,
+    Previous,
+}
+
 async fn select_button_camera(
     state: &AppState,
-    id: uuid::Uuid,
-) -> Result<(PersistReport, Option<u64>), AppError> {
+    selection: ButtonCameraSelection,
+) -> Result<Option<(uuid::Uuid, PersistReport, Option<u64>)>, AppError> {
     let switches_obs = state
         .obs_service
         .get_settings()
         .await
         .controller_select_switches_obs_scene;
-    let (snapshot, generation) = {
+    let (id, snapshot, generation) = {
         let mut mgr = state
             .camera_manager
             .write()
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        let id = match selection {
+            ButtonCameraSelection::Direct(id) => id,
+            ButtonCameraSelection::Next => {
+                let cameras = mgr.get_cameras();
+                if cameras.is_empty() {
+                    return Ok(None);
+                }
+                let idx = mgr
+                    .get_active_camera_id()
+                    .and_then(|id| cameras.iter().position(|c| c.id == id));
+                cameras[idx.map_or(0, |i| (i + 1) % cameras.len())].id
+            }
+            ButtonCameraSelection::Previous => {
+                let cameras = mgr.get_cameras();
+                if cameras.is_empty() {
+                    return Ok(None);
+                }
+                let active = mgr.get_active_camera_id();
+                let idx = active
+                    .and_then(|id| cameras.iter().position(|c| c.id == id))
+                    .unwrap_or(0);
+                cameras[(idx + cameras.len() - 1) % cameras.len()].id
+            }
+        };
         let snapshot = mgr
             .set_active_camera_deferred(id)
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let generation = switches_obs.then(|| state.obs_service.begin_camera_selection());
-        (snapshot, generation)
+        (id, snapshot, generation)
     };
     let report = snapshot
         .save_blocking()
         .await
         .map_err(|e| AppError::Internal(e.message))?;
-    Ok((report, generation))
+    Ok(Some((id, report, generation)))
 }
 
 fn emit_selected(app: &AppHandle, id: &str, report: &PersistReport) {
@@ -180,12 +211,14 @@ fn is_camera_select_action(action: &str) -> bool {
     action.starts_with("Select Camera ") || matches!(action, "Camera Next" | "Camera Previous")
 }
 
-async fn finish_camera_select(
+async fn finish_camera_selection(
     state: &AppState,
-    id: uuid::Uuid,
+    selection: ButtonCameraSelection,
     emit: impl FnOnce(&str, &PersistReport),
 ) -> Result<Option<tauri::async_runtime::JoinHandle<()>>, AppError> {
-    let (report, generation) = select_button_camera(state, id).await?;
+    let Some((id, report, generation)) = select_button_camera(state, selection).await? else {
+        return Ok(None);
+    };
     emit(&id.to_string(), &report);
 
     let Some(generation) = generation else {
@@ -220,6 +253,14 @@ async fn finish_camera_select(
     ))
 }
 
+async fn finish_camera_select(
+    state: &AppState,
+    id: uuid::Uuid,
+    emit: impl FnOnce(&str, &PersistReport),
+) -> Result<Option<tauri::async_runtime::JoinHandle<()>>, AppError> {
+    finish_camera_selection(state, ButtonCameraSelection::Direct(id), emit).await
+}
+
 async fn execute_camera_select_action(
     state: &AppState,
     action: &str,
@@ -245,41 +286,10 @@ async fn execute_camera_select_action(
             Ok(None)
         }
 
-        "Camera Next" => {
-            let next_id = {
-                let mgr = state
-                    .camera_manager
-                    .read()
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                let cameras = mgr.get_cameras();
-                if cameras.is_empty() {
-                    return Ok(None);
-                }
-                let idx = mgr
-                    .get_active_camera_id()
-                    .and_then(|id| cameras.iter().position(|c| c.id == id));
-                cameras[idx.map_or(0, |i| (i + 1) % cameras.len())].id
-            };
-            finish_camera_select(state, next_id, emit).await
-        }
+        "Camera Next" => finish_camera_selection(state, ButtonCameraSelection::Next, emit).await,
 
         "Camera Previous" => {
-            let prev_id = {
-                let mgr = state
-                    .camera_manager
-                    .read()
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                let cameras = mgr.get_cameras();
-                if cameras.is_empty() {
-                    return Ok(None);
-                }
-                let active = mgr.get_active_camera_id();
-                let idx = active
-                    .and_then(|id| cameras.iter().position(|c| c.id == id))
-                    .unwrap_or(0);
-                cameras[(idx + cameras.len() - 1) % cameras.len()].id
-            };
-            finish_camera_select(state, prev_id, emit).await
+            finish_camera_selection(state, ButtonCameraSelection::Previous, emit).await
         }
 
         _ => Ok(None),
@@ -1467,6 +1477,139 @@ mod tests {
         assert_eq!(
             state.camera_manager.read().unwrap().get_active_camera_id(),
             Some(cameras[0].id)
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapped_camera_next_prev_presses_move_two_steps() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let (state, _tmpdir, cameras) = three_camera_state();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .set_save_writer(|_, _| Ok(()));
+
+        let mut total_failures = 0usize;
+        for (action, expected_idx) in [("Camera Next", 2usize), ("Camera Previous", 1usize)] {
+            for run in 1..=3 {
+                let mut failures = 0usize;
+                for round in 0..1000 {
+                    state
+                        .camera_manager
+                        .write()
+                        .unwrap()
+                        .set_active_camera(cameras[0].id)
+                        .unwrap();
+                    let settings_guard = state.obs_service.lock_settings_for_test().await;
+                    let mut a = Box::pin(execute_camera_select_action(&state, action, |_, _| {}));
+                    let mut b = Box::pin(execute_camera_select_action(&state, action, |_, _| {}));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let pending = if round % 2 == 0 {
+                        let a_pending = matches!(a.as_mut().poll(&mut cx), Poll::Pending);
+                        let b_pending = matches!(b.as_mut().poll(&mut cx), Poll::Pending);
+                        a_pending && b_pending
+                    } else {
+                        let b_pending = matches!(b.as_mut().poll(&mut cx), Poll::Pending);
+                        let a_pending = matches!(a.as_mut().poll(&mut cx), Poll::Pending);
+                        a_pending && b_pending
+                    };
+                    drop(settings_guard);
+                    if !pending {
+                        failures += 1;
+                        continue;
+                    }
+                    let (ra, rb) = tokio::join!(a, b);
+                    if ra.is_err() || rb.is_err() {
+                        failures += 1;
+                        continue;
+                    }
+                    let active = state.camera_manager.read().unwrap().get_active_camera_id();
+                    if active != Some(cameras[expected_idx].id) {
+                        failures += 1;
+                    }
+                }
+                println!("{action} run {run}: 1000 rounds, {failures} failures");
+                total_failures += failures;
+            }
+        }
+        assert_eq!(total_failures, 0, "lost camera steps");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_camera_next_prev_presses_move_two_steps() {
+        use std::sync::{Arc, Barrier};
+
+        let (state, _tmpdir, cameras) = three_camera_state();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .set_save_writer(|_, _| Ok(()));
+        let state = Arc::new(state);
+        let rounds = 300usize;
+        let mut total_failures = 0usize;
+
+        for (action, expected_idx) in [("Camera Next", 2usize), ("Camera Previous", 1usize)] {
+            let handle = tokio::runtime::Handle::current();
+            let action_failures = tokio::task::block_in_place(|| {
+                let barrier = Barrier::new(3);
+                let mut check_failures = 0usize;
+                state
+                    .camera_manager
+                    .write()
+                    .unwrap()
+                    .set_active_camera(cameras[0].id)
+                    .unwrap();
+                let worker_failures: Vec<usize> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for _ in 0..2 {
+                        let state = Arc::clone(&state);
+                        let handle = handle.clone();
+                        let barrier = &barrier;
+                        handles.push(scope.spawn(move || {
+                            let mut failures = 0usize;
+                            for _ in 0..rounds {
+                                barrier.wait();
+                                let result = handle.block_on(execute_camera_select_action(
+                                    state.as_ref(),
+                                    action,
+                                    |_, _| {},
+                                ));
+                                if result.is_err() {
+                                    failures += 1;
+                                }
+                                barrier.wait();
+                            }
+                            failures
+                        }));
+                    }
+                    for _ in 0..rounds {
+                        barrier.wait();
+                        barrier.wait();
+                        let active = state.camera_manager.read().unwrap().get_active_camera_id();
+                        if active != Some(cameras[expected_idx].id) {
+                            check_failures += 1;
+                        }
+                        state
+                            .camera_manager
+                            .write()
+                            .unwrap()
+                            .set_active_camera(cameras[0].id)
+                            .unwrap();
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap_or(1)).collect()
+                });
+                worker_failures.into_iter().sum::<usize>() + check_failures
+            });
+            println!("parallel {action}: {rounds} rounds, {action_failures} failures");
+            total_failures += action_failures;
+        }
+        assert_eq!(
+            total_failures, 0,
+            "lost camera steps under parallel presses"
         );
     }
 
