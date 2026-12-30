@@ -1340,4 +1340,30 @@ describe("late failures after a camera switch", () => {
 
     expect(useCameraStore.getState().error).toBeNull();
   });
+
+  it("an older select success after a newer select succeeded does nothing", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1" }), camera({ id: "cam-2" }), camera({ id: "cam-3" })],
+    });
+    useCameraStore.getState().setActiveCameraId("cam-1");
+    const resolves = new Map<string, (value: unknown) => void>();
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "select_active_camera"
+        ? new Promise((resolve) => {
+            resolves.set(String(args?.id), resolve);
+          })
+        : Promise.resolve(undefined),
+    );
+
+    const toB = useCameraStore.getState().selectActiveCamera("cam-2");
+    const toC = useCameraStore.getState().selectActiveCamera("cam-3");
+    resolves.get("cam-3")?.(undefined);
+    await toC;
+    resolves.get("cam-2")?.(undefined);
+    await toB;
+
+    expect(useCameraStore.getState().activeCameraId).toBe("cam-3");
+    expect(h.invoke).not.toHaveBeenCalledWith("connect_camera", { id: "cam-2" });
+    expect(h.invoke).toHaveBeenCalledWith("connect_camera", { id: "cam-3" });
+  });
 });
