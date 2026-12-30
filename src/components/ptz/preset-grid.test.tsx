@@ -621,6 +621,35 @@ describe("PresetGrid camera switch", () => {
     expect(screen.queryByText("preset save failed")).toBeNull();
   });
 
+  it("a click after the store switched but before re-render acts on the store's camera", async () => {
+    seedPresets(preset());
+    tauri.deletePreset.mockRejectedValueOnce({
+      code: "Internal",
+      message: "preset delete failed",
+      detail: null,
+    });
+    render(<PresetGrid />);
+
+    // Store moves to cam-2; no emit, so the grid still shows cam-1's tiles.
+    cameraState.cameras = [
+      ...cameraState.cameras,
+      {
+        id: "cam-2",
+        presets: [preset({ id: "cam-2-p1" })],
+        preset_offset: [0, 0, 0],
+        control: { protocol: "Uvc" },
+      },
+    ];
+    cameraState.selectionEpoch += 1;
+    cameraState.activeCameraId = "cam-2";
+
+    fireEvent.click(screen.getByTitle("Delete preset"));
+    await settle();
+
+    expect(tauri.deletePreset).toHaveBeenCalledWith("cam-2", 1);
+    expect(tauri.deletePreset).not.toHaveBeenCalledWith("cam-1", expect.anything());
+  });
+
   it("re-render with the same active camera keeps the typed name", () => {
     seedPresets(preset());
     render(<PresetGrid />);
