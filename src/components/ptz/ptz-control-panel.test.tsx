@@ -235,6 +235,7 @@ describe("PtzControlPanel", () => {
     dragStick(svg, "move", 0.1, -0.3);
     expect(tauri.setManualPtzAxes).toHaveBeenCalledTimes(1);
     expect(tauri.setManualPtzAxes).toHaveBeenLastCalledWith(0.4, 0.2, 0);
+    await settle(0); // set replied before release: no re-clear
 
     fireEvent.pointerUp(svg, { pointerId: 1 });
 
@@ -248,6 +249,56 @@ describe("PtzControlPanel", () => {
     expect(tauri.sendPtzStop).toHaveBeenCalledTimes(1);
     expect(tauri.setManualPtzAxes).toHaveBeenCalledTimes(1);
     expect(tauri.setManualPtzAxes).toHaveBeenLastCalledWith(0.4, 0.2, 0);
+  });
+
+  it("a joystick set that settles after release re-clears the manual axes", async () => {
+    let resolveSet!: () => void;
+    tauri.setManualPtzAxes.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSet = resolve;
+        }),
+    );
+    const svg = await renderLive();
+
+    dragStick(svg, "down", 0.4, 0.2);
+    fireEvent.pointerUp(svg, { pointerId: 1 });
+    expect(tauri.clearManualPtzAxes).toHaveBeenCalledTimes(1);
+
+    resolveSet();
+    await settle(0);
+
+    expect(tauri.clearManualPtzAxes).toHaveBeenCalledTimes(2);
+  });
+
+  it("a set that settles before release clears once", async () => {
+    const svg = await renderLive();
+    dragStick(svg, "down", 0.4, 0.2);
+    await settle(0);
+    fireEvent.pointerUp(svg, { pointerId: 1 });
+    await settle(0);
+    expect(tauri.clearManualPtzAxes).toHaveBeenCalledTimes(1);
+  });
+
+  it("a late set from an old drag does not clear a new drag", async () => {
+    let resolveSet!: () => void;
+    tauri.setManualPtzAxes.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSet = resolve;
+        }),
+    );
+    const svg = await renderLive();
+    dragStick(svg, "down", 0.4, 0.2);
+    fireEvent.pointerUp(svg, { pointerId: 1 });
+    await settle(100);
+    dragStick(svg, "down", -0.3, 0.1);
+    expect(tauri.setManualPtzAxes).toHaveBeenCalledTimes(2);
+
+    resolveSet();
+    await settle(0);
+
+    expect(tauri.clearManualPtzAxes).toHaveBeenCalledTimes(1);
   });
 
   it("shows getErrorMessage text when setManualPtzAxes rejects", async () => {
@@ -343,6 +394,7 @@ describe("PtzControlPanel", () => {
     expect(tauri.setManualPtzAxes).toHaveBeenCalledTimes(1);
     expect(tauri.clearManualPtzAxes).not.toHaveBeenCalled();
 
+    await settle(0); // set replied before PTZ was lost: no re-clear
     act(() => {
       useCameraStore.setState({
         cameras: [camera("None")],
