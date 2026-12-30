@@ -127,6 +127,49 @@ describe("useHotkeys", () => {
     expect(invoked("clear_manual_ptz_axes")).toHaveLength(1);
   });
 
+  it("a hold set that lands after the keyup clear does not leave the override active", async () => {
+    let resolveSet!: () => void;
+    h.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "set_manual_ptz_axes") {
+        await new Promise<void>((resolve) => {
+          resolveSet = resolve;
+        });
+      }
+      return undefined;
+    });
+    renderHook(() => useHotkeys());
+
+    dispatchKey("keydown", "ArrowLeft");
+    dispatchKey("keyup", "ArrowLeft");
+    expect(invoked("clear_manual_ptz_axes")).toHaveLength(1);
+
+    await act(async () => {
+      resolveSet();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(invoked("clear_manual_ptz_axes")).toHaveLength(2);
+    const calls = h.invoke.mock.calls;
+    expect(calls[calls.length - 1][0]).toBe("clear_manual_ptz_axes");
+  });
+
+  it("a normal hold whose set replies before keyup clears once", async () => {
+    renderHook(() => useHotkeys());
+
+    dispatchKey("keydown", "ArrowLeft");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    dispatchKey("keyup", "ArrowLeft");
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(invoked("set_manual_ptz_axes")).toHaveLength(1);
+    expect(invoked("clear_manual_ptz_axes")).toHaveLength(1);
+  });
+
   it("releases a mid-hold rebind and recording session by physical key code", () => {
     renderHook(() => useHotkeys());
 
