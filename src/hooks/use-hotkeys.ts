@@ -86,6 +86,13 @@ export function useHotkeys() {
 
   useEffect(() => {
     let intervalId: ReturnType<typeof setInterval> | null = null;
+    /** Bumped on every clear, so a set reply can tell its hold already ended. */
+    let holdGen = 0;
+
+    function sendClear() {
+      holdGen += 1;
+      void invoke("clear_manual_ptz_axes").catch(() => {});
+    }
 
     function activeHoldActions(): HoldAction[] {
       return [...new Set(heldByCodeRef.current.values())];
@@ -113,14 +120,24 @@ export function useHotkeys() {
       const active = axes.pan !== 0 || axes.tilt !== 0 || axes.zoom !== 0;
       if (active) {
         setHoldAxes(axes);
+        const gen = holdGen;
         void invoke("set_manual_ptz_axes", {
           pan: axes.pan,
           tilt: axes.tilt,
           zoom: axes.zoom,
-        }).catch(() => {});
+        }).then(
+          () => {
+            // The set may have reached the backend after the release's clear:
+            // clear again so the camera does not keep moving.
+            if (gen !== holdGen && heldByCodeRef.current.size === 0) {
+              void invoke("clear_manual_ptz_axes").catch(() => {});
+            }
+          },
+          () => {},
+        );
       } else {
         setHoldAxes(null);
-        void invoke("clear_manual_ptz_axes").catch(() => {});
+        sendClear();
         stopInterval();
       }
     }
@@ -143,7 +160,7 @@ export function useHotkeys() {
       heldByCodeRef.current.clear();
       stopInterval();
       setHoldAxes(null);
-      void invoke("clear_manual_ptz_axes").catch(() => {});
+      sendClear();
     }
 
     /** Release the hold started by this physical key (if any). */
@@ -153,7 +170,7 @@ export function useHotkeys() {
       if (heldByCodeRef.current.size === 0) {
         stopInterval();
         setHoldAxes(null);
-        void invoke("clear_manual_ptz_axes").catch(() => {});
+        sendClear();
       } else {
         pushAxes();
       }
