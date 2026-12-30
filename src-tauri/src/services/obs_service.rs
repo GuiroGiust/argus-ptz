@@ -152,15 +152,19 @@ impl ObsService {
         Ok(())
     }
 
-    /// Switch OBS scene for a camera if mapping exists and OBS is enabled.
-    pub async fn on_camera_selected(
+    /// Allocate the selection generation synchronously, before spawning a switch task.
+    pub(crate) fn begin_camera_selection(&self) -> u64 {
+        self.select_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    async fn mapped_obs_scene(
         &self,
         camera_id: &str,
         camera_name: &str,
-    ) -> Result<(), AppError> {
+    ) -> Option<(ObsSettings, String)> {
         let settings = self.settings.lock().await.clone();
         if !settings.enabled {
-            return Ok(());
+            return None;
         }
 
         let scene = settings
@@ -171,12 +175,54 @@ impl ObsService {
 
         let Some(scene_name) = scene else {
             tracing::debug!(camera_id, camera_name, "OBS: no scene mapping for camera");
+            return None;
+        };
+
+        Some((settings, scene_name))
+    }
+
+    /// Switch OBS scene for a camera if mapping exists and OBS is enabled.
+    pub async fn on_camera_selected(
+        &self,
+        camera_id: &str,
+        camera_name: &str,
+    ) -> Result<(), AppError> {
+        let Some((settings, scene_name)) = self.mapped_obs_scene(camera_id, camera_name).await
+        else {
             return Ok(());
         };
 
         // Bump before waiting so a select that arrives during connect or while
         // queued supersedes this one. The send is skipped when that happens.
-        let generation = self.select_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = self.begin_camera_selection();
+        self.apply_camera_selection(camera_id, camera_name, &settings, &scene_name, generation)
+            .await
+    }
+
+    /// Apply a scene switch for a generation allocated before the task was spawned.
+    pub(crate) async fn on_camera_selected_with_generation(
+        &self,
+        camera_id: &str,
+        camera_name: &str,
+        generation: u64,
+    ) -> Result<(), AppError> {
+        let Some((settings, scene_name)) = self.mapped_obs_scene(camera_id, camera_name).await
+        else {
+            return Ok(());
+        };
+
+        self.apply_camera_selection(camera_id, camera_name, &settings, &scene_name, generation)
+            .await
+    }
+
+    async fn apply_camera_selection(
+        &self,
+        camera_id: &str,
+        camera_name: &str,
+        settings: &ObsSettings,
+        scene_name: &str,
+        generation: u64,
+    ) -> Result<(), AppError> {
         let timeout = self.request_timeout();
         let _guard = self.switch_lock.lock().await;
         if self.select_seq.load(Ordering::SeqCst) != generation {
@@ -190,7 +236,7 @@ impl ObsService {
         }
 
         let select_seq = &self.select_seq;
-        set_current_program_scene(&settings, &scene_name, timeout, || {
+        set_current_program_scene(settings, scene_name, timeout, || {
             select_seq.load(Ordering::SeqCst) == generation
         })
         .await
@@ -225,6 +271,16 @@ impl ObsService {
     fn set_request_timeout(&self, timeout: Duration) {
         self.request_timeout_ms
             .store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_settings_for_test(&self) -> tokio::sync::MutexGuard<'_, ObsSettings> {
+        self.settings.lock().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selection_seq_for_test(&self) -> u64 {
+        self.select_seq.load(Ordering::SeqCst)
     }
 }
 
@@ -788,6 +844,47 @@ pub(crate) mod tests {
             vec!["Scene B".to_string()],
             "latest select must be the only program scene; got {recorded:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn obs_scene_generation_follows_selection_order_not_task_start() {
+        let (port, scenes) = spawn_mock_obs().await;
+        let svc = ObsService::default();
+        let mut settings = enabled_settings(port);
+        settings
+            .scene_by_camera
+            .insert("cam-a".into(), "Scene A".into());
+        settings
+            .scene_by_camera
+            .insert("cam-b".into(), "Scene B".into());
+        svc.set_settings(settings).await.expect("settings");
+
+        let mut failures = Vec::new();
+        for round in 1..=300 {
+            scenes.lock().await.clear();
+            let generation_a = svc.begin_camera_selection();
+            let generation_b = svc.begin_camera_selection();
+
+            svc.on_camera_selected_with_generation("cam-b", "Cam B", generation_b)
+                .await
+                .expect("select B");
+            svc.on_camera_selected_with_generation("cam-a", "Cam A", generation_a)
+                .await
+                .expect("select A");
+
+            let recorded = scenes.lock().await.clone();
+            if recorded != vec!["Scene B".to_string()] {
+                failures.push(format!("round {round}: recorded {recorded:?}"));
+            }
+        }
+        println!(
+            "obs_scene_generation_follows_selection_order_not_task_start: 300 rounds, {} failures",
+            failures.len()
+        );
+        for failure in &failures {
+            println!("  {failure}");
+        }
+        assert!(failures.is_empty(), "failures: {}", failures.join("; "));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

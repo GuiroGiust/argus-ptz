@@ -415,8 +415,12 @@ pub(crate) fn spawn_obs_scene_switch(
     source: ObsSwitchSource,
 ) -> tauri::async_runtime::JoinHandle<()> {
     let obs = state.obs_service.clone();
+    let generation = obs.begin_camera_selection();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = obs.on_camera_selected(&cam_id, &camera_name).await {
+        if let Err(e) = obs
+            .on_camera_selected_with_generation(&cam_id, &camera_name, generation)
+            .await
+        {
             match source {
                 ObsSwitchSource::Selector => {
                     tracing::debug!(error = %e, "OBS scene switch skipped/failed");
@@ -2115,5 +2119,65 @@ mod apply_on_connect_tests {
             .try_begin(id)
             .expect("gate is released when disconnected");
         drop(guard);
+    }
+}
+
+#[cfg(test)]
+mod obs_spawn_tests {
+    use super::{spawn_obs_scene_switch, ObsSwitchSource};
+    use crate::services::obs_service::ObsSettings;
+    use crate::state::AppState;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn spawn_obs_scene_switch_takes_generation_before_spawn() {
+        let state = AppState::default();
+        let mut settings = ObsSettings::default_local();
+        settings.enabled = true;
+        settings.port = 0;
+        settings
+            .scene_by_camera
+            .insert("cam-a".into(), "Scene A".into());
+        settings
+            .scene_by_camera
+            .insert("cam-b".into(), "Scene B".into());
+        state
+            .obs_service
+            .set_settings(settings)
+            .await
+            .expect("settings");
+
+        let before = state.obs_service.selection_seq_for_test();
+        let settings_guard = state.obs_service.lock_settings_for_test().await;
+
+        let handle_a = spawn_obs_scene_switch(
+            &state,
+            "cam-a".into(),
+            "Cam A".into(),
+            ObsSwitchSource::Selector,
+        );
+        let handle_b = spawn_obs_scene_switch(
+            &state,
+            "cam-b".into(),
+            "Cam B".into(),
+            ObsSwitchSource::Controller,
+        );
+
+        assert_eq!(
+            state.obs_service.selection_seq_for_test(),
+            before + 2,
+            "each selection must allocate its generation before the spawn returns"
+        );
+
+        drop(settings_guard);
+
+        tokio::time::timeout(Duration::from_secs(3), handle_a)
+            .await
+            .expect("cam-a switch hung")
+            .expect("cam-a task");
+        tokio::time::timeout(Duration::from_secs(3), handle_b)
+            .await
+            .expect("cam-b switch hung")
+            .expect("cam-b task");
     }
 }
