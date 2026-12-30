@@ -371,7 +371,7 @@ pub async fn remove_camera(
 type SelectorSaveFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<PersistReport, AppErrorDto>> + Send>>;
 
-fn begin_selector_camera_selection(
+pub(crate) fn begin_selector_camera_selection(
     state: &AppState,
     uuid: Uuid,
 ) -> Result<(String, u64, SelectorSaveFuture), AppErrorDto> {

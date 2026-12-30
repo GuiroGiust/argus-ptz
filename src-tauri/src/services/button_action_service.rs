@@ -143,7 +143,12 @@ impl<R: tauri::Runtime> CameraUpdatedSink for AppHandle<R> {
 async fn select_button_camera(
     state: &AppState,
     id: uuid::Uuid,
-) -> Result<(PersistReport, u64), AppError> {
+) -> Result<(PersistReport, Option<u64>), AppError> {
+    let switches_obs = state
+        .obs_service
+        .get_settings()
+        .await
+        .controller_select_switches_obs_scene;
     let (snapshot, generation) = {
         let mut mgr = state
             .camera_manager
@@ -152,7 +157,7 @@ async fn select_button_camera(
         let snapshot = mgr
             .set_active_camera_deferred(id)
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        let generation = state.obs_service.begin_camera_selection();
+        let generation = switches_obs.then(|| state.obs_service.begin_camera_selection());
         (snapshot, generation)
     };
     let report = snapshot
@@ -183,6 +188,9 @@ async fn finish_camera_select(
     let (report, generation) = select_button_camera(state, id).await?;
     emit(&id.to_string(), &report);
 
+    let Some(generation) = generation else {
+        return Ok(None);
+    };
     if !state
         .obs_service
         .get_settings()
@@ -1294,6 +1302,50 @@ mod tests {
             println!("  {failure}");
         }
         assert!(failures.is_empty(), "failures: {}", failures.join("; "));
+    }
+
+    #[tokio::test]
+    async fn controller_select_with_obs_toggle_off_preserves_pending_selector_scene() {
+        let (state, _tmpdir, cameras) = three_camera_state();
+        let (port, scenes) = crate::services::obs_service::tests::spawn_mock_obs().await;
+        obs_for(&state, port, &cameras, false).await;
+
+        let (name_a, generation_a, save_a) =
+            crate::commands::camera_commands::begin_selector_camera_selection(
+                &state,
+                cameras[1].id,
+            )
+            .expect("select A");
+        save_a.await.expect("save A");
+
+        // A's OBS switch has not started when the controller selects B.
+        let controller = finish_camera_select(&state, cameras[2].id, |_, _| {})
+            .await
+            .expect("controller select B");
+        assert!(controller.is_none());
+        assert_eq!(
+            state.camera_manager.read().unwrap().get_active_camera_id(),
+            Some(cameras[2].id)
+        );
+        assert!(scenes.lock().await.is_empty());
+
+        let handle_a = crate::commands::camera_commands::spawn_obs_scene_switch(
+            &state,
+            cameras[1].id.to_string(),
+            name_a,
+            generation_a,
+            crate::commands::camera_commands::ObsSwitchSource::Selector,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle_a)
+            .await
+            .expect("A switch hung")
+            .expect("A task");
+
+        assert_eq!(
+            *scenes.lock().await,
+            vec![format!("Scene {}", cameras[1].source_name)]
+        );
+        assert_eq!(state.obs_service.selection_seq_for_test(), generation_a);
     }
 
     #[tokio::test]
