@@ -1299,7 +1299,7 @@ describe("late failures after a camera switch", () => {
     expect(useCameraStore.getState().error).toBeNull();
   });
 
-  it("a late select failure does not show after the user moved to another camera", async () => {
+  it("the latest select's failure shows even if the selection moved meanwhile", async () => {
     useCameraStore.getState().setActiveCameraId("cam-1");
     const fail = pendingFailure("select_active_camera");
 
@@ -1308,7 +1308,7 @@ describe("late failures after a camera switch", () => {
     fail("select failed");
     await done;
 
-    expect(useCameraStore.getState().error).toBeNull();
+    expect(useCameraStore.getState().error).toBe("select failed");
   });
 
   it("a disconnect failure on the same selection still shows", async () => {
