@@ -340,7 +340,6 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     selectActiveCamera: async (id) => {
-      const startedOn = selectionToken(get());
       const request = ++selectRequestSeq;
       set((state) => {
         state.error = null;
@@ -360,10 +359,10 @@ export const useCameraStore = create<CameraStore>()(
         // Call here as well so status updates even if the event listener is late.
         void get().connectCamera(id);
       } catch (err) {
+        // Only the latest select reports; it shows even if the selection moved meanwhile.
+        if (request !== selectRequestSeq) return;
         set((state) => {
-          if (request === selectRequestSeq && isStillOn(state, startedOn)) {
-            state.error = api.getErrorMessage(err);
-          }
+          state.error = api.getErrorMessage(err);
         });
       }
     },
