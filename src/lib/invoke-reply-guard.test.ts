@@ -904,10 +904,6 @@ const COMPONENT_REPLY_BASELINE: Record<string, { count: number; reason: string }
     count: 1,
     reason: "remove_camera completion resets the form via setControlFormGen/selection setters, no stale-reply check",
   },
-  "../components/config/control-connection-form.tsx#refreshSerialPorts": {
-    count: 1,
-    reason: "list_serial_ports reply written to state with no guard",
-  },
   "../components/controller/controller-remap-dialog.tsx#handleByteProfileSaved": {
     count: 1,
     reason: "vendor profile reply written to state after byte mapper save, no guard",

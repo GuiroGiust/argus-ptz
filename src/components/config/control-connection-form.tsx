@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getErrorMessage } from "../../lib/error-message";
+import { createLatestGuard } from "../../lib/latest-request";
 import type { CameraProtocol, ControlConnectionSettings, UvcSettings } from "../../lib/constants";
 import { DEFAULTS } from "../../lib/constants";
 
@@ -60,23 +61,32 @@ export function ControlConnectionForm({
   const isNetwork = !isNone && !isSerial && !isUvc && !isNdi;
 
   const [serialPorts, setSerialPorts] = useState<SerialPortDto[]>([]);
+  const portsGuardRef = useRef(createLatestGuard());
   const [portsLoading, setPortsLoading] = useState(false);
   const [portsError, setPortsError] = useState<string | null>(null);
   // String draft so 70000 / -5 never become a non-u16 on the camera.
   const [portText, setPortText] = useState(() => portFieldText(value.port));
   const [portError, setPortError] = useState<string | null>(null);
 
+  useEffect(() => {
+    const guard = portsGuardRef.current;
+    return () => guard.invalidate();
+  }, []);
+
   const refreshSerialPorts = useCallback(async () => {
+    const token = portsGuardRef.current.begin();
     setPortsLoading(true);
     setPortsError(null);
     try {
       const list = await invoke<SerialPortDto[]>("list_serial_ports");
+      if (!portsGuardRef.current.isCurrent(token)) return;
       setSerialPorts(list ?? []);
     } catch (e) {
+      if (!portsGuardRef.current.isCurrent(token)) return;
       setSerialPorts([]);
       setPortsError(getErrorMessage(e));
     } finally {
-      setPortsLoading(false);
+      if (portsGuardRef.current.isCurrent(token)) setPortsLoading(false);
     }
   }, []);
 
