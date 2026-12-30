@@ -389,6 +389,13 @@ fn save_last_used_profiles_locked(
     Ok(())
 }
 
+/// Load (and quarantine if corrupt) the last-used mapping for the Windows input service.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn load_last_used_profiles(path: &Path) -> HashMap<String, String> {
+    let lock = controller_profile_lock();
+    load_last_used_profiles_locked(path, &lock)
+}
+
 fn record_last_used_in_dir(dir: &Path, key: &str, profile_name: &str) -> CmdResult<()> {
     let lock = controller_profile_lock();
     let path = dir.join("last_used_profiles.json");
@@ -435,7 +442,9 @@ pub async fn set_active_profile(
             let profile_name = profile_name.clone();
             // Persistence remains best-effort; activation succeeds without it.
             if let Err(e) = run_profile_io(move || {
-                let _ = record_last_used_in_dir(&dir, &key, &profile_name);
+                if let Err(e) = record_last_used_in_dir(&dir, &key, &profile_name) {
+                    tracing::warn!(error = ?e, "Failed to record last-used controller profile");
+                }
             })
             .await
             {
@@ -833,5 +842,62 @@ mod tests {
         let saved = load_last_used_for_test(&path);
         assert_eq!(saved.len(), 1);
         assert_eq!(saved.get("054C:09CC").map(String::as_str), Some("Studio A"));
+    }
+
+    #[test]
+    fn shared_last_used_load_waits_for_controller_profile_lock() {
+        for initial in ["{not json", r#"{"1234:5678":"Old"}"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("last_used_profiles.json");
+            std::fs::write(&path, initial).unwrap();
+
+            let lock = super::controller_profile_lock();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let reader_path = path.clone();
+            let reader = std::thread::spawn(move || {
+                let _ = done_tx.send(super::load_last_used_profiles(&reader_path));
+            });
+            let early = done_rx.recv_timeout(std::time::Duration::from_millis(200));
+            let while_locked = std::fs::read_to_string(&path);
+            let backups_while_locked = corrupt_backups(dir.path());
+
+            // Simulate the lock holder replacing the mapping before releasing it.
+            let written = std::fs::write(&path, r#"{"1234:5678":"New"}"#);
+            drop(lock);
+            reader.join().unwrap();
+
+            assert!(matches!(
+                early,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert_eq!(while_locked.unwrap(), initial);
+            assert!(backups_while_locked.is_empty());
+            written.unwrap();
+            let mapping = done_rx.recv().unwrap();
+            assert_eq!(mapping.get("1234:5678").map(String::as_str), Some("New"));
+            assert!(corrupt_backups(dir.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn shared_last_used_load_quarantines_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last_used_profiles.json");
+        let bad = b"{not json";
+        std::fs::write(&path, bad).unwrap();
+
+        let mapping = super::load_last_used_profiles(&path);
+        assert!(mapping.is_empty());
+        assert!(!path.exists(), "corrupt file should be renamed away");
+        let backups = corrupt_backups(dir.path());
+        assert_eq!(backups.len(), 1, "expected one corrupt backup: {backups:?}");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), bad);
+
+        super::record_last_used_in_dir(dir.path(), "1234:5678", "Studio A").unwrap();
+        let mapping = super::load_last_used_profiles(&path);
+        assert_eq!(
+            mapping.get("1234:5678").map(String::as_str),
+            Some("Studio A")
+        );
     }
 }

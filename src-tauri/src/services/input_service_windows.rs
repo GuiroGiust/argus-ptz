@@ -38,46 +38,10 @@ fn load_last_used_profiles(app: &AppHandle) -> HashMap<String, String> {
     load_last_used_profiles_from_path(&path)
 }
 
-fn quarantine_corrupt(path: &std::path::Path, reason: &str) {
-    match crate::models::persist::quarantine_corrupt_file(path, "last_used_profiles.json") {
-        Ok(backup) => tracing::warn!(
-            path = %backup.display(),
-            "Quarantined unreadable last_used_profiles.json ({reason})"
-        ),
-        Err(e) => tracing::warn!(
-            path = %path.display(),
-            "Failed to quarantine corrupt last_used_profiles.json: {e} ({reason})"
-        ),
-    }
-}
-
-/// Load the mapping at the given path. A missing file yields an empty map; an
-/// unreadable or corrupt file is renamed aside first, matching
-/// controller_commands::load_last_used_profiles_from_path, so the next save
-/// does not silently overwrite the other controllers' entries.
+/// Load the mapping at the given path by delegating to controller_commands,
+/// which reads and quarantines under the controller profile lock.
 fn load_last_used_profiles_from_path(path: &std::path::Path) -> HashMap<String, String> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
-        Err(e) => {
-            quarantine_corrupt(path, &format!("read error: {e}"));
-            return HashMap::new();
-        }
-    };
-    let json = match String::from_utf8(bytes) {
-        Ok(json) => json,
-        Err(e) => {
-            quarantine_corrupt(path, &format!("invalid UTF-8: {e}"));
-            return HashMap::new();
-        }
-    };
-    match serde_json::from_str(&json) {
-        Ok(mapping) => mapping,
-        Err(e) => {
-            quarantine_corrupt(path, &format!("parse error: {e}"));
-            HashMap::new()
-        }
-    }
+    crate::commands::controller_commands::load_last_used_profiles(path)
 }
 
 /// Get the last used profile name for a controller (key = `VID:PID`).
