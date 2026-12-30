@@ -17,6 +17,29 @@ use crate::state::AppState;
 
 type CmdResult<T> = Result<T, AppErrorDto>;
 
+static CONTROLLER_PROFILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Proof that the process-wide controller profile lock is held.
+struct ControllerProfileLock {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+fn controller_profile_lock() -> ControllerProfileLock {
+    ControllerProfileLock {
+        _guard: CONTROLLER_PROFILE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    }
+}
+
+async fn run_profile_io<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> CmdResult<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        AppError::Internal(format!("controller profile task failed: {e}")).into()
+    })
+}
+
 fn sanitize_name(name: &str) -> String {
     name.to_lowercase()
         .chars()
@@ -40,6 +63,15 @@ fn profiles_dir(app: &AppHandle) -> CmdResult<PathBuf> {
 /// trimmed name differs, refuse instead of silently overwriting it. An
 /// unreadable or unparseable existing file is overwritten as before.
 fn save_profile_to_dir(dir: &std::path::Path, profile: &ControllerProfile) -> CmdResult<()> {
+    let lock = controller_profile_lock();
+    save_profile_to_dir_locked(dir, profile, &lock)
+}
+
+fn save_profile_to_dir_locked(
+    dir: &Path,
+    profile: &ControllerProfile,
+    lock: &ControllerProfileLock,
+) -> CmdResult<()> {
     fs::create_dir_all(dir)
         .map_err(|e| AppError::Internal(format!("Failed to create profiles dir: {e}")))?;
 
@@ -60,20 +92,28 @@ fn save_profile_to_dir(dir: &std::path::Path, profile: &ControllerProfile) -> Cm
 
     let json = serde_json::to_string_pretty(&profile)
         .map_err(|e| AppError::Internal(format!("Serialization error: {e}")))?;
-    write_atomic(&path, &json)
-        .map_err(|e| AppError::Internal(format!("Failed to write profile: {e}")))?;
-    Ok(())
+    write_profile_locked(&path, &json, lock)
+        .map_err(|e| AppError::Internal(format!("Failed to write profile: {e}")).into())
+}
+
+fn write_profile_locked(
+    path: &Path,
+    json: &str,
+    _lock: &ControllerProfileLock,
+) -> std::io::Result<()> {
+    write_atomic(path, json)
 }
 
 #[tauri::command]
 pub async fn save_controller_profile(app: AppHandle, profile: ControllerProfile) -> CmdResult<()> {
     let dir = profiles_dir(&app)?;
-    save_profile_to_dir(&dir, &profile)?;
+    let controller_id = profile.controller_id.clone();
+    run_profile_io(move || save_profile_to_dir(&dir, &profile)).await??;
 
     // Register the controller display name so connect/disconnect sounds play
     let state = app.state::<AppState>();
     if let Ok(mut names) = state.configured_controller_names.write() {
-        names.insert(profile.controller_id);
+        names.insert(controller_id);
     }
 
     Ok(())
@@ -287,16 +327,7 @@ fn last_used_profiles_path(app: &AppHandle) -> CmdResult<PathBuf> {
     Ok(dir)
 }
 
-/// Load the last-used-profiles mapping from disk (key = VID:PID, value = profile name).
-fn load_last_used_profiles(app: &AppHandle) -> HashMap<String, String> {
-    let path = match last_used_profiles_path(app) {
-        Ok(p) => p,
-        Err(_) => return HashMap::new(),
-    };
-    load_last_used_profiles_from_path(&path)
-}
-
-fn quarantine_corrupt(path: &Path, reason: &str) {
+fn quarantine_corrupt(path: &Path, reason: &str, _lock: &ControllerProfileLock) {
     match crate::models::persist::quarantine_corrupt_file(path, "last_used_profiles.json") {
         Ok(backup) => tracing::warn!(
             path = %backup.display(),
@@ -309,47 +340,61 @@ fn quarantine_corrupt(path: &Path, reason: &str) {
     }
 }
 
-/// Load the mapping at the given path. A missing file yields an empty map; an
+/// Load the mapping at the given path for read-modify-write. A missing file yields an empty map; an
 /// unreadable or corrupt file is renamed aside with a .corrupt-<unix_secs>
 /// suffix first so the next save does not silently overwrite the other
 /// controllers' entries.
-fn load_last_used_profiles_from_path(path: &Path) -> HashMap<String, String> {
+fn load_last_used_profiles_locked(
+    path: &Path,
+    lock: &ControllerProfileLock,
+) -> HashMap<String, String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
         Err(e) => {
-            quarantine_corrupt(path, &format!("read error: {e}"));
+            quarantine_corrupt(path, &format!("read error: {e}"), lock);
             return HashMap::new();
         }
     };
     let json = match String::from_utf8(bytes) {
         Ok(json) => json,
         Err(e) => {
-            quarantine_corrupt(path, &format!("invalid UTF-8: {e}"));
+            quarantine_corrupt(path, &format!("invalid UTF-8: {e}"), lock);
             return HashMap::new();
         }
     };
     match serde_json::from_str(&json) {
         Ok(mapping) => mapping,
         Err(e) => {
-            quarantine_corrupt(path, &format!("parse error: {e}"));
+            quarantine_corrupt(path, &format!("parse error: {e}"), lock);
             HashMap::new()
         }
     }
 }
 
 /// Save the last-used-profiles mapping to disk
-fn save_last_used_profiles(app: &AppHandle, mapping: &HashMap<String, String>) -> CmdResult<()> {
-    let path = last_used_profiles_path(app)?;
+fn save_last_used_profiles_locked(
+    path: &Path,
+    mapping: &HashMap<String, String>,
+    lock: &ControllerProfileLock,
+) -> CmdResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| AppError::Internal(format!("Failed to create app data dir: {e}")))?;
     }
     let json = serde_json::to_string_pretty(mapping)
         .map_err(|e| AppError::Internal(format!("Serialization error: {e}")))?;
-    write_atomic(&path, &json)
+    write_profile_locked(path, &json, lock)
         .map_err(|e| AppError::Internal(format!("Failed to write last-used profiles: {e}")))?;
     Ok(())
+}
+
+fn record_last_used_in_dir(dir: &Path, key: &str, profile_name: &str) -> CmdResult<()> {
+    let lock = controller_profile_lock();
+    let path = dir.join("last_used_profiles.json");
+    let mut mapping = load_last_used_profiles_locked(&path, &lock);
+    mapping.insert(key.to_string(), profile_name.to_string());
+    save_last_used_profiles_locked(&path, &mapping, &lock)
 }
 
 #[tauri::command]
@@ -362,11 +407,21 @@ pub async fn set_active_profile(
     // Load profile from disk
     let mut path = profiles_dir(&app)?;
     path.push(format!("{}.json", sanitize_name(&profile_name)));
-    let json = fs::read_to_string(&path)
-        .map_err(|e| AppError::Internal(format!("Failed to read profile '{profile_name}': {e}")))?;
-    let profile: ControllerProfile = serde_json::from_str(&json).map_err(|e| {
-        AppError::ProfileParseError(format!("Failed to parse profile '{profile_name}': {e}"))
-    })?;
+    let profile = {
+        let profile_name = profile_name.clone();
+        run_profile_io(move || -> CmdResult<ControllerProfile> {
+            let json = fs::read_to_string(&path).map_err(|e| {
+                AppError::Internal(format!("Failed to read profile '{profile_name}': {e}"))
+            })?;
+            serde_json::from_str(&json).map_err(|e| {
+                AppError::ProfileParseError(format!(
+                    "Failed to parse profile '{profile_name}': {e}"
+                ))
+                .into()
+            })
+        })
+        .await??
+    };
 
     // Runtime map is per connected instance (full controller_id).
     if let Ok(mut profiles) = state.active_profiles.write() {
@@ -375,9 +430,19 @@ pub async fn set_active_profile(
 
     // Persist last-used under stable VID:PID so auto-activate works after restart.
     let key = stable_controller_key(&controller_id);
-    let mut mapping = load_last_used_profiles(&app);
-    mapping.insert(key, profile_name.clone());
-    let _ = save_last_used_profiles(&app, &mapping);
+    if let Ok(path) = last_used_profiles_path(&app) {
+        if let Some(dir) = path.parent().map(Path::to_path_buf) {
+            let profile_name = profile_name.clone();
+            // Persistence remains best-effort; activation succeeds without it.
+            if let Err(e) = run_profile_io(move || {
+                let _ = record_last_used_in_dir(&dir, &key, &profile_name);
+            })
+            .await
+            {
+                tracing::warn!(error = ?e, "Failed to record last-used controller profile");
+            }
+        }
+    }
 
     let _ = app.emit(
         crate::events::ACTIVE_PROFILE_CHANGED,
@@ -598,7 +663,7 @@ mod tests {
     fn missing_last_used_profiles_returns_empty_without_backup() {
         let path = last_used_path("lup_missing");
         let dir = path.parent().unwrap();
-        assert!(super::load_last_used_profiles_from_path(&path).is_empty());
+        assert!(load_last_used_for_test(&path).is_empty());
         assert!(!path.exists());
         assert!(corrupt_backups(dir).is_empty());
         let _ = std::fs::remove_dir_all(dir);
@@ -613,7 +678,7 @@ mod tests {
             let path = last_used_path(label);
             let dir = path.parent().unwrap();
             std::fs::write(&path, &contents).unwrap();
-            assert!(super::load_last_used_profiles_from_path(&path).is_empty());
+            assert!(load_last_used_for_test(&path).is_empty());
             assert!(!path.exists(), "corrupt file should be renamed away");
             let backups = corrupt_backups(dir);
             assert_eq!(backups.len(), 1, "expected one corrupt backup: {backups:?}");
@@ -636,7 +701,7 @@ mod tests {
             .unwrap();
         }
         std::fs::write(&path, "[1,2]").unwrap();
-        assert!(super::load_last_used_profiles_from_path(&path).is_empty());
+        assert!(load_last_used_for_test(&path).is_empty());
         assert!(!path.exists());
         let suffixed: Vec<_> = corrupt_backups(dir)
             .into_iter()
@@ -658,7 +723,7 @@ mod tests {
         let dir = path.parent().unwrap();
         let contents = r#"{"1234:5678":"Studio A"}"#;
         std::fs::write(&path, contents).unwrap();
-        let mapping = super::load_last_used_profiles_from_path(&path);
+        let mapping = load_last_used_for_test(&path);
         assert_eq!(
             mapping.get("1234:5678").map(String::as_str),
             Some("Studio A")
@@ -666,5 +731,107 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
         assert!(corrupt_backups(dir).is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn load_last_used_for_test(path: &Path) -> std::collections::HashMap<String, String> {
+        let lock = super::controller_profile_lock();
+        super::load_last_used_profiles_locked(path, &lock)
+    }
+
+    #[test]
+    fn concurrent_last_used_profile_writes_keep_both_controllers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last_used_profiles.json");
+        let barrier = std::sync::Barrier::new(3);
+        let rounds = 20;
+        let mut failure = None;
+
+        std::thread::scope(|scope| {
+            for (key, name) in [("054C:09CC", "Studio A"), ("045E:028E", "Studio B")] {
+                let (dir, barrier) = (dir.path(), &barrier);
+                scope.spawn(move || {
+                    for _ in 0..rounds {
+                        barrier.wait();
+                        let _ = super::record_last_used_in_dir(dir, key, name);
+                        barrier.wait();
+                    }
+                });
+            }
+            for round in 0..rounds {
+                let reset = std::fs::remove_file(&path);
+                let reset_ok = reset.is_ok()
+                    || reset.unwrap_err().kind() == std::io::ErrorKind::NotFound;
+                barrier.wait();
+                barrier.wait();
+                let saved: std::collections::HashMap<String, String> = std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+                if failure.is_none()
+                    && (!reset_ok
+                        || saved.get("054C:09CC").map(String::as_str) != Some("Studio A")
+                        || saved.get("045E:028E").map(String::as_str) != Some("Studio B"))
+                {
+                    failure = Some((round, saved));
+                }
+            }
+        });
+        assert!(failure.is_none(), "lost last-used profile: {failure:?}");
+    }
+
+    #[test]
+    fn concurrent_profile_saves_with_colliding_file_names_do_not_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(3);
+        let rounds = 20;
+        let results = std::sync::Mutex::new(Vec::new());
+        let mut failures = Vec::new();
+
+        std::thread::scope(|scope| {
+            for name in ["Studio A", "studio-a"] {
+                let (dir, barrier, results) = (dir.path(), &barrier, &results);
+                scope.spawn(move || {
+                    for _ in 0..rounds {
+                        barrier.wait();
+                        let result = save_profile_to_dir(dir, &profile(name, name));
+                        results.lock().unwrap().push((name, result.is_ok()));
+                        barrier.wait();
+                    }
+                });
+            }
+            for round in 0..rounds {
+                barrier.wait();
+                barrier.wait();
+                let done = std::mem::take(&mut *results.lock().unwrap());
+                let winners: Vec<_> = done.iter().filter(|(_, ok)| *ok).map(|(n, _)| *n).collect();
+                let saved = std::fs::read(dir.path().join("studio_a.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<ControllerProfile>(&b).ok());
+                if winners.len() != 1
+                    || saved.as_ref().map(|p| p.name.as_str()) != winners.first().copied()
+                {
+                    failures.push(format!("round {round}: {done:?}, saved {:?}", saved.map(|p| p.name)));
+                }
+                let _ = std::fs::remove_file(dir.path().join("studio_a.json"));
+            }
+        });
+        assert!(failures.is_empty(), "colliding saves: {failures:?}");
+    }
+
+    #[test]
+    fn recording_last_used_profile_quarantines_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last_used_profiles.json");
+        let bad = b"{not json";
+        std::fs::write(&path, bad).unwrap();
+
+        super::record_last_used_in_dir(dir.path(), "054C:09CC", "Studio A").unwrap();
+
+        let backups = corrupt_backups(dir.path());
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), bad);
+        let saved = load_last_used_for_test(&path);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved.get("054C:09CC").map(String::as_str), Some("Studio A"));
     }
 }
