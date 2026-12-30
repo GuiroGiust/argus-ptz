@@ -368,6 +368,28 @@ pub async fn remove_camera(
     Ok(())
 }
 
+type SelectorSaveFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<PersistReport, AppErrorDto>> + Send>>;
+
+fn begin_selector_camera_selection(
+    state: &AppState,
+    uuid: Uuid,
+) -> Result<(String, u64, SelectorSaveFuture), AppErrorDto> {
+    let mut mgr = state
+        .camera_manager
+        .write()
+        .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
+    let snapshot = mgr
+        .set_active_camera_deferred(uuid)
+        .map_err(AppErrorDto::from)?;
+    let generation = state.obs_service.begin_camera_selection();
+    let name = mgr
+        .get_camera(&uuid)
+        .map(|c| c.source_name.clone())
+        .unwrap_or_default();
+    Ok((name, generation, Box::pin(snapshot.save_blocking())))
+}
+
 #[tauri::command]
 pub async fn select_active_camera(
     app: AppHandle,
@@ -377,25 +399,18 @@ pub async fn select_active_camera(
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| AppErrorDto::from(AppError::Internal(format!("Invalid UUID: {id}"))))?;
 
-    let (camera_name, snapshot) = {
-        let mut mgr = state
-            .camera_manager
-            .write()
-            .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
-        let snapshot = mgr
-            .set_active_camera_deferred(uuid)
-            .map_err(AppErrorDto::from)?;
-        let name = mgr
-            .get_camera(&uuid)
-            .map(|c| c.source_name.clone())
-            .unwrap_or_default();
-        (name, snapshot)
-    };
-    let report = snapshot.save_blocking().await?;
+    let (camera_name, generation, save) = begin_selector_camera_selection(&state, uuid)?;
+    let report = save.await?;
 
     emit_camera_mutation(&app, crate::events::CAMERA_SELECTED, &id, &report);
 
-    spawn_obs_scene_switch(&state, id, camera_name, ObsSwitchSource::Selector);
+    spawn_obs_scene_switch(
+        &state,
+        id,
+        camera_name,
+        generation,
+        ObsSwitchSource::Selector,
+    );
 
     Ok(())
 }
@@ -412,10 +427,10 @@ pub(crate) fn spawn_obs_scene_switch(
     state: &AppState,
     cam_id: String,
     camera_name: String,
+    generation: u64,
     source: ObsSwitchSource,
 ) -> tauri::async_runtime::JoinHandle<()> {
     let obs = state.obs_service.clone();
-    let generation = obs.begin_camera_selection();
     tauri::async_runtime::spawn(async move {
         if let Err(e) = obs
             .on_camera_selected_with_generation(&cam_id, &camera_name, generation)
@@ -2124,10 +2139,13 @@ mod apply_on_connect_tests {
 
 #[cfg(test)]
 mod obs_spawn_tests {
-    use super::{spawn_obs_scene_switch, ObsSwitchSource};
+    use super::{begin_selector_camera_selection, spawn_obs_scene_switch, ObsSwitchSource};
+    use crate::models::CameraSource;
     use crate::services::obs_service::ObsSettings;
+    use crate::services::CameraManager;
     use crate::state::AppState;
     use std::time::Duration;
+    use uuid::Uuid;
 
     #[tokio::test]
     async fn spawn_obs_scene_switch_takes_generation_before_spawn() {
@@ -2149,24 +2167,33 @@ mod obs_spawn_tests {
 
         let before = state.obs_service.selection_seq_for_test();
         let settings_guard = state.obs_service.lock_settings_for_test().await;
+        let generation_a = state.obs_service.begin_camera_selection();
+        let generation_b = state.obs_service.begin_camera_selection();
+        assert_eq!(
+            (generation_a, generation_b),
+            (before + 1, before + 2),
+            "each selection allocates before spawning"
+        );
 
         let handle_a = spawn_obs_scene_switch(
             &state,
             "cam-a".into(),
             "Cam A".into(),
+            generation_a,
             ObsSwitchSource::Selector,
         );
         let handle_b = spawn_obs_scene_switch(
             &state,
             "cam-b".into(),
             "Cam B".into(),
+            generation_b,
             ObsSwitchSource::Controller,
         );
 
         assert_eq!(
             state.obs_service.selection_seq_for_test(),
             before + 2,
-            "each selection must allocate its generation before the spawn returns"
+            "spawning must not allocate another generation"
         );
 
         drop(settings_guard);
@@ -2179,5 +2206,90 @@ mod obs_spawn_tests {
             .await
             .expect("cam-b switch hung")
             .expect("cam-b task");
+    }
+
+    #[tokio::test]
+    async fn selector_scene_follows_newest_selection_when_completed_first() {
+        let state = AppState::default();
+        let tmpdir = tempfile::tempdir().expect("tempdir");
+        let cameras = ["Camera 2", "Camera 3"].map(|name| CameraSource {
+            id: Uuid::new_v4(),
+            source_name: name.into(),
+            ..Default::default()
+        });
+        {
+            let mut mgr = state.camera_manager.write().expect("manager");
+            *mgr = CameraManager::load(tmpdir.path().to_path_buf()).expect("load");
+            for camera in &cameras {
+                mgr.add_camera(camera.clone()).expect("add camera");
+            }
+        }
+        let (port, scenes) = crate::services::obs_service::tests::spawn_mock_obs().await;
+        let mut settings = ObsSettings::default_local();
+        settings.enabled = true;
+        settings.port = port;
+        for camera in &cameras {
+            settings.scene_by_camera.insert(
+                camera.source_name.clone(),
+                format!("Scene {}", camera.source_name),
+            );
+        }
+        state
+            .obs_service
+            .set_settings(settings)
+            .await
+            .expect("settings");
+
+        let (name_a, generation_a, save_a) =
+            begin_selector_camera_selection(&state, cameras[0].id).expect("select A");
+        let (name_b, generation_b, save_b) =
+            begin_selector_camera_selection(&state, cameras[1].id).expect("select B");
+        assert_eq!(generation_b, generation_a + 1);
+
+        let before_failed_select = state.obs_service.selection_seq_for_test();
+        assert!(begin_selector_camera_selection(&state, Uuid::new_v4()).is_err());
+        assert_eq!(
+            state.obs_service.selection_seq_for_test(),
+            before_failed_select,
+            "a failed camera selection must not allocate a generation"
+        );
+
+        save_b.await.expect("save B");
+        let handle_b = spawn_obs_scene_switch(
+            &state,
+            cameras[1].id.to_string(),
+            name_b,
+            generation_b,
+            ObsSwitchSource::Selector,
+        );
+        tokio::time::timeout(Duration::from_secs(3), handle_b)
+            .await
+            .expect("B switch hung")
+            .expect("B task");
+
+        save_a.await.expect("save A");
+        let handle_a = spawn_obs_scene_switch(
+            &state,
+            cameras[0].id.to_string(),
+            name_a,
+            generation_a,
+            ObsSwitchSource::Selector,
+        );
+        tokio::time::timeout(Duration::from_secs(3), handle_a)
+            .await
+            .expect("A switch hung")
+            .expect("A task");
+
+        assert_eq!(
+            state.obs_service.selection_seq_for_test(),
+            generation_b,
+            "selector switching must not allocate another generation"
+        );
+        assert_eq!(
+            state.camera_manager.read().unwrap().get_active_camera_id(),
+            Some(cameras[1].id)
+        );
+        let recorded = scenes.lock().await.clone();
+        assert_eq!(recorded, vec!["Scene Camera 3".to_string()]);
     }
 }

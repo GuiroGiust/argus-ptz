@@ -35,9 +35,10 @@ pub async fn obs_set_scene_for_camera(
     camera_id: String,
     camera_name: String,
 ) -> CmdResult<()> {
+    let generation = state.obs_service.begin_camera_selection();
     state
         .obs_service
-        .on_camera_selected(&camera_id, &camera_name)
+        .on_camera_selected_with_generation(&camera_id, &camera_name, generation)
         .await
         .map_err(AppErrorDto::from)
 }
