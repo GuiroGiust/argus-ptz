@@ -239,11 +239,10 @@ async fn execute_camera_select_action(
                 if cameras.is_empty() {
                     return Ok(None);
                 }
-                let active = mgr.get_active_camera_id();
-                let idx = active
-                    .and_then(|id| cameras.iter().position(|c| c.id == id))
-                    .unwrap_or(0);
-                cameras[(idx + 1) % cameras.len()].id
+                let idx = mgr
+                    .get_active_camera_id()
+                    .and_then(|id| cameras.iter().position(|c| c.id == id));
+                cameras[idx.map_or(0, |i| (i + 1) % cameras.len())].id
             };
             finish_camera_select(state, next_id, emit).await
         }
@@ -1169,6 +1168,64 @@ mod tests {
             );
             task.expect("scene switch spawned").await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn camera_next_with_no_active_camera_selects_first() {
+        let (state, _tmpdir, cameras) = three_camera_state();
+        state.camera_manager.write().unwrap().clear_active_camera();
+        assert_eq!(
+            state.camera_manager.read().unwrap().get_active_camera_id(),
+            None
+        );
+
+        execute_camera_select_action(&state, "Camera Next", |_, _| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state.camera_manager.read().unwrap().get_active_camera_id(),
+            Some(cameras[0].id)
+        );
+    }
+
+    #[tokio::test]
+    async fn camera_previous_with_no_active_camera_selects_last() {
+        let (state, _tmpdir, cameras) = three_camera_state();
+        state.camera_manager.write().unwrap().clear_active_camera();
+        assert_eq!(
+            state.camera_manager.read().unwrap().get_active_camera_id(),
+            None
+        );
+
+        execute_camera_select_action(&state, "Camera Previous", |_, _| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state.camera_manager.read().unwrap().get_active_camera_id(),
+            Some(cameras[2].id)
+        );
+    }
+
+    #[tokio::test]
+    async fn camera_next_wraps_from_last_to_first() {
+        let (state, _tmpdir, cameras) = three_camera_state();
+        state
+            .camera_manager
+            .write()
+            .unwrap()
+            .set_active_camera(cameras[2].id)
+            .unwrap();
+
+        execute_camera_select_action(&state, "Camera Next", |_, _| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state.camera_manager.read().unwrap().get_active_camera_id(),
+            Some(cameras[0].id)
+        );
     }
 
     #[test]
