@@ -8,7 +8,7 @@ const h = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke }));
 
 import type { CameraPreset, CameraSource } from "../lib/constants";
-import { isStillOn, selectionToken, useCameraStore } from "./camera-store";
+import { isStillOn, selectionToken, selectionTokenFor, useCameraStore } from "./camera-store";
 
 const dto = { code: "Internal", message: "camera unavailable", detail: null };
 
@@ -1261,5 +1261,15 @@ describe("camera selection epoch", () => {
     useCameraStore.getState().upsertCamera(camera({ id: "cam-a", is_active: true }));
 
     expect(isStillOn(useCameraStore.getState(), token)).toBe(true);
+  });
+
+  it("selectionTokenFor is null unless the rendered camera is the active one", () => {
+    useCameraStore.getState().setActiveCameraId("cam-a");
+    const state = useCameraStore.getState();
+    expect(selectionTokenFor(state, "cam-b")).toBeNull();
+    expect(selectionTokenFor(state, null)).toBeNull();
+    expect(selectionTokenFor(state, "cam-a")).toEqual(selectionToken(state));
+    useCameraStore.getState().setActiveCameraId(null);
+    expect(selectionTokenFor(useCameraStore.getState(), null)).toBeNull();
   });
 });

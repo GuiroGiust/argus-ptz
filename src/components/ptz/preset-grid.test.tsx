@@ -118,10 +118,10 @@ vi.mock("../../stores/camera-store", async () => {
     },
     { getState: () => cameraState },
   );
-  const { isStillOn, selectionToken } = await vi.importActual<
+  const { isStillOn, selectionTokenFor } = await vi.importActual<
     typeof import("../../stores/camera-store")
   >("../../stores/camera-store");
-  return { useCameraStore, isStillOn, selectionToken };
+  return { useCameraStore, isStillOn, selectionTokenFor };
 });
 
 function restoreCamera() {
@@ -621,33 +621,45 @@ describe("PresetGrid camera switch", () => {
     expect(screen.queryByText("preset save failed")).toBeNull();
   });
 
-  it("a click after the store switched but before re-render acts on the store's camera", async () => {
-    seedPresets(preset());
-    tauri.deletePreset.mockRejectedValueOnce({
-      code: "Internal",
-      message: "preset delete failed",
-      detail: null,
-    });
-    render(<PresetGrid />);
-
-    // Store moves to cam-2; no emit, so the grid still shows cam-1's tiles.
+  /** Store moves to cam-2 without an emit, so the grid still shows cam-1's tiles. */
+  function switchStoreWithoutRender() {
     cameraState.cameras = [
       ...cameraState.cameras,
       {
         id: "cam-2",
-        presets: [preset({ id: "cam-2-p1" })],
+        presets: [preset({ id: "cam-2-p1", name: "Gate" })],
         preset_offset: [0, 0, 0],
         control: { protocol: "Uvc" },
       },
     ];
     cameraState.selectionEpoch += 1;
     cameraState.activeCameraId = "cam-2";
+  }
+
+  it("a delete click after the store switched but before re-render does nothing", async () => {
+    seedPresets(preset());
+    render(<PresetGrid />);
+    switchStoreWithoutRender();
 
     fireEvent.click(screen.getByTitle("Delete preset"));
     await settle();
 
-    expect(tauri.deletePreset).toHaveBeenCalledWith("cam-2", 1);
-    expect(tauri.deletePreset).not.toHaveBeenCalledWith("cam-1", expect.anything());
+    expect(tauri.deletePreset).not.toHaveBeenCalled();
+    expect(cameraState.upsertCamera).not.toHaveBeenCalled();
+    expect(cameraState.cameras.find((c) => c.id === "cam-2")?.presets).toEqual([
+      preset({ id: "cam-2-p1", name: "Gate" }),
+    ]);
+  });
+
+  it("a recall click after the store switched but before re-render does nothing", async () => {
+    seedPresets(preset());
+    render(<PresetGrid />);
+    switchStoreWithoutRender();
+
+    fireEvent.click(screen.getByTitle("Recall Wide"));
+    await settle();
+
+    expect(tauri.recallPreset).not.toHaveBeenCalled();
   });
 
   it("re-render with the same active camera keeps the typed name", () => {

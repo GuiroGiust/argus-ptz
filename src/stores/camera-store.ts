@@ -532,6 +532,16 @@ export function selectionToken(state: CameraSelection): SelectionToken {
   return { id: state.activeCameraId, epoch: state.selectionEpoch };
 }
 
+/** A token for the camera a component rendered; null if the store has moved on or nothing is selected. */
+export function selectionTokenFor(
+  state: CameraSelection,
+  renderedCameraId: string | null,
+): (SelectionToken & { id: string }) | null {
+  const id = state.activeCameraId;
+  if (id === null || renderedCameraId === null || id !== renderedCameraId) return null;
+  return { id, epoch: state.selectionEpoch };
+}
+
 /** True only if the same selection is current: A -> B -> A is a new selection. */
 export function isStillOn(state: CameraSelection, token: SelectionToken): boolean {
   return state.activeCameraId === token.id && state.selectionEpoch === token.epoch;
