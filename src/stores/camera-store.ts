@@ -57,6 +57,12 @@ let addInFlightCount = 0;
 let fetchInFlightCount = 0;
 /** Bumped per selectActiveCamera call; only the latest select may report its failure. */
 let selectRequestSeq = 0;
+/**
+ * Cameras asked for by overlapping selects since the latest one last settled.
+ * A backend camera-selected event for one of them is not the user moving away.
+ */
+const selectBurstIds = new Set<string>();
+let selectsInFlight = 0;
 
 function plainCamera(source: CameraSource): CameraSource {
   return JSON.parse(JSON.stringify(source)) as CameraSource;
@@ -342,6 +348,9 @@ export const useCameraStore = create<CameraStore>()(
     selectActiveCamera: async (id) => {
       const startedOn = selectionToken(get());
       const request = ++selectRequestSeq;
+      if (selectsInFlight === 0) selectBurstIds.clear();
+      selectsInFlight += 1;
+      selectBurstIds.add(id);
       set((state) => {
         state.error = null;
       });
@@ -349,6 +358,7 @@ export const useCameraStore = create<CameraStore>()(
         await api.selectActiveCamera(id);
         // A newer select was requested meanwhile: this success is stale.
         if (request !== selectRequestSeq) return;
+        selectBurstIds.clear();
         noteActiveDuringLoad(id);
         set((state) => {
           state.cameras.forEach((c) => {
@@ -360,11 +370,19 @@ export const useCameraStore = create<CameraStore>()(
         // Call here as well so status updates even if the event listener is late.
         void get().connectCamera(id);
       } catch (err) {
+        if (request !== selectRequestSeq) return;
+        const burst = new Set(selectBurstIds);
+        selectBurstIds.clear();
         set((state) => {
-          if (request === selectRequestSeq && isStillOn(state, startedOn)) {
+          // Show the latest select's failure unless the user moved to a camera
+          // no overlapping select asked for.
+          const movedBySelect = state.activeCameraId !== null && burst.has(state.activeCameraId);
+          if (isStillOn(state, startedOn) || movedBySelect) {
             state.error = api.getErrorMessage(err);
           }
         });
+      } finally {
+        selectsInFlight -= 1;
       }
     },
 

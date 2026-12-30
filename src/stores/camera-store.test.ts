@@ -1366,4 +1366,28 @@ describe("late failures after a camera switch", () => {
     expect(h.invoke).not.toHaveBeenCalledWith("connect_camera", { id: "cam-2" });
     expect(h.invoke).toHaveBeenCalledWith("connect_camera", { id: "cam-3" });
   });
+
+  it("the latest select failure shows after an overlapping select moved the selection", async () => {
+    useCameraStore.getState().setActiveCameraId("cam-1");
+    const replies = new Map<string, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "select_active_camera"
+        ? new Promise((resolve, reject) => {
+            replies.set(String(args?.id), { resolve, reject });
+          })
+        : Promise.resolve(undefined),
+    );
+
+    const toB = useCameraStore.getState().selectActiveCamera("cam-2");
+    const toC = useCameraStore.getState().selectActiveCamera("cam-3");
+    replies.get("cam-2")?.resolve(undefined);
+    await toB;
+    // Backend camera-selected event for B.
+    useCameraStore.getState().applyActiveCameraId("cam-2");
+    replies.get("cam-3")?.reject({ code: "Internal", message: "select C failed", detail: null });
+    await toC;
+
+    expect(useCameraStore.getState().activeCameraId).toBe("cam-2");
+    expect(useCameraStore.getState().error).toBe("select C failed");
+  });
 });
