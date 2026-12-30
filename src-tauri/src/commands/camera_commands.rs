@@ -395,16 +395,38 @@ pub async fn select_active_camera(
 
     emit_camera_mutation(&app, crate::events::CAMERA_SELECTED, &id, &report);
 
-    // Fire-and-forget OBS scene switch when enabled + mapped.
-    let obs = state.obs_service.clone();
-    let cam_id = id.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = obs.on_camera_selected(&cam_id, &camera_name).await {
-            tracing::debug!(error = %e, "OBS scene switch skipped/failed");
-        }
-    });
+    spawn_obs_scene_switch(&state, id, camera_name, ObsSwitchSource::Selector);
 
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ObsSwitchSource {
+    Selector,
+    Controller,
+}
+
+/// Fire-and-forget OBS scene switch when enabled + mapped.
+/// Shared by the in-app selector and controller camera selection.
+pub(crate) fn spawn_obs_scene_switch(
+    state: &AppState,
+    cam_id: String,
+    camera_name: String,
+    source: ObsSwitchSource,
+) -> tauri::async_runtime::JoinHandle<()> {
+    let obs = state.obs_service.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = obs.on_camera_selected(&cam_id, &camera_name).await {
+            match source {
+                ObsSwitchSource::Selector => {
+                    tracing::debug!(error = %e, "OBS scene switch skipped/failed");
+                }
+                ObsSwitchSource::Controller => {
+                    tracing::warn!(error = %e, "OBS scene switch skipped/failed");
+                }
+            }
+        }
+    })
 }
 
 #[tauri::command]
