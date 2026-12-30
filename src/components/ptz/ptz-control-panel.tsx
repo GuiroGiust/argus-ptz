@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useTauri } from "../../hooks/use-tauri";
-import { useCameraStore } from "../../stores/camera-store";
+import { isStillOn, selectionToken, useCameraStore } from "../../stores/camera-store";
 import { useControllerStore } from "../../stores/controller-store";
 import { useHotkeyStore } from "../../stores/hotkey-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -199,9 +199,9 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
       if (!canPtz) return;
       setPtzError(null);
       mouseAxesRef.current = { pan: p, tilt: t, zoom: z };
-      const startedOn = useCameraStore.getState().activeCameraId;
+      const startedOn = selectionToken(useCameraStore.getState());
       void setManualPtzAxes(p, t, z).catch((err) => {
-        if (useCameraStore.getState().activeCameraId !== startedOn) return;
+        if (!isStillOn(useCameraStore.getState(), startedOn)) return;
         setPtzError(getErrorMessage(err));
       });
     },
@@ -230,9 +230,9 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
     // stale axes armed; the head stop is only valid while this camera can PTZ.
     void clearManualPtzAxes().catch(() => {});
     if (!canPtz) return;
-    const startedOn = useCameraStore.getState().activeCameraId;
+    const startedOn = selectionToken(useCameraStore.getState());
     void sendPtzStop().catch((err) => {
-      if (useCameraStore.getState().activeCameraId !== startedOn) return;
+      if (!isStillOn(useCameraStore.getState(), startedOn)) return;
       setPtzError(getErrorMessage(err));
     });
   }, [canPtz, clearManualPtzAxes, sendPtzStop, getErrorMessage]);
@@ -242,9 +242,9 @@ export function PtzControlPanel({ compact = false }: PtzControlPanelProps) {
     (action: string) => {
       if (!canPtz) return;
       setPtzError(null);
-      const startedOn = useCameraStore.getState().activeCameraId;
+      const startedOn = selectionToken(useCameraStore.getState());
       void dispatchButtonAction(action).catch((err) => {
-        if (useCameraStore.getState().activeCameraId !== startedOn) return;
+        if (!isStillOn(useCameraStore.getState(), startedOn)) return;
         setPtzError(getErrorMessage(err));
       });
     },
