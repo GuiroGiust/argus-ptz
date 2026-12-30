@@ -19,6 +19,7 @@ const LOADED = {
   port: 4444,
   password: "secret",
   scene_by_camera: { "cam-1": "Wide" },
+  controller_select_switches_obs_scene: false,
 };
 
 function deferred<T>() {
@@ -145,6 +146,7 @@ describe("ObsSettingsPanel", () => {
         port: 4456,
         password: "pw",
         scene_by_camera: { "cam-1": "Wide" },
+        controller_select_switches_obs_scene: false,
       },
     });
   });
@@ -256,5 +258,67 @@ describe("ObsSettingsPanel", () => {
     expect(screen.queryByText("Saved. connected")).toBeNull();
     expect(screen.queryByText("Testing…")).toBeNull();
     expect(field("Host").value).toBe("obs.local");
+  });
+
+  function controllerToggle(): HTMLInputElement {
+    const input = screen.getByRole("checkbox", { name: /controller selects a camera/ });
+    if (!(input instanceof HTMLInputElement)) throw new Error("toggle is not an input");
+    return input;
+  }
+
+  it("the controller scene toggle is off by default and for settings without the field", async () => {
+    const { controller_select_switches_obs_scene: _omit, ...legacy } = LOADED;
+    const pending = deferred<typeof legacy>();
+    invoke.mockImplementation((cmd: string) =>
+      cmd === "get_obs_settings" ? pending.promise : Promise.resolve(),
+    );
+    render(<ObsSettingsPanel />);
+    expect(controllerToggle().checked).toBe(false);
+
+    await act(async () => {
+      pending.resolve(legacy);
+      await pending.promise;
+    });
+    expect(field("Host").value).toBe("10.0.0.8");
+    expect(controllerToggle().checked).toBe(false);
+  });
+
+  it("a save keeps the controller scene toggle true", async () => {
+    invoke.mockImplementation((cmd: string) =>
+      cmd === "get_obs_settings"
+        ? Promise.resolve({ ...LOADED, controller_select_switches_obs_scene: true })
+        : Promise.resolve(),
+    );
+    render(<ObsSettingsPanel />);
+    expect(await screen.findByDisplayValue("10.0.0.8")).toBeTruthy();
+    expect(controllerToggle().checked).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(await screen.findByText("Saved")).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith("set_obs_settings", {
+      settings: { ...LOADED, controller_select_switches_obs_scene: true },
+    });
+  });
+
+  it("toggling the controller scene setting marks the draft changed", async () => {
+    const write = deferred<undefined>();
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_obs_settings") return Promise.resolve(LOADED);
+      if (cmd === "set_obs_settings") return write.promise;
+      return Promise.resolve();
+    });
+    render(<ObsSettingsPanel />);
+    expect(await screen.findByDisplayValue("10.0.0.8")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(controllerToggle());
+
+    await act(async () => {
+      write.resolve(undefined);
+      await write.promise;
+    });
+    expect(screen.queryByText("Saved")).toBeNull();
+    expect(controllerToggle().checked).toBe(true);
   });
 });
