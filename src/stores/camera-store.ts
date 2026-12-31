@@ -248,6 +248,7 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     addCamera: async (source) => {
+      const wasTombstoned = Boolean(source.id && removedCameraIds.has(source.id));
       if (source.id) {
         removedCameraIds.delete(source.id);
       }
@@ -283,6 +284,9 @@ export const useCameraStore = create<CameraStore>()(
         return plain;
       } catch (err) {
         console.error("[camera-store] addCamera failed:", err);
+        if (source.id && wasTombstoned && !get().cameras.some((c) => c.id === source.id)) {
+          removedCameraIds.add(source.id);
+        }
         set((state) => {
           state.error = api.getErrorMessage(err);
           if (fetchInFlightCount === 0) {
@@ -467,6 +471,7 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     applyActiveCameraId: (id) => {
+      if (removedCameraIds.has(id) && !get().cameras.some((c) => c.id === id)) return;
       noteActiveDuringLoad(id);
       set((state) => {
         if (state.activeCameraId !== id) {
