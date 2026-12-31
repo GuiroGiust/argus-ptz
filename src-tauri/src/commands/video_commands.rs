@@ -1099,6 +1099,21 @@ async fn commit_started_video(
     }
 }
 
+async fn persist_resolved_uvc(
+    camera_manager: &RwLock<CameraManager>,
+    camera: crate::models::CameraSource,
+) -> Option<crate::services::PersistReport> {
+    let snapshot = {
+        let mut cm = camera_manager.write().ok()?;
+        cm.update_camera_deferred(camera).ok()?
+    };
+    let report = match snapshot.save_blocking().await {
+        Ok(report) => report,
+        Err(e) => crate::services::PersistReport::Failed { message: e.message },
+    };
+    Some(report)
+}
+
 #[tauri::command]
 pub async fn start_video(
     app: AppHandle,
@@ -1270,14 +1285,7 @@ pub async fn start_video(
     let mut camera = camera;
     camera.uvc.device_index = resolved_index;
     camera.uvc.device_name = resolved_name.clone();
-    let persist = if let Ok(mut cm) = state.camera_manager.write() {
-        // Err means the camera is gone and nothing was saved: no report to emit.
-        cm.update_camera(camera.clone())
-            .ok()
-            .map(|()| cm.persist_report())
-    } else {
-        None
-    };
+    let persist = persist_resolved_uvc(&state.camera_manager, camera.clone()).await;
     if let Some(report) = persist {
         crate::commands::camera_commands::emit_persist_report(&app, &report);
     }
@@ -3002,5 +3010,133 @@ mod reconnect_lifecycle_tests {
         assert!(mode_is_thumbnail(&rec));
         let _ = c;
         forget_camera_requests(cam);
+    }
+
+    // Multi-thread so the test can observe a save that blocks its task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uvc_start_save_releases_camera_manager_lock() {
+        let (cm, _vm, _gate, id, dir) = setup(CameraConnectionStatus::Disconnected);
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(started_tx));
+        let release_rx = Mutex::new(release_rx);
+        let first = Arc::new(AtomicBool::new(true));
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timed_out_writer = Arc::clone(&timed_out);
+        let first_writer = Arc::clone(&first);
+        let written_writer = Arc::clone(&written);
+        cm.write().unwrap().set_save_writer(move |path, content| {
+            written_writer.lock().unwrap().push(content.to_string());
+            if first_writer.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .is_err()
+                {
+                    timed_out_writer.store(true, Ordering::SeqCst);
+                }
+            }
+            crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
+        });
+
+        let mut first_cam = cm.read().unwrap().get_camera(&id).unwrap().clone();
+        first_cam.uvc.device_name = "Resolved One".into();
+        let task = {
+            let cm = Arc::clone(&cm);
+            let cam = first_cam.clone();
+            tokio::spawn(async move { persist_resolved_uvc(&cm, cam).await })
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("save did not start")
+            .expect("started signal");
+
+        let readable = cm.try_read().is_ok();
+        let writable = cm.try_write().is_ok();
+        let newer = if writable {
+            let mut newer_cam = cm.read().unwrap().get_camera(&id).unwrap().clone();
+            newer_cam.uvc.device_name = "Resolved Two".into();
+            cm.write().unwrap().update_camera_deferred(newer_cam).ok()
+        } else {
+            None
+        };
+
+        let _ = release_tx.send(());
+        let report = task.await.unwrap();
+
+        assert!(
+            !timed_out.load(Ordering::SeqCst),
+            "save timed out before the test released it"
+        );
+        assert!(
+            readable,
+            "camera manager read lock must be free during save"
+        );
+        assert!(
+            writable,
+            "camera manager write lock must be free during save"
+        );
+        assert!(
+            matches!(report, Some(crate::services::PersistReport::Saved)),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            written.lock().unwrap()[0].contains("Resolved One"),
+            "writer captures resolved snapshot"
+        );
+
+        let newer = newer.expect("newer snapshot taken while save was blocked");
+        let newer_report = newer.save_blocking().await.unwrap();
+        assert!(matches!(
+            newer_report,
+            crate::services::PersistReport::Saved
+        ));
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            loaded.get_camera(&id).unwrap().uvc.device_name,
+            "Resolved Two"
+        );
+    }
+
+    #[tokio::test]
+    async fn uvc_start_save_reports_failure_and_skips_missing_camera() {
+        let (cm, _vm, _gate, id, _dir) = setup(CameraConnectionStatus::Disconnected);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_writer = Arc::clone(&writes);
+        cm.write().unwrap().set_save_writer(move |_, _| {
+            writes_writer.fetch_add(1, Ordering::SeqCst);
+            Err("disk full".into())
+        });
+
+        let mut camera = cm.read().unwrap().get_camera(&id).unwrap().clone();
+        camera.uvc.device_name = "Unwritable".into();
+        let report = persist_resolved_uvc(&cm, camera).await;
+        match report {
+            Some(crate::services::PersistReport::Failed { message }) => {
+                assert!(message.contains("disk full"), "message: {message}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(
+            cm.read().unwrap().get_camera(&id).unwrap().uvc.device_name,
+            "Unwritable",
+            "in-memory change stands after a failed save"
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        let mut missing = cm.read().unwrap().get_camera(&id).unwrap().clone();
+        missing.id = uuid::Uuid::new_v4();
+        assert!(persist_resolved_uvc(&cm, missing).await.is_none());
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "missing camera must not save"
+        );
     }
 }
