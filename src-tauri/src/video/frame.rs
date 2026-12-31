@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 /// Pixel format for frames (internal + binary wire).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PixelFormat {
-    Rgba8 = 0,
     Jpeg = 1,
 }
 
@@ -25,7 +24,7 @@ pub struct FramePacket {
 /// ```text
 /// [0..4]   magic b"AFPk"
 /// [4]      version = 1
-/// [5]      format  0=RGBA8 1=JPEG
+/// [5]      format  1=JPEG
 /// [6..8]   flags u16 LE (reserved)
 /// [8..10]  width u16 LE
 /// [10..12] height u16 LE
@@ -48,17 +47,12 @@ impl FramePacket {
         out.extend_from_slice(FRAME_MAGIC);
         out.push(FRAME_WIRE_VERSION);
         out.push(match self.format {
-            PixelFormat::Rgba8 => 0,
             PixelFormat::Jpeg => 1,
         });
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
         out.extend_from_slice(&(self.width.min(u16::MAX as u32) as u16).to_le_bytes());
         out.extend_from_slice(&(self.height.min(u16::MAX as u32) as u16).to_le_bytes());
-        let stride = if matches!(self.format, PixelFormat::Rgba8) {
-            self.width.saturating_mul(4)
-        } else {
-            0
-        };
+        let stride: u32 = 0;
         out.extend_from_slice(&stride.to_le_bytes());
         out.extend_from_slice(&self.timestamp_ms.to_le_bytes());
         out.extend_from_slice(&id_len.to_le_bytes());
@@ -127,6 +121,7 @@ mod tests {
         let h = u16::from_le_bytes([wire[10], wire[11]]);
         assert_eq!(w, 640);
         assert_eq!(h, 360);
+        assert_eq!(&wire[12..16], &0u32.to_le_bytes());
         let id_len = u32::from_le_bytes([wire[24], wire[25], wire[26], wire[27]]) as usize;
         assert_eq!(&wire[28..28 + id_len], b"cam-1");
         assert_eq!(&wire[28 + id_len..], &[0xFF, 0xD8, 0xFF]);

@@ -150,23 +150,6 @@ const stopCalls = (id: string) =>
       (args as InvokeArgs | undefined)?.cameraId === id,
   );
 
-/** Valid AFPk packed binary frame: 28-byte header + id + 16 bytes RGBA data. */
-function rgbaFrame(id: string): Uint8Array {
-  const idBytes = new TextEncoder().encode(id);
-  const buf = new Uint8Array(28 + idBytes.length + 16);
-  const view = new DataView(buf.buffer);
-  buf.set([0x41, 0x46, 0x50, 0x6b], 0);
-  buf[4] = 1; // version
-  buf[5] = 0; // PixelFormat.Rgba8
-  view.setUint16(8, 2, true); // width
-  view.setUint16(10, 2, true); // height
-  view.setBigUint64(16, 0n, true); // timestamp
-  view.setUint32(24, idBytes.length, true);
-  buf.set(idBytes, 28);
-  buf.fill(255, 28 + idBytes.length);
-  return buf;
-}
-
 /** Valid AFPk packed JPEG frame: 28-byte header + id + 16 bytes JPEG data. */
 function jpegFrame(id: string): Uint8Array {
   const idBytes = new TextEncoder().encode(id);
@@ -267,7 +250,7 @@ describe("CameraFeed recovery lifecycle", () => {
   it("ignores frames on the old channel after an error", async () => {
     const probe = await render({ cameraId: "cam", status: "Streaming" });
     await act(() => {
-      h.channels[0].onmessage(rgbaFrame("cam"));
+      h.channels[0].onmessage(jpegFrame("cam"));
     });
     expect(probe.container.textContent).not.toContain("…");
     await probe.unmount();
@@ -280,7 +263,7 @@ describe("CameraFeed recovery lifecycle", () => {
     await view.rerender("Error");
     expect(view.container.textContent).toContain("No signal");
     await act(() => {
-      oldChannel.onmessage(rgbaFrame("cam"));
+      oldChannel.onmessage(jpegFrame("cam"));
     });
     expect(view.container.textContent).toContain("No signal");
     await view.unmount();
@@ -607,7 +590,7 @@ describe("CameraFeed video lease ownership", () => {
 
     await act(async () => {
       const lastChannel = h.channels[h.channels.length - 1];
-      lastChannel.onmessage(rgbaFrame("cam"));
+      lastChannel.onmessage(jpegFrame("cam"));
     });
     // Newer feed still renders frames: the green Live dot, no stop with its lease.
     expect(view.container.querySelector('[title="Live"]')).not.toBeNull();

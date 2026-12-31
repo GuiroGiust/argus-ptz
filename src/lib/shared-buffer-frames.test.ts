@@ -105,6 +105,37 @@ describe("consumeSharedBuffer", () => {
 });
 
 describe("AFPk parse from a SharedBuffer ArrayBuffer", () => {
+  it("drops non-JPEG AFPk formats and releases once", async () => {
+    for (const format of [0, 255]) {
+      const id = new TextEncoder().encode("cam-1");
+      const header = 28;
+      const buf = new ArrayBuffer(header + id.length + 2);
+      const bytes = new Uint8Array(buf);
+      const view = new DataView(buf);
+      bytes.set([0x41, 0x46, 0x50, 0x6b], 0);
+      bytes[4] = 1;
+      bytes[5] = format;
+      view.setUint16(8, 1, true);
+      view.setUint16(10, 1, true);
+      view.setUint32(24, id.length, true);
+      bytes.set(id, header);
+
+      expect(parseBinaryFrame(new Uint8Array(buf))).toBeNull();
+
+      const release = vi.fn();
+      await consumeSharedBuffer({
+        meta: { cam: "cam-1", seq: 1 },
+        buffer: buf,
+        handler: (raw) => {
+          expect(parseBinaryFrame(raw)).toBeNull();
+        },
+        release,
+      });
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(release).toHaveBeenCalledWith(buf);
+    }
+  });
+
   it("round-trips a packed AFPk jpeg through parseBinaryFrame", () => {
     const cameraId = "cam-1";
     const payload = [0xff, 0xd8, 0x11, 0x22];
