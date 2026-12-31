@@ -10,6 +10,7 @@ pub mod patrol_commands;
 pub mod preset_commands;
 pub mod ptz_commands;
 pub mod startup_commands;
+pub mod tracking_commands;
 pub mod uvc_image_commands;
 pub mod video_commands;
 pub mod window_commands;

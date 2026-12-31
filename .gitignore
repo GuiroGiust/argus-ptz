@@ -27,6 +27,13 @@ desktop.ini
 coverage/
 .nyc_output/
 
+# Tracking weights and runtime libs are fetched locally, never committed.
+src-tauri/resources/tracking/models/*.onnx
+*.onnx
+onnxruntime*.dll
+DirectML.dll
+libonnxruntime*.so
+
 # OneDrive / OS noise
 ~$*
 *.tmp

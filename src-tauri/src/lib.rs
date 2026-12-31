@@ -267,6 +267,7 @@ pub fn run() {
                     .read()
                     .expect("latency monitor lock")
                     .stop();
+                state.tracking_service.disable();
                 if let Some(reconnect) = window
                     .try_state::<ReconnectLoop>()
                     .and_then(|r| r.0.lock().ok().and_then(|mut h| h.take()))
@@ -351,6 +352,7 @@ pub fn run() {
             commands::video_commands::set_camera_desired_resolution,
             commands::video_commands::set_camera_capture_mode,
             commands::window_commands::open_popout_window,
+            commands::tracking_commands::set_tracking_enabled,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

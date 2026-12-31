@@ -1,6 +1,6 @@
 # EPIC-006 - AI Tracking & Auto-Framing
 
-**Status:** Planned  
+**Status:** In Progress (US-006-1 implemented; US-006-2/3 open)  
 **Priority:** Low  
 **Estimated Effort:** 3 weeks  
 **Dependencies:** EPIC-001, EPIC-002, EPIC-004  
@@ -17,16 +17,16 @@ This epic integrates machine learning capabilities to detect and track subjects 
 **So that** camera pan, tilt, and zoom can follow subjects automatically, and a better or differently licensed model can be adopted without rewriting tracking code.
 
 **Acceptance Criteria:**
-- [ ] A `Detector` trait in Rust returns person/object boxes for a frame. The trait and `Detection` type name no model, runtime, or vendor.
+- [x] A `Detector` trait in Rust returns person/object boxes for a frame. The trait and `Detection` type name no model, runtime, or vendor.
 - [ ] `TrackingService` runs detection at >20 FPS on the target laptop (needs-laptop), and inference stays < 30 ms / frame (ROADMAP Phase 6).
-- [ ] The active model is chosen by a descriptor file. Swapping to another ONNX model of a supported decoder family needs only a descriptor/config change, no code change or rebuild.
-- [ ] Output decoders are pluggable by descriptor `decoder` kind: `yolo_anchor_free` (raw YOLOX-style head with objectness), `nanodet_gfl` (NanoDet-Plus distribution head; needed for the fallback model), `yolo_e2e` (NMS-free `(N, K, 6)` output), `detr_set` (labels/boxes/scores set output).
-- [ ] Execution provider is configurable: `cpu`, `directml`, `cuda`. If the chosen GPU provider fails to register or run, the detector falls back to CPU and logs the reason once.
-- [ ] GPU provider output is checked against CPU output on first load for the active model (same boxes within tolerance); on mismatch, fall back to CPU. (D-FINE-N on DirectML is reported wrong: https://github.com/Peterande/D-FINE/issues/327.)
-- [ ] The Python JSON-RPC stdin/stdout sidecar is a `Detector` implementation behind the same trait, used when the ONNX runtime library is missing or fails to load.
-- [ ] Shipped default descriptor points at **YOLOX-Tiny (416)**; fallback descriptor points at **NanoDet-Plus-m (416)**. Both Apache-2.0. Ultralytics weights (AGPL-3.0) are not shipped unless Guiro decides on licensing.
-- [ ] Detections are returned as normalized boxes (0.0-1.0 of frame width/height) so `tracking_geometry.rs` (`BoundingBox`, `union_box`) and the PID loop do not depend on model input size.
-- [ ] Memory: the runtime and model load only when tracking is enabled and unload when it is disabled. SPEC §8.1 (< 250 MB with 4 cameras) is unchanged and must be re-measured with tracking on (needs-laptop, argus-perf).
+- [x] The active model is chosen by a descriptor file. Swapping to another ONNX model of a supported decoder family needs only a descriptor/config change, no code change or rebuild.
+- [x] Output decoders are pluggable by descriptor `decoder` kind: `yolo_anchor_free` (raw YOLOX-style head with objectness), `nanodet_gfl` (NanoDet-Plus distribution head; needed for the fallback model), `yolo_e2e` (NMS-free `(N, K, 6)` output), `detr_set` (labels/boxes/scores set output).
+- [x] Execution provider is configurable: `cpu`, `directml`, `cuda`. If the chosen GPU provider fails to register or run, the detector falls back to CPU and logs the reason once.
+- [x] GPU provider output is checked against CPU output on first load for the active model (same boxes within tolerance); on mismatch, fall back to CPU. (D-FINE-N on DirectML is reported wrong: https://github.com/Peterande/D-FINE/issues/327.)
+- [x] The Python JSON-RPC stdin/stdout sidecar is a `Detector` implementation behind the same trait, used when the ONNX runtime library is missing or fails to load.
+- [x] Shipped default descriptor points at **YOLOX-Tiny (416)**; fallback descriptor points at **NanoDet-Plus-m (416)**. Both Apache-2.0. Ultralytics weights (AGPL-3.0) are not shipped unless Guiro decides on licensing.
+- [x] Detections are returned as normalized boxes (0.0-1.0 of frame width/height) so `tracking_geometry.rs` (`BoundingBox`, `union_box`) and the PID loop do not depend on model input size.
+- [x] Memory: the runtime and model load only when tracking is enabled and unload when it is disabled. SPEC §8.1 (< 250 MB with 4 cameras) is unchanged and must be re-measured with tracking on (needs-laptop, argus-perf).
 
 **Model descriptor (example shape, JSON or TOML):**
 ```json
@@ -76,7 +76,7 @@ This epic integrates machine learning capabilities to detect and track subjects 
 - Estimated effort: M
 
 **Task 1.5 - Python Sidecar Detector**
-- Description: `SidecarDetector` implements `Detector`, starts the python helper when the ONNX runtime is missing, and exchanges frames/results as JSON-RPC over stdin/stdout. Sidecar output is converted to the same normalized `Detection` list.
+- Description: `SidecarDetector` implements `Detector`, starts the python helper when OrtDetector load fails (runtime missing or session build failure on all providers), and exchanges frames/results as JSON-RPC over stdin/stdout. Sidecar output is converted to the same normalized `Detection` list.
 - Files to create/modify: `src-tauri/src/services/detector/sidecar_detector.rs` (new)
 - Dependencies: Task 1.1
 - Acceptance: helper starts, frames are parsed, and results match the `Detection` shape used by the ONNX path.
@@ -90,14 +90,14 @@ This epic integrates machine learning capabilities to detect and track subjects 
 - Estimated effort: S
 
 **Done-when tests (Linux, no hardware, no model download):**
-- [ ] `mock_detector_feeds_tracking`: `MockDetector` returns fixed boxes; `TrackingService` emits them unchanged.
-- [ ] `decode_yolo_anchor_free_fixed_tensor`, `decode_nanodet_gfl_fixed_tensor`, `decode_yolo_e2e_fixed_tensor`, `decode_detr_set_fixed_tensor`: fixed tensors decode to expected normalized boxes, classes, scores.
-- [ ] `letterbox_maps_boxes_back_to_frame`: padded resize round-trips box coordinates.
-- [ ] `descriptor_parse_valid` and `descriptor_reject_invalid` (unknown decoder, zero input size, person id out of range, missing model path).
-- [ ] `swap_model_by_config`: two descriptors with different decoder kinds and input sizes, same `MockDetector`/fake session, produce the same normalized box for the same scene; no code change between them.
-- [ ] `provider_fallback_to_cpu`: a provider list whose first entry is unavailable selects CPU (provider registry stubbed).
-- [ ] `sidecar_detector_parses_response`: canned JSON-RPC lines decode to `Detection`s.
-- [ ] gates: `cargo test --lib` on Linux, `npx tsc --noEmit`, `npx vitest run`.
+- [x] `mock_detector_feeds_tracking`: `MockDetector` returns fixed boxes; `TrackingService` emits them unchanged.
+- [x] `decode_yolo_anchor_free_fixed_tensor`, `decode_nanodet_gfl_fixed_tensor`, `decode_yolo_e2e_fixed_tensor`, `decode_detr_set_fixed_tensor`: fixed tensors decode to expected normalized boxes, classes, scores.
+- [x] `letterbox_maps_boxes_back_to_frame`: padded resize round-trips box coordinates.
+- [x] `descriptor_parse_valid` and `descriptor_reject_invalid` (unknown decoder, zero input size, person id out of range, missing model path).
+- [x] `swap_model_by_config`: two descriptors with different decoder kinds and input sizes, same `MockDetector`/fake session, produce the same normalized box for the same scene; no code change between them.
+- [x] `provider_fallback_to_cpu`: a provider list whose first entry is unavailable selects CPU (provider registry stubbed).
+- [x] `sidecar_detector_parses_response`: canned JSON-RPC lines decode to `Detection`s.
+- [x] gates: `cargo test --lib` on Linux, `npx tsc --noEmit`, `npx vitest run`.
 
 **Needs-laptop checks (not box-verifiable):**
 - [ ] >20 FPS and < 30 ms / frame for default and fallback descriptors on CPU and DirectML.
