@@ -36,6 +36,9 @@ pub struct PatrolProgressPayload {
 pub(crate) trait PatrolHost: Send + Sync + 'static {
     fn emit_progress(&self, p: &PatrolProgressPayload);
     async fn recall(&self, camera_id: Uuid, preset: u32) -> Result<(), AppError>;
+
+    #[cfg(test)]
+    fn observe_run(&self, _token: &Arc<RunToken>) {}
 }
 
 #[async_trait]
@@ -57,7 +60,7 @@ impl PatrolHost for AppHandle {
 /// newer `start`; it must not emit its "Patrol stopped" after the new run's
 /// progress, or the UI flips to stopped while the new run drives the camera.
 #[derive(Default)]
-struct RunToken {
+pub(crate) struct RunToken {
     running: AtomicBool,
     replaced: AtomicBool,
 }
@@ -95,7 +98,8 @@ impl PatrolService {
     }
 
     pub fn stop(&self) {
-        if let Ok(running) = self.running.lock() {
+        let running = self.running.lock().ok();
+        if let Some(running) = running.as_ref() {
             running.running.store(false, Ordering::SeqCst);
         }
         if let Ok(mut h) = self.handle.lock() {
@@ -128,16 +132,19 @@ impl PatrolService {
                 "Patrol requires at least one step".to_string(),
             ));
         }
-        if let Ok(old) = self.running.lock() {
-            old.replaced.store(true, Ordering::SeqCst);
-        }
-        self.stop();
 
         let running = Arc::new(RunToken {
             running: AtomicBool::new(true),
             replaced: AtomicBool::new(false),
         });
-        *self.running.lock().unwrap() = running.clone();
+
+        let mut current = self.running.lock().unwrap();
+        current.replaced.store(true, Ordering::SeqCst);
+        current.running.store(false, Ordering::SeqCst);
+        if let Ok(mut h) = self.handle.lock() {
+            h.take();
+        }
+        *current = running.clone();
         *self.camera_id.lock().unwrap() = Some(camera_id);
 
         // Current runtime: Tauri commands, and the paused runtime in tests.
@@ -157,6 +164,9 @@ async fn run_patrol<H: PatrolHost>(
     steps: Vec<PatrolStep>,
     running: Arc<RunToken>,
 ) {
+    #[cfg(test)]
+    host.observe_run(&running);
+
     let cam_id_str = camera_id.to_string();
     let step_count = steps.len();
 
@@ -546,5 +556,142 @@ mod tests {
             vec![4],
             "dwell does not continue after stop"
         );
+    }
+
+    struct LoopTracking {
+        tokens: Mutex<Vec<Arc<RunToken>>>,
+        exited: Mutex<usize>,
+        changed: tokio::sync::Notify,
+        release: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl LoopTracking {
+        async fn wait_for(&self, done: impl Fn(&Self) -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let changed = self.changed.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    if done(self) {
+                        break;
+                    }
+                    changed.await;
+                }
+            })
+            .await
+            .expect("patrol loops did not reach the expected state");
+        }
+    }
+
+    struct LoopHost {
+        tracking: Arc<LoopTracking>,
+        token: std::sync::OnceLock<Arc<RunToken>>,
+    }
+
+    impl LoopHost {
+        fn new(tracking: &Arc<LoopTracking>) -> Self {
+            Self {
+                tracking: tracking.clone(),
+                token: std::sync::OnceLock::new(),
+            }
+        }
+    }
+
+    impl Drop for LoopHost {
+        fn drop(&mut self) {
+            *self.tracking.exited.lock().unwrap() += 1;
+            self.tracking.changed.notify_waiters();
+        }
+    }
+
+    #[async_trait]
+    impl PatrolHost for LoopHost {
+        fn emit_progress(&self, _p: &PatrolProgressPayload) {}
+
+        fn observe_run(&self, token: &Arc<RunToken>) {
+            let _ = self.token.set(token.clone());
+            self.tracking.tokens.lock().unwrap().push(token.clone());
+            self.tracking.changed.notify_waiters();
+        }
+
+        async fn recall(&self, camera_id: Uuid, _preset: u32) -> Result<(), AppError> {
+            let mut release = self.tracking.release.subscribe();
+            let _ = release.wait_for(|released| *released).await;
+            // End orphaned loops too, so a failing test cleans up quickly.
+            if self.token.get().is_some_and(|token| token.is_running()) {
+                Err(AppError::CameraNotFound(camera_id.to_string()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_starts_leave_exactly_one_loop() {
+        use std::sync::Barrier;
+
+        const ROUNDS: usize = 500;
+        const CALLERS: usize = 8;
+        const LOOPS: usize = CALLERS + 1;
+
+        let mut failures = 0usize;
+        for _ in 0..ROUNDS {
+            let svc = Arc::new(PatrolService::default());
+            let tracking = Arc::new(LoopTracking {
+                tokens: Mutex::new(Vec::new()),
+                exited: Mutex::new(0),
+                changed: tokio::sync::Notify::new(),
+                release: tokio::sync::watch::channel(false).0,
+            });
+            svc.start_with(LoopHost::new(&tracking), Uuid::new_v4(), vec![step(1, 1)])
+                .unwrap();
+
+            let barrier = Arc::new(Barrier::new(CALLERS));
+            let rt = tokio::runtime::Handle::current();
+            std::thread::scope(|scope| {
+                for _ in 0..CALLERS {
+                    scope.spawn(|| {
+                        let _runtime = rt.enter();
+                        barrier.wait();
+                        svc.start_with(LoopHost::new(&tracking), Uuid::new_v4(), vec![step(1, 1)])
+                            .unwrap();
+                    });
+                }
+            });
+
+            tracking
+                .wait_for(|t| t.tokens.lock().unwrap().len() == LOOPS)
+                .await;
+            let active: Vec<_> = tracking
+                .tokens
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|token| token.is_running())
+                .cloned()
+                .collect();
+            let current = svc.running.lock().unwrap().clone();
+            let stored_handle = svc
+                .handle
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|h| !h.is_finished());
+            if active.len() != 1
+                || !Arc::ptr_eq(&active[0], &current)
+                || !stored_handle
+                || !svc.is_running()
+            {
+                failures += 1;
+            }
+
+            svc.stop();
+            tracking.release.send_replace(true);
+            tracking
+                .wait_for(|t| *t.exited.lock().unwrap() == LOOPS)
+                .await;
+        }
+        println!("concurrent_starts_leave_exactly_one_loop: {failures}/{ROUNDS} failing rounds");
+        assert_eq!(failures, 0, "{failures} of {ROUNDS} rounds failed");
     }
 }
