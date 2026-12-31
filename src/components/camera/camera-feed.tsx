@@ -223,6 +223,7 @@ export function CameraFeed({
         hiddenFrame = bytes.slice();
         return;
       }
+      hiddenFrame = null;
       jpegDecodeBusy = true;
       const gen = ++decodeGenRef.current;
       try {

@@ -108,6 +108,7 @@ export function VideoTestPreview({
         hiddenFrame = bytes.slice();
         return;
       }
+      hiddenFrame = null;
       jpegDecodeBusy = true;
       const gen = ++decodeGen;
       try {
