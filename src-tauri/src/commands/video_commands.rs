@@ -1102,12 +1102,20 @@ async fn commit_started_video(
 async fn persist_resolved_uvc(
     camera_manager: &RwLock<CameraManager>,
     camera_id: &uuid::Uuid,
+    original: (u32, &str),
+    disconnect_epoch: u64,
     device_index: u32,
     device_name: String,
 ) -> Option<crate::services::PersistReport> {
     let snapshot = {
         let mut cm = camera_manager.write().ok()?;
         let mut current = cm.get_camera(camera_id)?.clone();
+        if current.uvc.device_index != original.0
+            || current.uvc.device_name != original.1
+            || cm.user_disconnect_epoch(camera_id) != disconnect_epoch
+        {
+            return None;
+        }
         current.uvc.device_index = device_index;
         current.uvc.device_name = device_name;
         cm.update_camera_deferred(current).ok()?
@@ -1287,12 +1295,15 @@ pub async fn start_video(
     );
 
     // Persist resolved name/index so next boot still finds the right device.
+    let original_uvc = (camera.uvc.device_index, camera.uvc.device_name.clone());
     let mut camera = camera;
     camera.uvc.device_index = resolved_index;
     camera.uvc.device_name = resolved_name.clone();
     let persist = persist_resolved_uvc(
         &state.camera_manager,
         &uuid,
+        (original_uvc.0, original_uvc.1.as_str()),
+        disconnect_epoch,
         resolved_index,
         resolved_name.clone(),
     )
@@ -3057,9 +3068,9 @@ mod reconnect_lifecycle_tests {
 
         let task = {
             let cm = Arc::clone(&cm);
-            tokio::spawn(
-                async move { persist_resolved_uvc(&cm, &id, 0, "Resolved One".into()).await },
-            )
+            tokio::spawn(async move {
+                persist_resolved_uvc(&cm, &id, (0, ""), 0, 0, "Resolved One".into()).await
+            })
         };
 
         tokio::time::timeout(Duration::from_secs(5), started_rx)
@@ -3124,7 +3135,7 @@ mod reconnect_lifecycle_tests {
             Err("disk full".into())
         });
 
-        let report = persist_resolved_uvc(&cm, &id, 0, "Unwritable".into()).await;
+        let report = persist_resolved_uvc(&cm, &id, (0, ""), 0, 0, "Unwritable".into()).await;
         match report {
             Some(crate::services::PersistReport::Failed { message }) => {
                 assert!(message.contains("disk full"), "message: {message}");
@@ -3139,9 +3150,11 @@ mod reconnect_lifecycle_tests {
         assert_eq!(writes.load(Ordering::SeqCst), 1);
 
         let missing = uuid::Uuid::new_v4();
-        assert!(persist_resolved_uvc(&cm, &missing, 0, "Missing".into())
-            .await
-            .is_none());
+        assert!(
+            persist_resolved_uvc(&cm, &missing, (0, ""), 0, 0, "Missing".into())
+                .await
+                .is_none()
+        );
         assert_eq!(
             writes.load(Ordering::SeqCst),
             1,
@@ -3157,7 +3170,7 @@ mod reconnect_lifecycle_tests {
             let cm = Arc::clone(&cm);
             tokio::spawn(async move {
                 let _ = release_rx.await;
-                persist_resolved_uvc(&cm, &id, 7, "Resolved Camera".into()).await
+                persist_resolved_uvc(&cm, &id, (0, ""), 0, 7, "Resolved Camera".into()).await
             })
         };
 
@@ -3210,7 +3223,7 @@ mod reconnect_lifecycle_tests {
             let cm = Arc::clone(&cm);
             tokio::spawn(async move {
                 let _ = release_rx.await;
-                persist_resolved_uvc(&cm, &id, 3, "Resolved Camera".into()).await
+                persist_resolved_uvc(&cm, &id, (0, ""), 0, 3, "Resolved Camera".into()).await
             })
         };
 
@@ -3232,5 +3245,192 @@ mod reconnect_lifecycle_tests {
         assert!(cm.read().unwrap().get_camera(&id).is_none());
         let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
         assert!(loaded.get_camera(&id).is_none());
+    }
+
+    #[tokio::test]
+    async fn uvc_start_persist_keeps_device_edit_made_during_resolve() {
+        let (cm, _vm, _gate, id, dir) = setup(CameraConnectionStatus::Disconnected);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_writer = Arc::clone(&writes);
+        cm.write().unwrap().set_save_writer(move |path, content| {
+            writes_writer.fetch_add(1, Ordering::SeqCst);
+            crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
+        });
+
+        let original = (0u32, "".to_string());
+        let epoch = cm.read().unwrap().user_disconnect_epoch(&id);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = {
+            let cm = Arc::clone(&cm);
+            let original_name = original.1.clone();
+            tokio::spawn(async move {
+                let _ = release_rx.await;
+                persist_resolved_uvc(
+                    &cm,
+                    &id,
+                    (original.0, original_name.as_str()),
+                    epoch,
+                    7,
+                    "Resolved Camera".into(),
+                )
+                .await
+            })
+        };
+
+        let snapshot = {
+            let mut guard = cm.write().unwrap();
+            let mut edited = guard.get_camera(&id).unwrap().clone();
+            edited.uvc.device_name = "User Picked Cam".into();
+            edited.uvc.device_index = 4;
+            guard.update_camera_deferred(edited).unwrap()
+        };
+        snapshot.save_blocking().await.unwrap();
+        let writes_after_user_save = writes.load(Ordering::SeqCst);
+        assert_eq!(writes_after_user_save, 1);
+
+        let _ = release_tx.send(());
+        let report = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("persist task timed out")
+            .unwrap();
+        assert!(report.is_none());
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            writes_after_user_save,
+            "resolve must not write when user changed device"
+        );
+
+        let in_memory = cm.read().unwrap().get_camera(&id).unwrap().clone();
+        assert_eq!(in_memory.uvc.device_name, "User Picked Cam");
+        assert_eq!(in_memory.uvc.device_index, 4);
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            loaded.get_camera(&id).unwrap().uvc.device_name,
+            "User Picked Cam"
+        );
+        assert_eq!(loaded.get_camera(&id).unwrap().uvc.device_index, 4);
+    }
+
+    #[tokio::test]
+    async fn uvc_start_persist_keeps_name_only_or_index_only_device_edit() {
+        let (cm, _vm, _gate, id, dir) = setup(CameraConnectionStatus::Disconnected);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_writer = Arc::clone(&writes);
+        cm.write().unwrap().set_save_writer(move |path, content| {
+            writes_writer.fetch_add(1, Ordering::SeqCst);
+            crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
+        });
+
+        // Name-only edit.
+        let epoch = cm.read().unwrap().user_disconnect_epoch(&id);
+        let save = {
+            let mut guard = cm.write().unwrap();
+            let mut edited = guard.get_camera(&id).unwrap().clone();
+            edited.uvc.device_name = "User Name Only".into();
+            guard.update_camera_deferred(edited).unwrap()
+        };
+        save.save_blocking().await.unwrap();
+        let writes_after = writes.load(Ordering::SeqCst);
+        let report =
+            persist_resolved_uvc(&cm, &id, (0, ""), epoch, 7, "Resolved Camera".into()).await;
+        assert!(report.is_none());
+        assert_eq!(writes.load(Ordering::SeqCst), writes_after);
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            loaded.get_camera(&id).unwrap().uvc.device_name,
+            "User Name Only"
+        );
+        assert_eq!(loaded.get_camera(&id).unwrap().uvc.device_index, 0);
+
+        // Index-only edit.
+        let (cm2, _vm2, _gate2, id2, dir2) = setup(CameraConnectionStatus::Disconnected);
+        let writes2 = Arc::new(AtomicUsize::new(0));
+        let writes2_writer = Arc::clone(&writes2);
+        cm2.write().unwrap().set_save_writer(move |path, content| {
+            writes2_writer.fetch_add(1, Ordering::SeqCst);
+            crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
+        });
+        let epoch2 = cm2.read().unwrap().user_disconnect_epoch(&id2);
+        let save2 = {
+            let mut guard = cm2.write().unwrap();
+            let mut edited = guard.get_camera(&id2).unwrap().clone();
+            edited.uvc.device_index = 4;
+            guard.update_camera_deferred(edited).unwrap()
+        };
+        save2.save_blocking().await.unwrap();
+        let writes_after2 = writes2.load(Ordering::SeqCst);
+        let report2 =
+            persist_resolved_uvc(&cm2, &id2, (0, ""), epoch2, 7, "Resolved Camera".into()).await;
+        assert!(report2.is_none());
+        assert_eq!(writes2.load(Ordering::SeqCst), writes_after2);
+        let loaded2 = CameraManager::load(dir2.path().to_path_buf()).unwrap();
+        assert_eq!(loaded2.get_camera(&id2).unwrap().uvc.device_name, "");
+        assert_eq!(loaded2.get_camera(&id2).unwrap().uvc.device_index, 4);
+        let in_memory = cm2.read().unwrap();
+        let camera = in_memory.get_camera(&id2).unwrap();
+        assert_eq!(camera.uvc.device_name, "");
+        assert_eq!(camera.uvc.device_index, 4);
+    }
+
+    #[tokio::test]
+    async fn uvc_start_persist_skips_after_user_disconnect() {
+        let (cm, _vm, _gate, id, dir) = setup(CameraConnectionStatus::Disconnected);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_writer = Arc::clone(&writes);
+        cm.write().unwrap().set_save_writer(move |path, content| {
+            writes_writer.fetch_add(1, Ordering::SeqCst);
+            crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
+        });
+
+        // Establish known on-disk state.
+        let save = {
+            let mut guard = cm.write().unwrap();
+            let cam = guard.get_camera(&id).unwrap().clone();
+            guard.update_camera_deferred(cam).unwrap()
+        };
+        save.save_blocking().await.unwrap();
+        let writes_after = writes.load(Ordering::SeqCst);
+
+        let epoch = cm.read().unwrap().user_disconnect_epoch(&id);
+        cm.write().unwrap().mark_user_disconnected(&id);
+        let report =
+            persist_resolved_uvc(&cm, &id, (0, ""), epoch, 7, "Resolved Camera".into()).await;
+        assert!(report.is_none());
+        assert_eq!(writes.load(Ordering::SeqCst), writes_after);
+        let in_memory = cm.read().unwrap().get_camera(&id).unwrap().clone();
+        assert_eq!(in_memory.uvc.device_name, "");
+        assert_eq!(in_memory.uvc.device_index, 0);
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(loaded.get_camera(&id).unwrap().uvc.device_name, "");
+        assert_eq!(loaded.get_camera(&id).unwrap().uvc.device_index, 0);
+    }
+
+    #[tokio::test]
+    async fn uvc_start_persist_saves_renumbered_same_device() {
+        let (cm, _vm, _gate, id, dir) = setup(CameraConnectionStatus::Disconnected);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_writer = Arc::clone(&writes);
+        cm.write().unwrap().set_save_writer(move |path, content| {
+            writes_writer.fetch_add(1, Ordering::SeqCst);
+            crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
+        });
+
+        let epoch = cm.read().unwrap().user_disconnect_epoch(&id);
+        assert_eq!(status(&cm, &id), "Disconnected");
+        let report =
+            persist_resolved_uvc(&cm, &id, (0, ""), epoch, 7, "Resolved Camera".into()).await;
+        assert!(
+            matches!(report, Some(crate::services::PersistReport::Saved)),
+            "unexpected report: {report:?}"
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        let in_memory = cm.read().unwrap().get_camera(&id).unwrap().clone();
+        assert_eq!(in_memory.uvc.device_name, "Resolved Camera");
+        assert_eq!(in_memory.uvc.device_index, 7);
+        assert_eq!(format!("{:?}", in_memory.status), "Disconnected");
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        let loaded_cam = loaded.get_camera(&id).unwrap();
+        assert_eq!(loaded_cam.uvc.device_name, "Resolved Camera");
+        assert_eq!(loaded_cam.uvc.device_index, 7);
     }
 }
