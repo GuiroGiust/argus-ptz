@@ -307,6 +307,62 @@ describe("camera store", () => {
     expect(state.error).toBeNull();
   });
 
+  it("addCamera clears loading after a stray fetch settles following a module reset", async () => {
+    let resolveFetch!: (value: CameraSource[]) => void;
+    const fetchGate = new Promise<CameraSource[]>((resolve) => {
+      resolveFetch = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_cameras") return fetchGate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const stray = useCameraStore.getState().fetchCameras();
+    resetCameraStoreModuleStateForTests();
+    resolveFetch([]);
+    await stray;
+
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    h.invoke.mockResolvedValue(created);
+    const result = await useCameraStore.getState().addCamera(created);
+
+    expect(result).toEqual(created);
+    expect(useCameraStore.getState().cameras).toEqual([created]);
+    expect(useCameraStore.getState().loading).toBe(false);
+  });
+
+  it("addCamera respects removal after a stray add settles following a module reset", async () => {
+    const old = camera({ id: "old" });
+    let resolveOld!: (value: CameraSource) => void;
+    const oldGate = new Promise<CameraSource>((resolve) => {
+      resolveOld = resolve;
+    });
+    let resolveFresh!: (value: CameraSource) => void;
+    const freshGate = new Promise<CameraSource>((resolve) => {
+      resolveFresh = resolve;
+    });
+    h.invoke.mockImplementationOnce(() => oldGate);
+
+    const stray = useCameraStore.getState().addCamera(old);
+    resetCameraStoreModuleStateForTests();
+    resolveOld(old);
+    await stray;
+    useCameraStore.setState({ cameras: [] });
+
+    const created = camera({ id: "cam-9", source_name: "Studio" });
+    h.invoke.mockImplementationOnce(() => freshGate);
+    const fresh = useCameraStore.getState().addCamera(created);
+    useCameraStore.getState().upsertCamera(created);
+    useCameraStore.getState().removeCameraLocal("cam-9");
+    expect(useCameraStore.getState().cameras).toEqual([]);
+
+    resolveFresh(created);
+    await fresh;
+
+    expect(useCameraStore.getState().cameras).toEqual([]);
+    expect(useCameraStore.getState().loading).toBe(false);
+  });
+
   it("fetchCameras resolving during addCamera leaves one copy and keeps the added camera", async () => {
     const existing = camera({ id: "cam-1", source_name: "Lobby" });
     const draft = camera({ id: "draft", source_name: "Draft" });

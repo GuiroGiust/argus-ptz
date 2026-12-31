@@ -220,7 +220,7 @@ export const useCameraStore = create<CameraStore>()(
         });
       } finally {
         eventTrackers.delete(tracker);
-        fetchInFlightCount -= 1;
+        fetchInFlightCount = Math.max(0, fetchInFlightCount - 1);
       }
     },
 
@@ -306,7 +306,7 @@ export const useCameraStore = create<CameraStore>()(
         });
         return null;
       } finally {
-        addInFlightCount -= 1;
+        addInFlightCount = Math.max(0, addInFlightCount - 1);
         if (addInFlightCount === 0) {
           removedWhileAddInFlight.clear();
         }
