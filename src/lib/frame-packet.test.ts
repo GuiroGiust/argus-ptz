@@ -80,25 +80,18 @@ describe("parseBinaryFrame", () => {
     expect(data[0]).toBe(buf[payloadStart]);
   });
 
-  it("maps format 0 to Rgba8", () => {
-    const buf = packWire({
-      format: 0,
-      width: 320,
-      height: 240,
-      timestampMs: 0n,
-      cameraId: CAMERA_ID,
-      payload: [1, 2, 3, 4],
-    });
-    const packet = parseBinaryFrame(buf);
-
-    expect(packet).toMatchObject({
-      camera_id: CAMERA_ID,
-      width: 320,
-      height: 240,
-      format: PixelFormat.Rgba8,
-      timestamp_ms: 0,
-    });
-    expect([...(packet?.data ?? [])]).toEqual([1, 2, 3, 4]);
+  it("returns null for non-JPEG formats (0, 2, 255)", () => {
+    for (const format of [0, 2, 255]) {
+      const buf = packWire({
+        format,
+        width: 320,
+        height: 240,
+        timestampMs: 0n,
+        cameraId: CAMERA_ID,
+        payload: [1, 2, 3, 4],
+      });
+      expect(parseBinaryFrame(buf)).toBeNull();
+    }
   });
 
   it("accepts ArrayBuffer, number[], and DataView", () => {

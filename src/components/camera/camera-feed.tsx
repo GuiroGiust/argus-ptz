@@ -273,7 +273,7 @@ export function CameraFeed({
       }
       frameCount++;
 
-      // Every source sends JPEG (frame.rs Rgba8 has no producer); ignore anything else.
+      // Every source sends JPEG; ignore anything else.
       if (packet.format !== PixelFormat.Jpeg) return;
       return decodeJpeg(jpegBytesForDecode(raw, packet.data));
     };

@@ -1,5 +1,4 @@
 export enum PixelFormat {
-  Rgba8 = 0,
   Jpeg = 1,
 }
 
@@ -46,8 +45,9 @@ export function parseBinaryFrame(raw: unknown): FramePacket | null {
     return null;
   }
   if (buf[4] !== 1) return null; // version
+  if (buf[5] !== 1) return null; // format: only JPEG
 
-  const format = buf[5] === 1 ? PixelFormat.Jpeg : PixelFormat.Rgba8;
+  const format = PixelFormat.Jpeg;
   const width = buf[8] | (buf[9] << 8);
   const height = buf[10] | (buf[11] << 8);
   // stride at 12..16 unused for JPEG

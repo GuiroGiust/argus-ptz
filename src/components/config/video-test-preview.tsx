@@ -4,7 +4,7 @@ import { useTauriEvent } from "../../hooks/use-tauri-event";
 import { useTauri } from "../../hooks/use-tauri";
 import { getErrorMessage } from "../../lib/error-message";
 import { EVENTS } from "../../lib/constants";
-import { PixelFormat, parseBinaryFrame } from "../../lib/frame-packet";
+import { parseBinaryFrame } from "../../lib/frame-packet";
 import { jpegBytesForDecode } from "../camera/jpeg-decode";
 import { registerSharedBufferCamera } from "../../lib/shared-buffer-frames";
 
@@ -41,7 +41,6 @@ export function VideoTestPreview({
   const decodedBitmapRef = useRef<ImageBitmap | null>(null);
   const frameDirtyRef = useRef(false);
   const prevBitmapRef = useRef<ImageBitmap | null>(null);
-  const rgbaRef = useRef<ImageData | null>(null);
   const rAFIdRef = useRef(0);
   const firstFrameRef = useRef(false);
   const api = useTauri();
@@ -67,22 +66,12 @@ export function VideoTestPreview({
     frameDirtyRef.current = false;
 
     const bm = decodedBitmapRef.current;
-    if (bm) {
-      if (c.width !== bm.width || c.height !== bm.height) {
-        c.width = bm.width;
-        c.height = bm.height;
-      }
-      ctx.drawImage(bm, 0, 0);
-      return;
+    if (!bm) return;
+    if (c.width !== bm.width || c.height !== bm.height) {
+      c.width = bm.width;
+      c.height = bm.height;
     }
-    const rgba = rgbaRef.current;
-    if (rgba) {
-      if (c.width !== rgba.width || c.height !== rgba.height) {
-        c.width = rgba.width;
-        c.height = rgba.height;
-      }
-      ctx.putImageData(rgba, 0, 0);
-    }
+    ctx.drawImage(bm, 0, 0);
   });
 
   // rAF draw loop
@@ -134,7 +123,6 @@ export function VideoTestPreview({
             prevBitmapRef.current = bm;
             decodedBitmapRef.current = bm;
             frameDirtyRef.current = true;
-            rgbaRef.current = null;
           })
           .catch(() => {})
           .finally(() => {
@@ -192,22 +180,7 @@ export function VideoTestPreview({
           );
         }
 
-        if (packet.format === PixelFormat.Jpeg) {
-          return decodeJpeg(jpegBytesForDecode(raw, packet.data));
-        }
-
-        // Rgba8 from software scale path. ImageData.set copies before release.
-        const c = canvasRef.current;
-        if (!c) return;
-        if (c.width !== packet.width || c.height !== packet.height) {
-          c.width = packet.width;
-          c.height = packet.height;
-        }
-        const img = new ImageData(packet.width, packet.height);
-        img.data.set(packet.data);
-        rgbaRef.current = img;
-        frameDirtyRef.current = true;
-        decodedBitmapRef.current = null;
+        return decodeJpeg(jpegBytesForDecode(raw, packet.data));
       } catch (e) {
         console.error("[VideoTestPreview] frame parse failed", e);
       }
@@ -268,7 +241,6 @@ export function VideoTestPreview({
       hiddenFrame = null;
       frameDirtyRef.current = false;
       decodedBitmapRef.current = null;
-      rgbaRef.current = null;
       if (prevBitmapRef.current) {
         prevBitmapRef.current.close();
         prevBitmapRef.current = null;
