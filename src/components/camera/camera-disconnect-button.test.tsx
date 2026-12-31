@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CameraDisconnectButton } from "./camera-disconnect-button";
 import type { CameraSource } from "../../lib/constants";
-import { useCameraStore } from "../../stores/camera-store";
+import { resetCameraStoreModuleStateForTests, useCameraStore } from "../../stores/camera-store";
 
 const globals = globalThis as typeof globalThis & {
   IS_REACT_ACT_ENVIRONMENT?: boolean;
@@ -54,6 +54,7 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   originalDisconnect = useCameraStore.getState().disconnectCamera;
+  resetCameraStoreModuleStateForTests();
   useCameraStore.setState({
     cameras: [],
     activeCameraId: null,

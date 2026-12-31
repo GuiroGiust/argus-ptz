@@ -16,7 +16,13 @@ vi.mock("../hooks/use-tauri-event", () => ({
 
 import { EVENTS, type CameraPreset, type CameraSource } from "../lib/constants";
 import { useCameraEvents } from "../hooks/use-camera-events";
-import { isStillOn, selectionToken, selectionTokenFor, useCameraStore } from "./camera-store";
+import {
+  isStillOn,
+  resetCameraStoreModuleStateForTests,
+  selectionToken,
+  selectionTokenFor,
+  useCameraStore,
+} from "./camera-store";
 
 const dto = { code: "Internal", message: "camera unavailable", detail: null };
 
@@ -112,6 +118,7 @@ beforeEach(() => {
   h.invoke.mockReset();
   h.eventHandlers.clear();
   vi.spyOn(console, "error").mockImplementation(() => {});
+  resetCameraStoreModuleStateForTests();
   useCameraStore.setState({
     cameras: [],
     activeCameraId: null,

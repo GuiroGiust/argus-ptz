@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CameraFeed } from "./camera-feed";
-import { useCameraStore } from "../../stores/camera-store";
+import { resetCameraStoreModuleStateForTests, useCameraStore } from "../../stores/camera-store";
 import { EVENTS, type CameraConnectionStatus, type CameraSource } from "../../lib/constants";
 const h = vi.hoisted(() => {
   type Handler = (event: { payload: unknown }) => void;
@@ -803,6 +803,7 @@ describe("CameraFeed video identity restart", () => {
   };
 
   beforeEach(() => {
+    resetCameraStoreModuleStateForTests();
     useCameraStore.setState({ cameras: [camera()] });
   });
 

@@ -20,7 +20,7 @@ vi.mock("../../lib/safe-window", () => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke }));
 
 import { TitleBar } from "./menu-bar";
-import { useCameraStore } from "../../stores/camera-store";
+import { resetCameraStoreModuleStateForTests, useCameraStore } from "../../stores/camera-store";
 import { useToastStore } from "../../stores/toast-store";
 import { useUiStore } from "../../stores/ui-store";
 
@@ -32,6 +32,7 @@ beforeEach(() => {
   h.invoke.mockReset();
   h.invoke.mockResolvedValue(undefined);
   useUiStore.setState({ activeNav: "cameras" });
+  resetCameraStoreModuleStateForTests();
   useCameraStore.setState({ activeCameraId: null, cameras: [] });
   for (const toast of [...useToastStore.getState().toasts]) {
     useToastStore.getState().dismiss(toast.id);
