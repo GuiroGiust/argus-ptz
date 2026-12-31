@@ -37,6 +37,7 @@ interface CameraActions {
   /** Apply active id from backend event (controller Select/Next) without re-invoking select. */
   applyActiveCameraId: (id: string) => void;
   upsertCamera: (source: CameraSource) => void;
+  applyCameraAdded: (source: CameraSource) => void;
   applyCameraUpdated: (source: CameraSource) => void;
   removeCameraLocal: (id: string) => void;
   /** Local-only offset patch (after set/clear offset commands — no full update_camera). */
@@ -247,6 +248,9 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     addCamera: async (source) => {
+      if (source.id) {
+        removedCameraIds.delete(source.id);
+      }
       set((state) => {
         state.loading = true;
         state.error = null;
@@ -491,6 +495,11 @@ export const useCameraStore = create<CameraStore>()(
           state.cameras[idx] = plain;
         }
       });
+    },
+
+    applyCameraAdded: (source) => {
+      if (removedCameraIds.has(source.id) && !get().cameras.some((c) => c.id === source.id)) return;
+      get().upsertCamera(source);
     },
 
     applyCameraUpdated: (source) => {
