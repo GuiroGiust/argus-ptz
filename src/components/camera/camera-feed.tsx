@@ -7,6 +7,7 @@ import {
   type FramePacket,
 } from "../../lib/frame-packet";
 import { jpegBytesForDecode } from "./jpeg-decode";
+import { registerSharedBufferCamera } from "../../lib/shared-buffer-frames";
 import { EVENTS, type CameraConnectionStatus, type CameraSource } from "../../lib/constants";
 import { normalizeVideoProtocol } from "../../lib/video-protocol";
 import { useCameraStore } from "../../stores/camera-store";
@@ -46,6 +47,9 @@ export function videoIdentityKey(
 
 /** Live stream health for the status dot (not stale persisted store status alone). */
 type StreamHealth = "connecting" | "live" | "error" | "stopped";
+
+/** JPEG paint uses the ImageBitmap; don't keep a view into a shared buffer. */
+const EMPTY_FRAME_BYTES = new Uint8Array(0);
 
 interface CameraFeedProps {
   cameraId: string;
@@ -224,7 +228,10 @@ export function CameraFeed({
     setHealth("connecting");
     setErrorMsg(null);
 
-    channel.onmessage = (raw) => {
+    // Returned promise settles when the JPEG decode settles so SharedBuffer
+    // `releaseBuffer` runs after that, not before. Channel delivery ignores it.
+    // A sync return (dropped / RGBA) releases a shared buffer immediately.
+    const acceptFrame = (raw: unknown): Promise<void> | void => {
       if (cancelled || session.ended || jpegDecodeBusy) return;
 
       const packet = parseBinaryFrame(raw);
@@ -243,7 +250,8 @@ export function CameraFeed({
         try {
           const bytes = jpegBytesForDecode(raw, packet.data);
           const blob = new Blob([bytes], { type: "image/jpeg" });
-          createImageBitmap(blob)
+          latestFrameRef.current = { ...packet, data: EMPTY_FRAME_BYTES };
+          return createImageBitmap(blob)
             .then((bm) => {
               // Drop stale async decodes — prevents ImageBitmap leak under load.
               if (cancelled || session.ended || gen !== decodeGenRef.current) {
@@ -262,10 +270,21 @@ export function CameraFeed({
         } catch {
           jpegDecodeBusy = false;
         }
+        return;
       }
 
-      latestFrameRef.current = packet;
+      const data = new Uint8Array(packet.data.byteLength);
+      data.set(packet.data);
+      latestFrameRef.current = { ...packet, data };
     };
+
+    channel.onmessage = (raw) => {
+      void acceptFrame(raw);
+    };
+    // Register before start_video so the first shared-buffer frame has a handler.
+    const unregisterShared = registerSharedBufferCamera(cameraId, (raw) =>
+      acceptFrame(raw),
+    );
 
     // The lease this effect's start returned; cleanup releases only this one.
     let lease: VideoLease | null = null;
@@ -294,6 +313,7 @@ export function CameraFeed({
 
     return () => {
       cancelled = true;
+      unregisterShared();
       setLeaseId(null);
       decodeGenRef.current += 1;
       latestFrameRef.current = null;

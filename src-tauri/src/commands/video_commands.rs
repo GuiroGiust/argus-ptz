@@ -12,6 +12,7 @@ use crate::events;
 use crate::models::{AppError, AppErrorDto, CameraConnectionStatus};
 use crate::services::CameraManager;
 use crate::state::{AppState, ReconnectGate};
+use crate::video::shared_buffer::{self, post_or_return};
 use crate::video::uvc_source::CaptureFailureSink;
 use crate::video::{
     list_ndi_sources, CaptureMode, FramePacket, FrameSubscriber, NdiVideoSource, RingBuffer1,
@@ -221,39 +222,93 @@ fn capture_failure_sink(
     })
 }
 
-/// One pump tick: take the latest frame and fan it out. Encode once; each extra
-/// subscriber gets a clone of that wire buffer (the pop-out is one clone, not a
-/// second capture). A mismatched camera id is dropped. A subscriber whose cancel
-/// is set gets nothing; a failed send sets it. The pump never removes a subscriber:
-/// only stop_video, a window close, or cancel_all do, so its lease stays stoppable.
-pub(crate) fn pump_once(
-    ring: &RingBuffer1<FramePacket>,
-    subscribers: &Mutex<Vec<FrameSubscriber>>,
-    camera_id: &str,
-) {
-    let Some(packet) = ring.take() else {
-        return;
-    };
+/// Snapshot live subscribers without holding the lock across IPC or COM.
+fn live_subscribers(subscribers: &Mutex<Vec<FrameSubscriber>>) -> Vec<FrameSubscriber> {
+    let guard = subscribers.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .filter(|sub| !sub.cancel.load(Ordering::Relaxed))
+        .cloned()
+        .collect()
+}
+
+fn take_matching_frame(ring: &RingBuffer1<FramePacket>, camera_id: &str) -> Option<FramePacket> {
+    let packet = ring.take()?;
     if packet.camera_id != camera_id {
         tracing::warn!(
             expected = %camera_id,
             got = %packet.camera_id,
             "dropping frame with mismatched camera_id"
         );
-        return;
+        return None;
     }
+    Some(packet)
+}
+
+/// Deliver one AFPk frame. SharedBuffer on Windows when the runtime allows it;
+/// otherwise the same bytes on `on_frame`. `false` means the Channel closed.
+async fn send_frame(
+    app: &AppHandle,
+    window_label: &str,
+    on_frame: &Channel<Vec<u8>>,
+    wire: Vec<u8>,
+    camera_id: &str,
+    seq: u64,
+) -> bool {
+    if !shared_buffer::should_attempt_now() {
+        return on_frame.send(wire).is_ok();
+    }
+    let app = app.clone();
+    let window_label = window_label.to_string();
+    let camera_id = camera_id.to_string();
+    match tokio::task::spawn_blocking(move || {
+        post_or_return(&app, wire, &window_label, &camera_id, seq)
+    })
+    .await
+    {
+        Ok(None) => true,
+        Ok(Some(wire)) => on_frame.send(wire).is_ok(),
+        Err(e) => {
+            tracing::warn!("shared buffer task failed: {e}");
+            true
+        }
+    }
+}
+
+/// One pump tick: take the latest frame and fan it out. Encode once; each extra
+/// subscriber gets a clone of that wire buffer (the pop-out is one clone, not a
+/// second capture). A mismatched camera id is dropped. A subscriber whose cancel
+/// is set gets nothing; a failed send sets it. The pump never removes a subscriber:
+/// only stop_video, a window close, or cancel_all do, so its lease stays stoppable.
+/// Tests drive this Channel-only tick; the live pump uses `pump_once_live`.
+#[cfg(test)]
+pub(crate) fn pump_once(
+    ring: &RingBuffer1<FramePacket>,
+    subscribers: &Mutex<Vec<FrameSubscriber>>,
+    camera_id: &str,
+) {
+    let Some(packet) = take_matching_frame(ring, camera_id) else {
+        return;
+    };
     dispatch_wire(subscribers, packet.to_binary_wire());
 }
 
-fn dispatch_wire(subscribers: &Mutex<Vec<FrameSubscriber>>, mut wire: Vec<u8>) {
-    let targets: Vec<FrameSubscriber> = {
-        let guard = subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .filter(|sub| !sub.cancel.load(Ordering::Relaxed))
-            .cloned()
-            .collect()
+async fn pump_once_live(
+    app: &AppHandle,
+    ring: &RingBuffer1<FramePacket>,
+    subscribers: &Mutex<Vec<FrameSubscriber>>,
+    camera_id: &str,
+    seq: u64,
+) {
+    let Some(packet) = take_matching_frame(ring, camera_id) else {
+        return;
     };
+    dispatch_wire_live(app, subscribers, packet.to_binary_wire(), camera_id, seq).await;
+}
+
+#[cfg(test)]
+fn dispatch_wire(subscribers: &Mutex<Vec<FrameSubscriber>>, mut wire: Vec<u8>) {
+    let targets = live_subscribers(subscribers);
     if targets.is_empty() {
         return;
     }
@@ -270,22 +325,51 @@ fn dispatch_wire(subscribers: &Mutex<Vec<FrameSubscriber>>, mut wire: Vec<u8>) {
     }
 }
 
+/// Fan-out with SharedBuffer when available. Subscriber lock is released before
+/// any COM post. Each viewer is posted to its owner window (`main` / `popout`).
+async fn dispatch_wire_live(
+    app: &AppHandle,
+    subscribers: &Mutex<Vec<FrameSubscriber>>,
+    mut wire: Vec<u8>,
+    camera_id: &str,
+    seq: u64,
+) {
+    let targets = live_subscribers(subscribers);
+    if targets.is_empty() {
+        return;
+    }
+    let last = targets.len() - 1;
+    for (i, sub) in targets.iter().enumerate() {
+        let payload = if i == last {
+            std::mem::take(&mut wire)
+        } else {
+            wire.clone()
+        };
+        if !send_frame(app, &sub.owner, &sub.channel, payload, camera_id, seq).await {
+            sub.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// One pump per session, not per subscriber. Exits when `pump_cancel` is set
 /// (disconnect, capture failure, or the last viewer's soft-stop).
 fn spawn_session_pump(
+    app: AppHandle,
     ring: Arc<RingBuffer1<FramePacket>>,
     pump_cancel: Arc<AtomicBool>,
     subscribers: Arc<Mutex<Vec<FrameSubscriber>>>,
     camera_id: String,
 ) {
     tokio::spawn(async move {
+        let mut seq = 0u64;
         loop {
             // ~120 Hz poll — low enough for CPU, fast enough for <200 ms switch paint.
             tokio::time::sleep(Duration::from_millis(4)).await;
             if pump_cancel.load(Ordering::Relaxed) {
                 break;
             }
-            pump_once(&ring, &subscribers, &camera_id);
+            seq = seq.wrapping_add(1);
+            pump_once_live(&app, &ring, &subscribers, &camera_id, seq).await;
         }
         tracing::debug!(camera_id = %camera_id, "video session pump exit");
     });
@@ -478,6 +562,7 @@ fn forget_camera_requests(camera_id: &str) {
 }
 
 fn attach_subscriber(
+    app: &AppHandle,
     session: &mut VideoSession,
     on_frame: Channel<Vec<u8>>,
     owner: &str,
@@ -487,6 +572,7 @@ fn attach_subscriber(
     apply_aggregate(camera_id, session);
     if start_pump {
         spawn_session_pump(
+            app.clone(),
             session.latest.clone(),
             session.pump_cancel.clone(),
             Arc::clone(&session.subscribers),
@@ -898,12 +984,14 @@ pub(crate) enum PreviewForwarderExit {
 }
 
 pub(crate) async fn run_preview_forwarder(
+    app: Option<AppHandle>,
     ring: Arc<RingBuffer1<FramePacket>>,
     cancel: Arc<AtomicBool>,
     channel: Channel<Vec<u8>>,
     timeout: Duration,
 ) -> PreviewForwarderExit {
     let start = std::time::Instant::now();
+    let mut seq = 0u64;
     loop {
         tokio::time::sleep(Duration::from_millis(8)).await;
         if cancel.load(Ordering::Relaxed) {
@@ -913,7 +1001,15 @@ pub(crate) async fn run_preview_forwarder(
             return PreviewForwarderExit::Timeout;
         }
         if let Some(packet) = ring.take() {
-            if channel.send(packet.to_binary_wire()).is_err() {
+            seq = seq.wrapping_add(1);
+            let wire = packet.to_binary_wire();
+            let camera_id = packet.camera_id.as_str();
+            let sent = if let Some(app) = app.as_ref() {
+                send_frame(app, "main", &channel, wire, camera_id, seq).await
+            } else {
+                channel.send(wire).is_ok()
+            };
+            if !sent {
                 return PreviewForwarderExit::ChannelClosed;
             }
         }
@@ -927,7 +1023,13 @@ pub(crate) fn preview_timeout_should_stop_capture(exit: PreviewForwarderExit) ->
     )
 }
 
-fn mark_start_error(app: &AppHandle, state: &AppState, camera_id: &str, uuid: &uuid::Uuid, msg: String) {
+fn mark_start_error(
+    app: &AppHandle,
+    state: &AppState,
+    camera_id: &str,
+    uuid: &uuid::Uuid,
+    msg: String,
+) {
     if let Ok(mut cm) = state.camera_manager.write() {
         cm.update_camera_status(uuid, crate::models::CameraConnectionStatus::Error);
     }
@@ -965,7 +1067,7 @@ async fn commit_started_video(
                     vm.insert(camera_id.to_string(), session);
                     match vm.get_mut(camera_id) {
                         Some(live) => {
-                            let lease = attach_subscriber(live, on_frame, owner, camera_id);
+                            let lease = attach_subscriber(app, live, on_frame, owner, camera_id);
                             commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
                             CommitStart::Attached(lease)
                         }
@@ -1044,7 +1146,7 @@ pub async fn start_video(
         // other viewers). Critical for PiP camera switch <200 ms and for the pop-out:
         // thumbnail → hero and main → pop-out share the open device.
         if let Some(session) = vm.get_mut(&camera_id) {
-            let lease = attach_subscriber(session, on_frame, &owner, &camera_id);
+            let lease = attach_subscriber(&app, session, on_frame, &owner, &camera_id);
             commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
             drop(vm);
             emit_status(&app, &camera_id, "Streaming");
@@ -1191,7 +1293,7 @@ pub async fn start_video(
             .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
         cancel_pending_stop(&camera_id);
         if let Some(session) = vm.get_mut(&camera_id) {
-            let lease = attach_subscriber(session, on_frame, &owner, &camera_id);
+            let lease = attach_subscriber(&app, session, on_frame, &owner, &camera_id);
             commit_streaming(&state.camera_manager, &state.reconnect_gate, &uuid);
             drop(vm);
             emit_status(&app, &camera_id, "Streaming");
@@ -1558,8 +1660,14 @@ pub async fn start_video_preview(
     let fwd_id = preview_id.clone();
     let fwd_app = app.clone();
     tokio::spawn(async move {
-        let exit =
-            run_preview_forwarder(fwd_ring, fwd_cancel, fwd_channel, PREVIEW_TIMEOUT).await;
+        let exit = run_preview_forwarder(
+            Some(fwd_app.clone()),
+            fwd_ring,
+            fwd_cancel,
+            fwd_channel,
+            PREVIEW_TIMEOUT,
+        )
+        .await;
         tracing::debug!(preview_id = %fwd_id, ?exit, "video preview forwarder exit");
         if preview_timeout_should_stop_capture(exit) {
             let state = fwd_app.state::<AppState>();
@@ -2496,7 +2604,11 @@ mod reconnect_lifecycle_tests {
         );
     }
 
-    fn preview_counting_session() -> (VideoSession, Arc<RingBuffer1<FramePacket>>, Arc<AtomicUsize>) {
+    fn preview_counting_session() -> (
+        VideoSession,
+        Arc<RingBuffer1<FramePacket>>,
+        Arc<AtomicUsize>,
+    ) {
         let count = Arc::new(AtomicUsize::new(0));
         let ring = Arc::new(RingBuffer1::new());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2566,6 +2678,7 @@ mod reconnect_lifecycle_tests {
         let token = mint_preview_token(&active, &next);
 
         let exit = run_preview_forwarder(
+            None,
             ring,
             cancel,
             silent_channel(),
@@ -2601,7 +2714,8 @@ mod reconnect_lifecycle_tests {
         let (session, _, _) = preview_counting_session();
         vm.insert(live.id.to_string(), session);
 
-        let conflict = uvc_device_in_use_by(&vm, std::slice::from_ref(&live), "OBSBOT Tiny", 0, None);
+        let conflict =
+            uvc_device_in_use_by(&vm, std::slice::from_ref(&live), "OBSBOT Tiny", 0, None);
         assert_eq!(conflict.as_deref(), Some("Hero"));
 
         let free = uvc_device_in_use_by(&vm, &[live], "Other Cam", 1, None);
