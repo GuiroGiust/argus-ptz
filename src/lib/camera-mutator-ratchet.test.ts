@@ -7,9 +7,7 @@ const sources = import.meta.glob<string>(["../../src-tauri/src/**/*.rs"], {
 });
 
 // Shrink-only. Remaining production callers that save cameras while holding the manager lock.
-const BASELINE: Record<string, number> = {
-  "../../src-tauri/src/commands/video_commands.rs": 1,
-};
+const BASELINE: Record<string, number> = {};
 
 const MUTATOR = /(?:\.|CameraManager::)\s*(?:add_camera|update_camera|remove_camera|set_active_camera|clear_active_camera)\s*\(/g;
 

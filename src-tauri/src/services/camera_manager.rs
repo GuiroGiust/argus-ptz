@@ -253,6 +253,7 @@ impl CameraManager {
     }
 
     /// Outcome of the most recent [`Self::save`]. `Saved` until the first attempt.
+    #[cfg(test)]
     pub fn persist_report(&self) -> PersistReport {
         self.persistence
             .state
@@ -375,6 +376,7 @@ impl CameraManager {
         (added, snapshot)
     }
 
+    #[cfg(test)]
     pub fn update_camera(&mut self, source: CameraSource) -> Result<(), AppError> {
         self.update_camera_deferred(source)?.save();
         Ok(())
