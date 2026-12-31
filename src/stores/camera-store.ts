@@ -35,7 +35,7 @@ interface CameraActions {
   disconnectCamera: (id: string) => Promise<void>;
   updateCameraStatus: (id: string, status: CameraConnectionStatus) => void;
   /** Apply active id from backend event (controller Select/Next) without re-invoking select. */
-  applyActiveCameraId: (id: string) => void;
+  applyActiveCameraId: (id: string) => boolean;
   upsertCamera: (source: CameraSource) => void;
   applyCameraAdded: (source: CameraSource) => void;
   applyCameraUpdated: (source: CameraSource) => void;
@@ -471,7 +471,7 @@ export const useCameraStore = create<CameraStore>()(
     },
 
     applyActiveCameraId: (id) => {
-      if (removedCameraIds.has(id) && !get().cameras.some((c) => c.id === id)) return;
+      if (removedCameraIds.has(id) && !get().cameras.some((c) => c.id === id)) return false;
       noteActiveDuringLoad(id);
       set((state) => {
         if (state.activeCameraId !== id) {
@@ -482,6 +482,7 @@ export const useCameraStore = create<CameraStore>()(
         });
         state.activeCameraId = id;
       });
+      return true;
     },
 
     upsertCamera: (source) => {
