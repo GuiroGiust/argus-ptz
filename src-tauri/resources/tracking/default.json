@@ -1,0 +1,26 @@
+{
+  "id": "default",
+  "backend": "onnx",
+  "model_path": "models/yolox_tiny.onnx",
+  "input": {
+    "width": 416,
+    "height": 416,
+    "layout": "nchw",
+    "color": "bgr",
+    "resize": "letterbox",
+    "pad_value": 114,
+    "scale": 1.0,
+    "mean": [0.0, 0.0, 0.0],
+    "std": [1.0, 1.0, 1.0]
+  },
+  "decoder": {
+    "kind": "yolo_anchor_free",
+    "decoded_in_model": false,
+    "strides": [8, 16, 32],
+    "nms_iou": 0.45,
+    "num_classes": 80
+  },
+  "classes": { "person_ids": [0], "keep_ids": [0], "num_classes": 80 },
+  "thresholds": { "confidence": 0.5 },
+  "execution_provider": ["directml", "cuda", "cpu"]
+}

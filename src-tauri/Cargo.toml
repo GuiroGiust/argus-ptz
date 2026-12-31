@@ -52,6 +52,14 @@ tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 futures-util = { version = "0.3", features = ["sink"] }
 sha2 = "0.10"
 libloading = "0.8"
+# load-dynamic: missing onnxruntime.dll/.so must not stop app start.
+# cuda registers at runtime when the CUDA EP dylib is present.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = [
+    "std",
+    "load-dynamic",
+    "tracing",
+    "cuda",
+] }
 
 # gilrs is only used on non-Windows (Windows uses raw hidapi)
 [target.'cfg(not(windows))'.dependencies]
@@ -59,6 +67,10 @@ gilrs = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 hidapi = "2"
+# DirectML EP is Windows-only; Linux CI builds stay on CPU/CUDA feature set.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = [
+    "directml",
+] }
 # Same crate Tauri 2.11 / wry 0.55 link, so SharedBuffer QI matches their COM types.
 webview2-com = "=0.38.2"
 winapi = { version = "0.3", features = ["playsoundapi"] }

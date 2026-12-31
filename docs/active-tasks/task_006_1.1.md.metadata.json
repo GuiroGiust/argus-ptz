@@ -1,0 +1,12 @@
+{
+  "taskId": "006-1.1",
+  "title": "AI detection and tracking service (US-006-1)",
+  "epicId": "EPIC-006",
+  "storyId": "US-006-1",
+  "status": "implemented",
+  "priority": "low",
+  "effort": "M",
+  "dependencies": ["EPIC-001", "EPIC-004"],
+  "createdAt": "2026-12-31T00:00:00Z",
+  "updatedAt": "2026-12-31T00:00:00Z"
+}

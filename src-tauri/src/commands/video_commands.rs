@@ -303,6 +303,11 @@ async fn pump_once_live(
     let Some(packet) = take_matching_frame(ring, camera_id) else {
         return;
     };
+    // Copy the JPEG into the tracking slot only. Decode/inference stay on the tracking thread.
+    let tracking = &app.state::<AppState>().tracking_service;
+    if tracking.is_enabled() {
+        tracking.submit_jpeg(camera_id, packet.data.clone());
+    }
     dispatch_wire_live(app, subscribers, packet.to_binary_wire(), camera_id, seq).await;
 }
 

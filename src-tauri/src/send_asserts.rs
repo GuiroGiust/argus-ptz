@@ -113,6 +113,16 @@ fn patrol_command_futures_are_send() {
 }
 
 #[test]
+fn tracking_command_futures_are_send() {
+    prove!(|app: AppHandle,
+            state: State<'_, AppState>,
+            enabled: bool,
+            descriptor_id: Option<String>| {
+        crate::commands::tracking_commands::set_tracking_enabled(app, state, enabled, descriptor_id)
+    });
+}
+
+#[test]
 fn preset_command_futures_are_send() {
     prove!(|app: AppHandle,
             state: State<'_, AppState>,

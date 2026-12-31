@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::models::{ControllerProfile, JoystickValues, PtzPose};
 use crate::services::{
     CameraManager, DiscoveryService, InputService, LatencyMonitor, ObsService, PatrolService,
-    PtzController,
+    PtzController, TrackingService,
 };
 use crate::transports::{CameraTransport, TransportRegistry};
 use crate::video::VideoManager;
@@ -93,6 +93,8 @@ pub struct AppState {
     pub patrol_service: Arc<RwLock<PatrolService>>,
     pub obs_service: Arc<ObsService>,
     pub video_manager: Arc<RwLock<VideoManager>>,
+    /// Detector session is loaded only while tracking is enabled.
+    pub tracking_service: Arc<TrackingService>,
     /// When false, PTZ loop and discrete camera actions are suppressed (not on Main Cameras,
     /// or Controller Remap is open).
     pub ptz_input_armed: Arc<AtomicBool>,
@@ -118,6 +120,7 @@ impl Default for AppState {
             patrol_service: Arc::new(RwLock::new(PatrolService::default())),
             obs_service: Arc::new(ObsService::default()),
             video_manager: Arc::new(RwLock::new(VideoManager::new())),
+            tracking_service: Arc::new(TrackingService::with_default_resources()),
             // Start armed; FE sets false when leaving Main Cameras / opening Remap.
             ptz_input_armed: Arc::new(AtomicBool::new(true)),
             reconnect_gate: Arc::new(ReconnectGate::default()),

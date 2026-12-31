@@ -1,6 +1,7 @@
 pub mod button_action_service;
 mod camera_manager;
 pub mod curve_engine;
+pub mod detector;
 mod discovery_service;
 #[cfg(target_os = "windows")]
 mod hid_report_parser;
@@ -16,6 +17,7 @@ pub mod pid_controller;
 pub mod preset_math;
 mod ptz_controller;
 pub mod tracking_geometry;
+pub mod tracking_service;
 
 pub use button_action_service::ButtonActionService;
 pub use camera_manager::{CameraManager, PersistReport};
@@ -28,3 +30,4 @@ pub use latency_monitor::LatencyMonitor;
 pub use obs_service::ObsService;
 pub use patrol_service::PatrolService;
 pub use ptz_controller::PtzController;
+pub use tracking_service::TrackingService;

@@ -1,0 +1,27 @@
+{
+  "id": "fallback",
+  "backend": "onnx",
+  "model_path": "models/nanodet-plus-m_416.onnx",
+  "input": {
+    "width": 416,
+    "height": 416,
+    "layout": "nchw",
+    "color": "bgr",
+    "resize": "stretch",
+    "pad_value": 0,
+    "scale": 1.0,
+    "mean": [103.53, 116.28, 123.675],
+    "std": [57.375, 57.12, 58.395]
+  },
+  "decoder": {
+    "kind": "nanodet_gfl",
+    "decoded_in_model": false,
+    "strides": [8, 16, 32, 64],
+    "nms_iou": 0.6,
+    "num_classes": 80,
+    "reg_max": 7
+  },
+  "classes": { "person_ids": [0], "keep_ids": [0], "num_classes": 80 },
+  "thresholds": { "confidence": 0.4 },
+  "execution_provider": ["directml", "cuda", "cpu"]
+}

@@ -18,7 +18,7 @@ A cross-platform desktop application for independent control of multiple PTZ cam
 | **EPIC-003** | Discovery Protocols & Extra Protocols | `✅ Complete` (US-003-7 OBSBOT stretch optional) | **Medium** | 2 Weeks + residual | [EPIC-003-Discovery-Protocols.md](./docs/epics/EPIC-003-Discovery-Protocols.md) |
 | **EPIC-004** | Video Capture & NDI Foundation | `✅ Complete` (HW verify open; afpk binary is the hot path) | **High** | 3 Weeks + harden | [EPIC-004-Video-NDI.md](./docs/epics/EPIC-004-Video-NDI.md) |
 | **EPIC-005** | Advanced Camera Features (Presets, Patrols, Latency, OBS) | `Implemented` | **Medium** | 2 Weeks | [EPIC-005-Advanced-Features.md](./docs/epics/EPIC-005-Advanced-Features.md) |
-| **EPIC-006** | AI Tracking & Auto-Framing | `Planned` | **Low** | 3 Weeks | [EPIC-006-AI-Tracking.md](./docs/epics/EPIC-006-AI-Tracking.md) |
+| **EPIC-006** | AI Tracking & Auto-Framing | `In Progress` (US-006-1 detector landed; US-006-2/3 open) | **Low** | 3 Weeks | [EPIC-006-AI-Tracking.md](./docs/epics/EPIC-006-AI-Tracking.md) |
 | **EPIC-007** | UVC Image Controls (Exposure, AWB, ProcAmp) | `Implemented` (Windows MVP) | **Low** | 1–2 Weeks | [EPIC-007-UVC-Image-Controls.md](./docs/epics/EPIC-007-UVC-Image-Controls.md) |
 | **EPIC-008** | Keyboard Hotkey Mapping | `Implemented` | **Medium** | 1–1.5 Weeks | [EPIC-008-Keyboard-Hotkeys.md](./docs/epics/EPIC-008-Keyboard-Hotkeys.md) |
 
