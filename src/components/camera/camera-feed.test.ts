@@ -436,6 +436,91 @@ describe("CameraFeed recovery lifecycle", () => {
       else Reflect.deleteProperty(globalThis, "createImageBitmap");
     }
   });
+  it("draws at most once per delivered JPEG frame", async () => {
+    const cbs: FrameRequestCallback[] = [];
+    const prevRaf = globals.requestAnimationFrame;
+    const prevCancel = globals.cancelAnimationFrame;
+    globals.requestAnimationFrame = (cb) => {
+      cbs.push(cb);
+      return cbs.length;
+    };
+    globals.cancelAnimationFrame = () => {};
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage,
+      fillRect: vi.fn(),
+      fillStyle: "",
+    } as unknown as CanvasRenderingContext2D);
+    const original = globalThis.createImageBitmap;
+    globalThis.createImageBitmap = vi.fn(async () => ({
+      width: 2,
+      height: 2,
+      close: vi.fn(),
+    })) as unknown as typeof createImageBitmap;
+    const tick = () => {
+      const queued = cbs.splice(0);
+      for (const cb of queued) cb(0);
+    };
+    try {
+      const view = await render({ cameraId: "cam", status: "Streaming" });
+      await act(async () => {
+        h.channels[0].onmessage(jpegFrame("cam"));
+      });
+      await flush();
+      for (let i = 0; i < 5; i += 1) tick();
+      expect(drawImage).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        h.channels[0].onmessage(jpegFrame("cam"));
+      });
+      await flush();
+      for (let i = 0; i < 5; i += 1) tick();
+      expect(drawImage).toHaveBeenCalledTimes(2);
+      await view.unmount();
+    } finally {
+      globals.requestAnimationFrame = prevRaf;
+      globals.cancelAnimationFrame = prevCancel;
+      if (original) globalThis.createImageBitmap = original;
+      else Reflect.deleteProperty(globalThis, "createImageBitmap");
+    }
+  });
+  it("holds frames while hidden and decodes only the newest on visible", async () => {
+    let hiddenFlag = true;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hiddenFlag,
+    });
+    const original = globalThis.createImageBitmap;
+    const createBitmap = vi.fn(async () => ({
+      width: 2,
+      height: 2,
+      close: vi.fn(),
+    }));
+    globalThis.createImageBitmap =
+      createBitmap as unknown as typeof createImageBitmap;
+    try {
+      const view = await render({ cameraId: "cam", status: "Streaming" });
+      for (let i = 0; i < 3; i += 1) {
+        await act(async () => {
+          h.channels[0].onmessage(jpegFrame("cam"));
+        });
+      }
+      await flush();
+      expect(createBitmap).not.toHaveBeenCalled();
+
+      hiddenFlag = false;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await flush();
+      expect(createBitmap).toHaveBeenCalledTimes(1);
+      await view.unmount();
+    } finally {
+      Reflect.deleteProperty(document, "hidden");
+      if (original) globalThis.createImageBitmap = original;
+      else Reflect.deleteProperty(globalThis, "createImageBitmap");
+    }
+  });
 });
 
 describe("CameraFeed video lease ownership", () => {

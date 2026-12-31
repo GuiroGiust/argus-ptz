@@ -101,6 +101,9 @@ export function findUnguardedBitmapCalls(source: string): string[] {
     const busyCheck = /if\s*\([^)]*[bB]usy[^)]*\)\s*return/.test(beforeCall);
     if (!busyCheck) reasons.push(`call at ${callIndex} missing busy guard return`);
 
+    const hiddenCheck = /if\s*\(\s*document\.hidden\s*\)/.test(beforeCall);
+    if (!hiddenCheck) reasons.push(`call at ${callIndex} missing document.hidden early return`);
+
     const setBusy = beforeCall.match(/\b(\w*[bB]usy\w*)\s*=\s*true\b/);
     if (!setBusy) {
       reasons.push(`call at ${callIndex} missing busy=true before call`);
@@ -148,6 +151,7 @@ describe("image bitmap decoding is single-flight and closes stale bitmaps", () =
     const guarded = `
       const onmessage = () => {
         if (jpegDecodeBusy) return;
+        if (document.hidden) { pending = blob; return; }
         jpegDecodeBusy = true;
         createImageBitmap(blob)
           .then((bm) => { bm.close(); })
@@ -166,6 +170,15 @@ describe("image bitmap decoding is single-flight and closes stale bitmaps", () =
       }
     `;
     expect(findUnguardedBitmapCalls(guarded)).toEqual([]);
+    const withoutHidden = guarded.replace(
+      "if (document.hidden) { pending = blob; return; }",
+      "",
+    );
+    expect(
+      findUnguardedBitmapCalls(withoutHidden).some((r) =>
+        r.includes("document.hidden"),
+      ),
+    ).toBe(true);
     expect(findUnguardedBitmapCalls(unguarded).length).toBeGreaterThan(0);
     expect(findUnguardedBitmapCalls(commented)).toEqual([]);
     expect(findUnguardedBitmapCalls(`${guarded}\n${unguarded}`).length).toBeGreaterThan(0);

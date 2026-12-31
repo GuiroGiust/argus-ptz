@@ -1,11 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { useTauriEvent } from "../../hooks/use-tauri-event";
-import {
-  PixelFormat,
-  parseBinaryFrame,
-  type FramePacket,
-} from "../../lib/frame-packet";
+import { PixelFormat, parseBinaryFrame } from "../../lib/frame-packet";
 import { jpegBytesForDecode } from "./jpeg-decode";
 import { registerSharedBufferCamera } from "../../lib/shared-buffer-frames";
 import { EVENTS, type CameraConnectionStatus, type CameraSource } from "../../lib/constants";
@@ -47,9 +43,6 @@ export function videoIdentityKey(
 
 /** Live stream health for the status dot (not stale persisted store status alone). */
 type StreamHealth = "connecting" | "live" | "error" | "stopped";
-
-/** JPEG paint uses the ImageBitmap; don't keep a view into a shared buffer. */
-const EMPTY_FRAME_BYTES = new Uint8Array(0);
 
 interface CameraFeedProps {
   cameraId: string;
@@ -97,8 +90,8 @@ export function CameraFeed({
 }: CameraFeedProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const latestFrameRef = useRef<FramePacket | null>(null);
   const decodedBitmapRef = useRef<ImageBitmap | null>(null);
+  const frameDirtyRef = useRef(false); // set when a new bitmap lands; the rAF loop draws only then
   const prevBitmapRef = useRef<ImageBitmap | null>(null);
   const rAFIdRef = useRef(0);
   const decodeGenRef = useRef(0);
@@ -154,7 +147,7 @@ export function CameraFeed({
   const clearCanvas = useCallback(() => {
     const c = canvasRef.current;
     if (!c) return;
-    const ctx = c.getContext("2d", { willReadFrequently: true });
+    const ctx = c.getContext("2d");
     if (!ctx) return;
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, c.width || 16, c.height || 9);
@@ -162,21 +155,13 @@ export function CameraFeed({
 
   const drawFrame = useCallback(() => {
     const c = canvasRef.current;
-    const frame = latestFrameRef.current;
-    if (!c || !frame) return;
-    const ctx = c.getContext("2d", { willReadFrequently: true });
+    const bm = decodedBitmapRef.current;
+    if (!c || !bm || !frameDirtyRef.current) return;
+    const ctx = c.getContext("2d");
     if (!ctx) return;
-
-    if (frame.format === PixelFormat.Jpeg) {
-      const bm = decodedBitmapRef.current;
-      if (bm) ctx.drawImage(bm, 0, 0);
-    } else {
-      syncCanvasSize(frame.width, frame.height);
-      const img = ctx.createImageData(frame.width, frame.height);
-      img.data.set(frame.data);
-      ctx.putImageData(img, 0, 0);
-    }
-  }, [syncCanvasSize]);
+    frameDirtyRef.current = false;
+    ctx.drawImage(bm, 0, 0);
+  }, []);
 
   useEffect(() => {
     let running = true;
@@ -228,9 +213,53 @@ export function CameraFeed({
     setHealth("connecting");
     setErrorMsg(null);
 
+    // Newest frame that arrived while the window was hidden; decoded on visible.
+    let hiddenFrame: Uint8Array<ArrayBuffer> | null = null;
+
+    const decodeJpeg = (bytes: Uint8Array<ArrayBuffer>): Promise<void> | void => {
+      if (jpegDecodeBusy) return;
+      if (document.hidden) {
+        // Own the bytes so a shared buffer is released now; keep only the newest.
+        hiddenFrame = bytes.slice();
+        return;
+      }
+      jpegDecodeBusy = true;
+      const gen = ++decodeGenRef.current;
+      try {
+        const blob = new Blob([bytes], { type: "image/jpeg" });
+        return createImageBitmap(blob)
+          .then((bm) => {
+            // Drop stale async decodes — prevents ImageBitmap leak under load.
+            if (cancelled || session.ended || gen !== decodeGenRef.current) {
+              bm.close();
+              return;
+            }
+            syncCanvasSize(bm.width, bm.height);
+            if (prevBitmapRef.current) prevBitmapRef.current.close();
+            prevBitmapRef.current = bm;
+            decodedBitmapRef.current = bm;
+            frameDirtyRef.current = true;
+          })
+          .catch(() => {})
+          .finally(() => {
+            jpegDecodeBusy = false;
+          });
+      } catch {
+        jpegDecodeBusy = false;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden || !hiddenFrame) return;
+      const bytes = hiddenFrame;
+      hiddenFrame = null;
+      void decodeJpeg(bytes);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     // Returned promise settles when the JPEG decode settles so SharedBuffer
     // `releaseBuffer` runs after that, not before. Channel delivery ignores it.
-    // A sync return (dropped / RGBA) releases a shared buffer immediately.
+    // A sync return (dropped / hidden) releases a shared buffer immediately.
     const acceptFrame = (raw: unknown): Promise<void> | void => {
       if (cancelled || session.ended || jpegDecodeBusy) return;
 
@@ -244,38 +273,9 @@ export function CameraFeed({
       }
       frameCount++;
 
-      if (packet.format === PixelFormat.Jpeg) {
-        jpegDecodeBusy = true;
-        const gen = ++decodeGenRef.current;
-        try {
-          const bytes = jpegBytesForDecode(raw, packet.data);
-          const blob = new Blob([bytes], { type: "image/jpeg" });
-          latestFrameRef.current = { ...packet, data: EMPTY_FRAME_BYTES };
-          return createImageBitmap(blob)
-            .then((bm) => {
-              // Drop stale async decodes — prevents ImageBitmap leak under load.
-              if (cancelled || session.ended || gen !== decodeGenRef.current) {
-                bm.close();
-                return;
-              }
-              syncCanvasSize(bm.width, bm.height);
-              if (prevBitmapRef.current) prevBitmapRef.current.close();
-              prevBitmapRef.current = bm;
-              decodedBitmapRef.current = bm;
-            })
-            .catch(() => {})
-            .finally(() => {
-              jpegDecodeBusy = false;
-            });
-        } catch {
-          jpegDecodeBusy = false;
-        }
-        return;
-      }
-
-      const data = new Uint8Array(packet.data.byteLength);
-      data.set(packet.data);
-      latestFrameRef.current = { ...packet, data };
+      // Every source sends JPEG (frame.rs Rgba8 has no producer); ignore anything else.
+      if (packet.format !== PixelFormat.Jpeg) return;
+      return decodeJpeg(jpegBytesForDecode(raw, packet.data));
     };
 
     channel.onmessage = (raw) => {
@@ -316,7 +316,9 @@ export function CameraFeed({
       unregisterShared();
       setLeaseId(null);
       decodeGenRef.current += 1;
-      latestFrameRef.current = null;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      hiddenFrame = null;
+      frameDirtyRef.current = false;
       decodedBitmapRef.current = null;
       if (prevBitmapRef.current) {
         prevBitmapRef.current.close();
