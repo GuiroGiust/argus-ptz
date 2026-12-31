@@ -37,6 +37,7 @@ interface CameraActions {
   /** Apply active id from backend event (controller Select/Next) without re-invoking select. */
   applyActiveCameraId: (id: string) => void;
   upsertCamera: (source: CameraSource) => void;
+  applyCameraUpdated: (source: CameraSource) => void;
   removeCameraLocal: (id: string) => void;
   /** Local-only offset patch (after set/clear offset commands — no full update_camera). */
   patchPresetOffset: (id: string, offset: [number, number, number]) => void;
@@ -52,6 +53,8 @@ const connectInFlight = new Map<string, Promise<void>>();
 
 /** Ids dropped while an add_camera invoke is in flight; the reply must not push them back. */
 const removedWhileAddInFlight = new Set<string>();
+/** Removed ids: a late CAMERA_UPDATED must not re-add them until the camera is added again. */
+const removedCameraIds = new Set<string>();
 let addInFlightCount = 0;
 let fetchInFlightCount = 0;
 /** Bumped per selectActiveCamera call; only the latest select may report its failure. */
@@ -186,6 +189,11 @@ export const useCameraStore = create<CameraStore>()(
             }
           });
         }
+        // An import restores cameras through fetchCameras without camera-added events.
+        // Use the committed state so ids removed during the fetch stay tombstoned.
+        for (const camera of get().cameras) {
+          removedCameraIds.delete(camera.id);
+        }
         // Probe control for the ACTIVE camera after the merge, so an in-flight
         // select/deselect is respected. Also makes status honest after restart.
         if (activeId) {
@@ -265,6 +273,7 @@ export const useCameraStore = create<CameraStore>()(
           }
         });
         if (get().cameras.some((c) => c.id === plain.id)) {
+          removedCameraIds.delete(plain.id);
           noteUpsertedDuringLoad(plain.id);
         }
         return plain;
@@ -468,6 +477,7 @@ export const useCameraStore = create<CameraStore>()(
 
     upsertCamera: (source) => {
       const plain = plainCamera(source);
+      removedCameraIds.delete(plain.id);
       noteUpsertedDuringLoad(plain.id);
       // An echo that says active decides the active camera (only one may be active).
       if (plain.is_active) get().applyActiveCameraId(plain.id);
@@ -483,7 +493,13 @@ export const useCameraStore = create<CameraStore>()(
       });
     },
 
+    applyCameraUpdated: (source) => {
+      if (removedCameraIds.has(source.id) && !get().cameras.some((c) => c.id === source.id)) return;
+      get().upsertCamera(source);
+    },
+
     removeCameraLocal: (id) => {
+      removedCameraIds.add(id);
       noteRemovedDuringLoad(id);
       if (addInFlightCount > 0) {
         removedWhileAddInFlight.add(id);
