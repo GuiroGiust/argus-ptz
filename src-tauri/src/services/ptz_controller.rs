@@ -34,7 +34,11 @@ const DISPATCH_LOG_EVERY: u64 = 100;
 
 /// Tick start (input snapshot) → transport send returned. Pure in-loop bookkeeping, no locks.
 fn record_dispatch(window: &mut LatencyWindow, tick_start: Instant) {
-    window.record(tick_start.elapsed());
+    record_dispatch_elapsed(window, tick_start.elapsed());
+}
+
+fn record_dispatch_elapsed(window: &mut LatencyWindow, elapsed: Duration) {
+    window.record(elapsed);
     if window.total() % DISPATCH_LOG_EVERY != 0 {
         return;
     }
@@ -376,7 +380,7 @@ async fn best_effort_stop(transport: &dyn CameraTransport) {
 
 /// One stop, then drop. Empty cache is a no-op, so a second call does not
 /// send a second stop.
-async fn stop_and_clear_cached(cached: &mut Option<(Uuid, Box<dyn CameraTransport>)>) {
+async fn stop_and_clear_cached(cached: &mut Option<(Uuid, Arc<dyn CameraTransport>)>) {
     if let Some((_, transport)) = cached.take() {
         best_effort_stop(transport.as_ref()).await;
     }
@@ -384,7 +388,7 @@ async fn stop_and_clear_cached(cached: &mut Option<(Uuid, Box<dyn CameraTranspor
 
 /// Forget a transport whose sends are failing. Do not send a stop: the link is
 /// already dead, and a stop would fail the same way.
-fn drop_dead_transport(cached: &mut Option<(Uuid, Box<dyn CameraTransport>)>) {
+fn drop_dead_transport(cached: &mut Option<(Uuid, Arc<dyn CameraTransport>)>) {
     *cached = None;
 }
 
@@ -418,7 +422,7 @@ enum CacheSync {
 /// The same camera id is left alone, including the recreate after re-arm, because
 /// disarm already stopped the transport it dropped.
 async fn sync_cached_transport(
-    cached: &mut Option<(Uuid, Box<dyn CameraTransport>)>,
+    cached: &mut Option<(Uuid, Arc<dyn CameraTransport>)>,
     was_armed: &mut bool,
     target: TickTarget<'_>,
     factory_for: impl FnOnce(&CameraProtocol) -> Option<TransportFactory>,
@@ -475,7 +479,7 @@ async fn sync_cached_transport(
 
     match factory(control).await {
         Ok(transport) => {
-            *cached = Some((camera.id, transport));
+            *cached = Some((camera.id, Arc::from(transport)));
             CacheSync::Ready { created: true }
         }
         Err(e) => {
@@ -644,9 +648,260 @@ fn mark_control_link_dead(app: &AppHandle, id: Uuid) {
     }
 }
 
-async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
+/// Slow ticks must not burst. A UVC call that overruns 50 ms would otherwise
+/// fire the missed intervals back-to-back. Same choice as the reconnect loop.
+fn ptz_missed_tick_behavior() -> tokio::time::MissedTickBehavior {
+    tokio::time::MissedTickBehavior::Delay
+}
+
+fn ptz_tick_interval() -> tokio::time::Interval {
     let mut interval = tokio::time::interval(PTZ_LOOP_INTERVAL);
-    let mut cached_transport: Option<(Uuid, Box<dyn CameraTransport>)> = None;
+    interval.set_missed_tick_behavior(ptz_missed_tick_behavior());
+    interval
+}
+
+/// One pan/tilt/zoom sample the UVC loop may put on the wire.
+/// `zoom` is `None` when this tick should not touch zoom (idle debounce).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UvcTickCmd {
+    pan: f64,
+    tilt: f64,
+    speed: f64,
+    zoom: Option<(f64, f64)>,
+    sampled_at: Instant,
+}
+
+impl UvcTickCmd {
+    fn stop(sampled_at: Instant, zoom: bool) -> Self {
+        Self {
+            pan: 0.0,
+            tilt: 0.0,
+            speed: 0.0,
+            zoom: zoom.then_some((0.0, 0.0)),
+            sampled_at,
+        }
+    }
+
+    fn is_stop(&self) -> bool {
+        self.pan == 0.0 && self.tilt == 0.0 && self.zoom.map(|(z, _)| z == 0.0).unwrap_or(true)
+    }
+}
+
+enum CoalesceSubmit<T> {
+    /// Nothing is in flight. The caller starts `cmd` now.
+    Start(T),
+    /// A call is in flight. `cmd` replaced whatever was waiting.
+    Replaced,
+}
+
+/// At most one in-flight UVC send, and one newer command waiting behind it.
+struct LatestWins<T> {
+    inflight: bool,
+    pending: Option<T>,
+}
+
+impl<T> LatestWins<T> {
+    fn new() -> Self {
+        Self {
+            inflight: false,
+            pending: None,
+        }
+    }
+
+    fn submit(&mut self, cmd: T) -> CoalesceSubmit<T> {
+        if self.inflight {
+            self.pending = Some(cmd);
+            CoalesceSubmit::Replaced
+        } else {
+            self.pending = None;
+            self.inflight = true;
+            CoalesceSubmit::Start(cmd)
+        }
+    }
+
+    /// The in-flight call finished. Pending stays until [`submit`](Self::submit)
+    /// or [`take_pending`](Self::take_pending).
+    fn complete(&mut self) {
+        self.inflight = false;
+    }
+
+    fn take_pending(&mut self) -> Option<T> {
+        if self.inflight {
+            return None;
+        }
+        let cmd = self.pending.take()?;
+        self.inflight = true;
+        Some(cmd)
+    }
+
+    /// Stick is idle. A queued move must not run after the in-flight call.
+    fn supersede_with_stop(&mut self, stop: T) {
+        if self.inflight {
+            self.pending = Some(stop);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.inflight = false;
+        self.pending = None;
+    }
+
+    fn is_inflight(&self) -> bool {
+        self.inflight
+    }
+}
+
+struct UvcSample {
+    moving: bool,
+    stop_due: bool,
+    send_zoom_stop: bool,
+    pan: f64,
+    tilt: f64,
+    speed: f64,
+    zoom: f64,
+    zoom_speed: f64,
+    sampled_at: Instant,
+}
+
+/// Latest-wins: start `cmd` only when nothing is in flight. While a call is
+/// running, keep only the newest sample. An idle tick turns a queued move into
+/// a stop so a released stick does not creep.
+fn plan_uvc_command(wins: &mut LatestWins<UvcTickCmd>, sample: UvcSample) -> Option<UvcTickCmd> {
+    if sample.moving {
+        let cmd = UvcTickCmd {
+            pan: sample.pan,
+            tilt: sample.tilt,
+            speed: sample.speed,
+            zoom: Some((sample.zoom, sample.zoom_speed)),
+            sampled_at: sample.sampled_at,
+        };
+        return match wins.submit(cmd) {
+            CoalesceSubmit::Start(cmd) => Some(cmd),
+            CoalesceSubmit::Replaced => None,
+        };
+    }
+    if sample.stop_due {
+        let cmd = UvcTickCmd::stop(sample.sampled_at, sample.send_zoom_stop);
+        return match wins.submit(cmd) {
+            CoalesceSubmit::Start(cmd) => Some(cmd),
+            CoalesceSubmit::Replaced => None,
+        };
+    }
+    wins.supersede_with_stop(UvcTickCmd::stop(sample.sampled_at, true));
+    if wins.is_inflight() {
+        return None;
+    }
+    let pending = wins.take_pending()?;
+    if pending.is_stop() {
+        Some(pending)
+    } else {
+        Some(UvcTickCmd::stop(sample.sampled_at, true))
+    }
+}
+
+struct UvcFlight {
+    camera_id: Uuid,
+    rx: tokio::sync::oneshot::Receiver<(TickSend, Duration)>,
+}
+
+struct UvcDrive {
+    wins: LatestWins<UvcTickCmd>,
+    flight: Option<UvcFlight>,
+    /// Camera the pending slot belongs to. A switch drops a queued command
+    /// once nothing is in flight, so it cannot run on the next camera.
+    bound: Option<Uuid>,
+}
+
+impl UvcDrive {
+    fn new() -> Self {
+        Self {
+            wins: LatestWins::new(),
+            flight: None,
+            bound: None,
+        }
+    }
+}
+
+fn spawn_uvc_send(
+    camera_id: Uuid,
+    cmd: UvcTickCmd,
+    transport: Arc<dyn CameraTransport>,
+) -> UvcFlight {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tauri::async_runtime::spawn(async move {
+        let pan_tilt = transport
+            .send_pan_tilt_relative(cmd.pan, cmd.tilt, cmd.speed)
+            .await;
+        let zoom = match cmd.zoom {
+            Some((z, zs)) => Some(transport.send_zoom_relative(z, zs).await),
+            None => None,
+        };
+        let _ = tx.send((classify_sends(pan_tilt, zoom), cmd.sampled_at.elapsed()));
+    });
+    UvcFlight { camera_id, rx }
+}
+
+/// Harvest a finished UVC send. A different camera (or disarmed input) waits
+/// for the in-flight call so the following stop does not race it, then drops
+/// any queued command.
+async fn drain_uvc_flight(
+    drive: &mut UvcDrive,
+    active_id: Option<Uuid>,
+) -> Option<(TickSend, Duration)> {
+    let mut flight = drive.flight.take()?;
+    if Some(flight.camera_id) != active_id {
+        let _ = flight.rx.await;
+        drive.wins.clear();
+        return None;
+    }
+    match flight.rx.try_recv() {
+        Ok(done) => {
+            drive.wins.complete();
+            Some(done)
+        }
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+            drive.flight = Some(flight);
+            None
+        }
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            drive.wins.complete();
+            Some((
+                TickSend::Failed("UVC send task dropped".into()),
+                Duration::ZERO,
+            ))
+        }
+    }
+}
+
+fn apply_tick_send(
+    app: &AppHandle,
+    camera: &CameraSource,
+    send_fails: &mut SendFailTracker,
+    cached_transport: &mut Option<(Uuid, Arc<dyn CameraTransport>)>,
+    tick_send: TickSend,
+) {
+    match tick_send {
+        TickSend::Skipped => {}
+        other => {
+            let failed = matches!(other, TickSend::Failed(_));
+            let action = send_fails.observe(camera.id, failed, Instant::now());
+            if let TickSend::Failed(err) = other {
+                if action.warn {
+                    tracing::warn!("PTZ send failed for {}: {err}", camera.source_name);
+                }
+            }
+            if action.reset {
+                drop_dead_transport(cached_transport);
+                mark_control_link_dead(app, camera.id);
+            }
+        }
+    }
+}
+
+async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
+    let mut interval = ptz_tick_interval();
+    let mut cached_transport: Option<(Uuid, Arc<dyn CameraTransport>)> = None;
+    let mut uvc_drive = UvcDrive::new();
     let mut last_values = JoystickValues::default();
     let mut last_stop_request = Instant::now();
     let mut stop_cycle_count = 0u32;
@@ -702,6 +957,37 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
                 .cloned();
             (js, prof, camera, manual, ui_speed_scale, armed)
         };
+
+        let active_id = if armed {
+            active_camera.as_ref().map(|c| c.id)
+        } else {
+            None
+        };
+        // A camera change with nothing in flight drops a command queued for the
+        // previous camera. An in-flight call is joined inside `drain_uvc_flight`.
+        if uvc_drive.flight.is_none() && uvc_drive.bound != active_id {
+            uvc_drive.wins.clear();
+        }
+        uvc_drive.bound = active_id;
+        if let Some((send, elapsed)) = drain_uvc_flight(&mut uvc_drive, active_id).await {
+            record_dispatch_elapsed(&mut dispatch_lat, elapsed);
+            if let Some(camera) = active_camera.as_ref().filter(|c| active_id == Some(c.id)) {
+                if matches!(send, TickSend::Ok) {
+                    if let Some((_, ref transport)) = cached_transport {
+                        app_handle
+                            .state::<AppState>()
+                            .record_transport_pose(camera.id, transport.as_ref());
+                    }
+                }
+                apply_tick_send(
+                    &app_handle,
+                    camera,
+                    &mut send_fails,
+                    &mut cached_transport,
+                    send,
+                );
+            }
+        }
 
         // Outside Main Cameras (or Remap open): no stick/mouse PTZ. Drop transport so
         // reconnect seeds cleanly; do not send continuous motion.
@@ -839,12 +1125,40 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
         let moving = pan != 0.0 || tilt != 0.0 || zoom != 0.0;
         // Do NOT record pose while idle — would overwrite progress from mouse one-shots
         // with a stale loop-transport pose (often stuck at 0° for OBSBOT).
-        let tick_send = if !moving {
-            let was_moving =
-                last_values.pan != 0.0 || last_values.tilt != 0.0 || last_values.zoom != 0.0;
-            let debounce_ms = if stop_cycle_count == 0 { 800 } else { 300 };
-
-            if was_moving || last_stop_request.elapsed() >= Duration::from_millis(debounce_ms) {
+        let was_moving =
+            last_values.pan != 0.0 || last_values.tilt != 0.0 || last_values.zoom != 0.0;
+        let debounce_ms = if stop_cycle_count == 0 { 800 } else { 300 };
+        let stop_due = !moving
+            && (was_moving || last_stop_request.elapsed() >= Duration::from_millis(debounce_ms));
+        let tick_send = if camera.control.protocol == CameraProtocol::Uvc {
+            // One in-flight UVC call. A newer stick sample replaces the pending
+            // one instead of queueing behind it.
+            let arc = Arc::clone(transport);
+            if let Some(cmd) = plan_uvc_command(
+                &mut uvc_drive.wins,
+                UvcSample {
+                    moving,
+                    stop_due,
+                    send_zoom_stop: zoom != last_values.zoom,
+                    pan,
+                    tilt,
+                    speed,
+                    zoom,
+                    zoom_speed,
+                    sampled_at: tick_start,
+                },
+            ) {
+                uvc_drive.flight = Some(spawn_uvc_send(camera.id, cmd, arc));
+            }
+            if moving {
+                stop_cycle_count = 0;
+            } else if stop_due {
+                last_stop_request = Instant::now();
+                stop_cycle_count += 1;
+            }
+            None
+        } else if !moving {
+            let send = if stop_due {
                 let pan_tilt = transport.send_pan_tilt_relative(0.0, 0.0, 0.0).await;
                 let zoom_stop = if zoom != last_values.zoom {
                     Some(transport.send_zoom_relative(0.0, 0.0).await)
@@ -857,7 +1171,8 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
                 classify_sends(pan_tilt, zoom_stop)
             } else {
                 TickSend::Skipped
-            }
+            };
+            Some(send)
         } else {
             let pan_tilt = transport.send_pan_tilt_relative(pan, tilt, speed).await;
             let zoom_send = transport.send_zoom_relative(zoom, zoom_speed).await;
@@ -868,24 +1183,17 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
                 let state = app_handle.state::<AppState>();
                 state.record_transport_pose(camera.id, transport.as_ref());
             }
-            tick_send
+            Some(tick_send)
         };
 
-        match tick_send {
-            TickSend::Skipped => {}
-            other => {
-                let failed = matches!(other, TickSend::Failed(_));
-                let action = send_fails.observe(camera.id, failed, Instant::now());
-                if let TickSend::Failed(err) = other {
-                    if action.warn {
-                        tracing::warn!("PTZ send failed for {}: {err}", camera.source_name);
-                    }
-                }
-                if action.reset {
-                    drop_dead_transport(&mut cached_transport);
-                    mark_control_link_dead(&app_handle, camera.id);
-                }
-            }
+        if let Some(tick_send) = tick_send {
+            apply_tick_send(
+                &app_handle,
+                &camera,
+                &mut send_fails,
+                &mut cached_transport,
+                tick_send,
+            );
         }
 
         last_values = JoystickValues {
@@ -901,6 +1209,10 @@ async fn run_loop(app_handle: AppHandle, running: Arc<AtomicBool>) {
             z_axis: joystick.z_axis,
             named_axes: joystick.named_axes.clone(),
         };
+    }
+
+    if let Some(flight) = uvc_drive.flight.take() {
+        let _ = flight.rx.await;
     }
 
     if let Some((_, ref transport)) = cached_transport {
@@ -1641,7 +1953,7 @@ mod tests {
         logs: Arc<Mutex<HashMap<String, Arc<StopCounts>>>>,
         calls: Arc<AtomicUsize>,
         factory: TransportFactory,
-        cached: Option<(Uuid, Box<dyn CameraTransport>)>,
+        cached: Option<(Uuid, Arc<dyn CameraTransport>)>,
         was_armed: bool,
     }
 
@@ -1981,5 +2293,110 @@ mod tests {
             assert_eq!(format!("{after:?}"), format!("{want:?}"));
         }
         assert!(!mark_error_if_live(&mut mgr, &Uuid::new_v4()));
+    }
+
+    #[test]
+    fn ptz_loop_delays_missed_ticks() {
+        assert!(matches!(
+            ptz_missed_tick_behavior(),
+            tokio::time::MissedTickBehavior::Delay
+        ));
+    }
+
+    #[test]
+    fn latest_wins_keeps_only_the_newest_pending_command() {
+        let mut wins = LatestWins::new();
+        assert!(matches!(wins.submit(1), CoalesceSubmit::Start(1)));
+        assert!(matches!(wins.submit(2), CoalesceSubmit::Replaced));
+        assert!(matches!(wins.submit(3), CoalesceSubmit::Replaced));
+        wins.complete();
+        assert_eq!(wins.take_pending(), Some(3));
+    }
+
+    #[test]
+    fn latest_wins_fresh_submit_drops_the_pending_command() {
+        let mut wins = LatestWins::new();
+        assert!(matches!(wins.submit(1), CoalesceSubmit::Start(1)));
+        assert!(matches!(wins.submit(2), CoalesceSubmit::Replaced));
+        wins.complete();
+        assert!(matches!(wins.submit(4), CoalesceSubmit::Start(4)));
+        wins.complete();
+        assert_eq!(wins.take_pending(), None);
+    }
+
+    #[test]
+    fn latest_wins_idle_stop_replaces_a_queued_move() {
+        let mut wins = LatestWins::new();
+        let _ = wins.submit(5);
+        let _ = wins.submit(6);
+        wins.supersede_with_stop(0);
+        wins.complete();
+        assert_eq!(wins.take_pending(), Some(0));
+    }
+
+    #[test]
+    fn latest_wins_clear_drops_inflight_and_pending() {
+        let mut wins = LatestWins::new();
+        let _ = wins.submit(1);
+        let _ = wins.submit(2);
+        wins.clear();
+        assert!(matches!(wins.submit(9), CoalesceSubmit::Start(9)));
+        wins.complete();
+        assert_eq!(wins.take_pending(), None);
+    }
+
+    #[test]
+    fn plan_uvc_idle_does_not_replay_a_queued_move() {
+        let mut wins = LatestWins::new();
+        let now = Instant::now();
+        let start = plan_uvc_command(
+            &mut wins,
+            UvcSample {
+                moving: true,
+                stop_due: false,
+                send_zoom_stop: false,
+                pan: 1.0,
+                tilt: 0.5,
+                speed: 0.4,
+                zoom: 0.0,
+                zoom_speed: 0.0,
+                sampled_at: now,
+            },
+        );
+        assert!(start.is_some());
+        let queued = plan_uvc_command(
+            &mut wins,
+            UvcSample {
+                moving: true,
+                stop_due: false,
+                send_zoom_stop: false,
+                pan: -1.0,
+                tilt: -0.5,
+                speed: 0.4,
+                zoom: 0.0,
+                zoom_speed: 0.0,
+                sampled_at: now,
+            },
+        );
+        assert!(queued.is_none());
+        wins.complete();
+        let idle = plan_uvc_command(
+            &mut wins,
+            UvcSample {
+                moving: false,
+                stop_due: false,
+                send_zoom_stop: false,
+                pan: 0.0,
+                tilt: 0.0,
+                speed: 0.0,
+                zoom: 0.0,
+                zoom_speed: 0.0,
+                sampled_at: now,
+            },
+        );
+        let idle = idle.expect("stop");
+        assert!(idle.is_stop());
+        assert_eq!(idle.pan, 0.0);
+        assert_eq!(idle.tilt, 0.0);
     }
 }
