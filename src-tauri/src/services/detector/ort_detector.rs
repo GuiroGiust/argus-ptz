@@ -243,7 +243,7 @@ impl OrtDetector {
         let mut cpu_session = build_session(&self.env, &self.model_path, "cpu")?;
         let cpu =
             run_session_tensors(&mut cpu_session, &self.input_name, &self.descriptor, &probe)?;
-        Ok(tensors_match(&gpu, &cpu, 0.05))
+        Ok(tensors_match(&gpu, &cpu))
     }
 
     pub fn provider(&self) -> &str {
@@ -272,16 +272,19 @@ pub fn synthetic_probe_frame(width: u32, height: u32) -> Frame {
     }
 }
 
-pub fn tensors_match(a: &[TensorOut], b: &[TensorOut], tol: f32) -> bool {
-    if a.len() != b.len() {
+/// Relative parity: `abs(gpu - cpu) <= 1e-2 + 1e-2 * |cpu|`.
+/// Pixel-coordinate outputs would false-fail a fixed absolute tolerance.
+pub fn tensors_match(gpu: &[TensorOut], cpu: &[TensorOut]) -> bool {
+    if gpu.len() != cpu.len() {
         return false;
     }
-    for (left, right) in a.iter().zip(b.iter()) {
+    for (left, right) in gpu.iter().zip(cpu.iter()) {
         if left.shape != right.shape || left.data.len() != right.data.len() {
             return false;
         }
-        for (x, y) in left.data.iter().zip(right.data.iter()) {
-            if (x - y).abs() > tol {
+        for (g, c) in left.data.iter().zip(right.data.iter()) {
+            let limit = 1e-2 + 1e-2 * c.abs();
+            if (g - c).abs() > limit {
                 return false;
             }
         }
@@ -491,7 +494,32 @@ mod tests {
             shape: vec![1, 2],
             data: vec![0.11, 0.2],
         }];
-        assert!(tensors_match(&a, &b, 0.05));
-        assert!(!tensors_match(&a, &b, 0.001));
+        assert!(tensors_match(&b, &a));
+        let far = [TensorOut {
+            name: "out".into(),
+            shape: vec![1, 2],
+            data: vec![0.5, 0.2],
+        }];
+        assert!(!tensors_match(&far, &a));
+        let cpu_px = [TensorOut {
+            name: "boxes".into(),
+            shape: vec![1, 1],
+            data: vec![320.0],
+        }];
+        let gpu_px = [TensorOut {
+            name: "boxes".into(),
+            shape: vec![1, 1],
+            data: vec![322.0],
+        }];
+        assert!(
+            tensors_match(&gpu_px, &cpu_px),
+            "pixel-coordinate drift within 1% must pass"
+        );
+        let gpu_px_far = [TensorOut {
+            name: "boxes".into(),
+            shape: vec![1, 1],
+            data: vec![330.0],
+        }];
+        assert!(!tensors_match(&gpu_px_far, &cpu_px));
     }
 }

@@ -1,4 +1,4 @@
-//! Python JSON-RPC stdin/stdout detector used when ONNX Runtime cannot load.
+//! Python JSON-RPC stdin/stdout detector used when OrtDetector cannot load.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use super::{Detection, Detector, DetectorError, Frame, NormalizedBox};
 
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Shared kill switch so disable/window-close can unblock a stuck sidecar read.
+/// Shared kill switch so disable/window-close can unblock a stuck sidecar read or write.
 #[derive(Clone)]
 pub struct SidecarKill {
     child: Arc<Mutex<Child>>,
@@ -32,9 +32,14 @@ impl SidecarKill {
     }
 }
 
+struct WriteReq {
+    line: String,
+    ack: mpsc::Sender<Result<(), String>>,
+}
+
 pub struct SidecarDetector {
     kill: SidecarKill,
-    stdin: ChildStdin,
+    writes: mpsc::Sender<WriteReq>,
     lines: Receiver<Result<String, String>>,
     next_id: u64,
     descriptor: ModelDescriptor,
@@ -85,9 +90,10 @@ impl SidecarDetector {
             child: Arc::new(Mutex::new(child)),
         };
         let lines = spawn_line_reader(stdout);
+        let writes = spawn_line_writer(stdin);
         let mut detector = Self {
             kill,
-            stdin,
+            writes,
             lines,
             next_id: 1,
             descriptor: descriptor.clone(),
@@ -117,10 +123,7 @@ impl SidecarDetector {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        writeln!(self.stdin, "{req}").map_err(|e| DetectorError::Sidecar(e.to_string()))?;
-        self.stdin
-            .flush()
-            .map_err(|e| DetectorError::Sidecar(e.to_string()))?;
+        self.write_line(&req.to_string())?;
         match self.lines.recv_timeout(self.timeout) {
             Ok(Ok(line)) => parse_rpc_result(&line),
             Ok(Err(e)) => Err(DetectorError::Sidecar(e)),
@@ -133,6 +136,30 @@ impl SidecarDetector {
             }
             Err(RecvTimeoutError::Disconnected) => {
                 Err(DetectorError::Sidecar("sidecar stdout closed".into()))
+            }
+        }
+    }
+
+    fn write_line(&self, line: &str) -> Result<(), DetectorError> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.writes
+            .send(WriteReq {
+                line: line.to_string(),
+                ack: ack_tx,
+            })
+            .map_err(|_| DetectorError::Sidecar("sidecar stdin closed".into()))?;
+        match ack_rx.recv_timeout(self.timeout) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(DetectorError::Sidecar(e)),
+            Err(RecvTimeoutError::Timeout) => {
+                self.kill.kill();
+                Err(DetectorError::Sidecar(format!(
+                    "sidecar write timed out after {} ms",
+                    self.timeout.as_millis()
+                )))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(DetectorError::Sidecar("sidecar stdin closed".into()))
             }
         }
     }
@@ -161,6 +188,23 @@ impl Detector for SidecarDetector {
     fn provider_name(&self) -> &str {
         "sidecar"
     }
+}
+
+fn spawn_line_writer(mut stdin: ChildStdin) -> mpsc::Sender<WriteReq> {
+    let (tx, rx) = mpsc::channel::<WriteReq>();
+    thread::spawn(move || {
+        while let Ok(req) = rx.recv() {
+            let result = writeln!(stdin, "{}", req.line)
+                .and_then(|_| stdin.flush())
+                .map_err(|e| e.to_string());
+            let failed = result.is_err();
+            let _ = req.ack.send(result);
+            if failed {
+                break;
+            }
+        }
+    });
+    tx
 }
 
 fn spawn_line_reader(stdout: ChildStdout) -> Receiver<Result<String, String>> {
@@ -318,5 +362,47 @@ mod tests {
         };
         assert!(err.contains("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn sidecar_write_timeout_kills_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("stall_write.py");
+        std::fs::write(
+            &script,
+            "import sys, json, time\n\
+             for i, line in enumerate(sys.stdin):\n\
+             \t    req = json.loads(line)\n\
+             \t    print(json.dumps({\"jsonrpc\":\"2.0\",\"id\":req[\"id\"],\"result\":{}}), flush=True)\n\
+             \t    if i >= 1:\n\
+             \t        time.sleep(60)\n\
+             \t        break\n\
+             time.sleep(60)\n",
+        )
+        .unwrap();
+        let desc = parse_descriptor(
+            r#"{
+              "id": "t",
+              "backend": "sidecar",
+              "model_path": "models/x.onnx",
+              "input": { "width": 8, "height": 8 },
+              "decoder": { "kind": "yolo_e2e" },
+              "classes": { "person_ids": [0], "keep_ids": [0], "num_classes": 80 },
+              "thresholds": { "confidence": 0.5 },
+              "execution_provider": ["cpu"]
+            }"#,
+        )
+        .unwrap();
+        let mut detector =
+            SidecarDetector::start_with_timeout(desc, dir.path(), &script, Duration::from_secs(2))
+                .expect("sidecar should answer ping and load");
+        let frame = Frame::solid(640, 640, [9, 8, 7]);
+        let started = Instant::now();
+        let err = match detector.detect(&frame) {
+            Ok(_) => panic!("stalled sidecar write should time out"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

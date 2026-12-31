@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -29,24 +29,25 @@ struct Pending {
 struct Shared {
     pending: Mutex<Option<Pending>>,
     cv: Condvar,
-    running: AtomicBool,
 }
 
 struct Inner {
     resources_dir: PathBuf,
     descriptor_id: String,
     provider: String,
+    generation: u64,
+    enabled: bool,
     worker: Option<JoinHandle<()>>,
+    worker_running: Option<Arc<AtomicBool>>,
     sidecar_kill: Option<SidecarKill>,
 }
 
 pub struct TrackingService {
+    /// Guards generation, enabled, and the worker handle together.
     inner: Mutex<Inner>,
     shared: Arc<Shared>,
     latest: Arc<Mutex<HashMap<String, PersonBoxes>>>,
     last_error: Mutex<Option<String>>,
-    enabled: AtomicBool,
-    generation: AtomicU64,
     workers_alive: Arc<AtomicUsize>,
 }
 
@@ -57,18 +58,18 @@ impl TrackingService {
                 resources_dir,
                 descriptor_id: "default".into(),
                 provider: String::new(),
+                generation: 0,
+                enabled: false,
                 worker: None,
+                worker_running: None,
                 sidecar_kill: None,
             }),
             shared: Arc::new(Shared {
                 pending: Mutex::new(None),
                 cv: Condvar::new(),
-                running: AtomicBool::new(false),
             }),
             latest: Arc::new(Mutex::new(HashMap::new())),
             last_error: Mutex::new(None),
-            enabled: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
             workers_alive: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -78,7 +79,7 @@ impl TrackingService {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::SeqCst)
+        self.inner.lock().map(|g| g.enabled).unwrap_or(false)
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -92,6 +93,7 @@ impl TrackingService {
             .unwrap_or_else(|_| "default".into())
     }
 
+    #[cfg(test)]
     pub fn provider(&self) -> String {
         self.inner
             .lock()
@@ -104,22 +106,26 @@ impl TrackingService {
         self.workers_alive.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub fn worker_present(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.worker.is_some())
+            .unwrap_or(false)
+    }
+
     /// Load the runtime/model for `descriptor_id` (`default`, `fallback`, or `{id}.json`).
-    pub fn enable(&self, descriptor_id: &str) -> Result<(), DetectorError> {
-        let gen = self.begin_transition();
-        {
+    /// Returns the chosen provider/backend name.
+    pub fn enable(&self, descriptor_id: &str) -> Result<String, DetectorError> {
+        let gen = self.claim_generation()?;
+        let resources_dir = {
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|e| DetectorError::Inference(e.to_string()))?;
             inner.descriptor_id = descriptor_id.to_string();
-        }
-        let resources_dir = self
-            .inner
-            .lock()
-            .map_err(|e| DetectorError::Inference(e.to_string()))?
-            .resources_dir
-            .clone();
+            inner.resources_dir.clone()
+        };
         let desc = match load_shipped_descriptor(&resources_dir, descriptor_id) {
             Ok(d) => d,
             Err(e) => {
@@ -155,24 +161,45 @@ impl TrackingService {
         &self,
         detector: Box<dyn Detector>,
         person_ids: Vec<u32>,
-    ) -> Result<(), DetectorError> {
-        let gen = self.begin_transition();
+    ) -> Result<String, DetectorError> {
+        let gen = self.claim_generation()?;
         self.finish_enable(gen, detector, None, person_ids)
     }
 
     /// Test helper: run `loader` unlocked, then install only if this generation is still current.
     #[cfg(test)]
-    pub fn enable_with_loader<F>(&self, loader: F) -> Result<(), DetectorError>
+    pub fn enable_with_loader<F>(&self, loader: F) -> Result<String, DetectorError>
     where
         F: FnOnce() -> Box<dyn Detector>,
     {
-        let gen = self.begin_transition();
+        let gen = self.claim_generation()?;
         let detector = loader();
         self.finish_enable(gen, detector, None, vec![0])
     }
 
     pub fn disable(&self) {
-        self.begin_transition();
+        let (handle, kill) = match self.inner.lock() {
+            Ok(mut inner) => {
+                inner.generation = inner.generation.wrapping_add(1);
+                inner.enabled = false;
+                inner.provider.clear();
+                if let Some(flag) = inner.worker_running.take() {
+                    self.stop_worker_signal(&flag);
+                }
+                (inner.worker.take(), inner.sidecar_kill.take())
+            }
+            Err(_) => (None, None),
+        };
+        // Join outside the lifecycle lock so window close cannot deadlock on the worker.
+        if let Some(kill) = kill {
+            kill.kill();
+        }
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        if let Ok(mut slot) = self.shared.pending.lock() {
+            *slot = None;
+        }
         while self.try_recv().is_some() {}
     }
 
@@ -184,7 +211,7 @@ impl TrackingService {
 
     /// Keep only the newest JPEG. Safe to call from the video path: no decode or inference here.
     pub fn submit_jpeg(&self, camera_id: impl Into<String>, jpeg: Vec<u8>) {
-        if !self.enabled.load(Ordering::SeqCst) || jpeg.is_empty() {
+        if !self.is_enabled() || jpeg.is_empty() {
             return;
         }
         if let Ok(mut slot) = self.shared.pending.lock() {
@@ -228,28 +255,25 @@ impl TrackingService {
         Ok(filter_persons(dets, person_ids))
     }
 
-    fn begin_transition(&self) -> u64 {
-        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.enabled.store(false, Ordering::SeqCst);
-        self.shared.running.store(false, Ordering::SeqCst);
-        self.shared.cv.notify_all();
-        let (handle, kill) = match self.inner.lock() {
-            Ok(mut inner) => (inner.worker.take(), inner.sidecar_kill.take()),
-            Err(_) => (None, None),
-        };
-        if let Some(kill) = kill {
-            kill.kill();
-        }
-        if let Some(handle) = handle {
-            let _ = handle.join();
-        }
+    /// Clear this worker's flag while holding the pending lock so it cannot miss the wakeup.
+    fn stop_worker_signal(&self, flag: &AtomicBool) {
         if let Ok(mut slot) = self.shared.pending.lock() {
+            flag.store(false, Ordering::SeqCst);
             *slot = None;
+            self.shared.cv.notify_all();
+        } else {
+            flag.store(false, Ordering::SeqCst);
+            self.shared.cv.notify_all();
         }
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.provider.clear();
-        }
-        gen
+    }
+
+    fn claim_generation(&self) -> Result<u64, DetectorError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|e| DetectorError::Inference(e.to_string()))?;
+        inner.generation = inner.generation.wrapping_add(1);
+        Ok(inner.generation)
     }
 
     fn finish_enable(
@@ -258,59 +282,100 @@ impl TrackingService {
         detector: Box<dyn Detector>,
         kill: Option<SidecarKill>,
         person_ids: Vec<u32>,
-    ) -> Result<(), DetectorError> {
-        if self.generation.load(Ordering::SeqCst) != gen {
-            drop(detector);
-            if let Some(kill) = kill {
-                kill.kill();
+    ) -> Result<String, DetectorError> {
+        let stale = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|e| DetectorError::Inference(e.to_string()))?;
+            inner.generation != gen
+        };
+        if stale {
+            return self.cancel_enable(detector, kill);
+        }
+
+        // Stop the previous worker under the lock, then join outside it.
+        let (old_handle, old_kill) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|e| DetectorError::Inference(e.to_string()))?;
+            if inner.generation != gen {
+                drop(inner);
+                return self.cancel_enable(detector, kill);
             }
-            let err = DetectorError::Inference("tracking enable cancelled".into());
-            self.set_error(err.to_string());
-            return Err(err);
+            inner.enabled = false;
+            if let Some(flag) = inner.worker_running.take() {
+                self.stop_worker_signal(&flag);
+            }
+            (inner.worker.take(), inner.sidecar_kill.take())
+        };
+        if let Some(old_kill) = old_kill {
+            old_kill.kill();
+        }
+        if let Some(old_handle) = old_handle {
+            let _ = old_handle.join();
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|e| DetectorError::Inference(e.to_string()))?;
+        if inner.generation != gen {
+            drop(inner);
+            return self.cancel_enable(detector, kill);
         }
         let provider = detector.provider_name().to_string();
-        self.start_worker(detector, person_ids);
-        if let Ok(mut inner) = self.inner.lock() {
-            if self.generation.load(Ordering::SeqCst) != gen {
-                let handle = inner.worker.take();
-                drop(inner);
-                if let Some(handle) = handle {
-                    self.shared.running.store(false, Ordering::SeqCst);
-                    self.shared.cv.notify_all();
-                    let _ = handle.join();
-                }
-                if let Some(kill) = kill {
-                    kill.kill();
-                }
-                let err = DetectorError::Inference("tracking enable cancelled".into());
-                self.set_error(err.to_string());
-                return Err(err);
-            }
-            inner.provider = provider.clone();
-            inner.sidecar_kill = kill;
-        }
-        self.enabled.store(true, Ordering::SeqCst);
+        let (handle, flag) = self.spawn_worker(detector, person_ids);
+        inner.worker = Some(handle);
+        inner.worker_running = Some(flag);
+        inner.sidecar_kill = kill;
+        inner.provider = provider.clone();
+        inner.enabled = true;
+        drop(inner);
         if let Ok(mut err) = self.last_error.lock() {
             *err = None;
         }
         tracing::info!(provider = %provider, "tracking enabled");
-        Ok(())
+        Ok(provider)
     }
 
-    fn start_worker(&self, mut detector: Box<dyn Detector>, person_ids: Vec<u32>) {
-        self.shared.running.store(true, Ordering::SeqCst);
+    fn cancel_enable(
+        &self,
+        detector: Box<dyn Detector>,
+        kill: Option<SidecarKill>,
+    ) -> Result<String, DetectorError> {
+        drop(detector);
+        if let Some(kill) = kill {
+            kill.kill();
+        }
+        let err = DetectorError::Inference("tracking enable cancelled".into());
+        self.set_error(err.to_string());
+        Err(err)
+    }
+
+    fn spawn_worker(
+        &self,
+        mut detector: Box<dyn Detector>,
+        person_ids: Vec<u32>,
+    ) -> (JoinHandle<()>, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(true));
+        if let Ok(mut slot) = self.shared.pending.lock() {
+            *slot = None;
+        }
         let shared = Arc::clone(&self.shared);
         let latest = Arc::clone(&self.latest);
         let alive = Arc::clone(&self.workers_alive);
+        let running = Arc::clone(&flag);
         alive.fetch_add(1, Ordering::SeqCst);
         let handle = thread::spawn(move || {
-            while shared.running.load(Ordering::SeqCst) {
+            while running.load(Ordering::SeqCst) {
                 let pending = {
                     let mut slot = match shared.pending.lock() {
                         Ok(g) => g,
                         Err(_) => break,
                     };
-                    while slot.is_none() && shared.running.load(Ordering::SeqCst) {
+                    while slot.is_none() && running.load(Ordering::SeqCst) {
                         slot = match shared.cv.wait(slot) {
                             Ok(g) => g,
                             Err(_) => {
@@ -353,9 +418,7 @@ impl TrackingService {
             }
             alive.fetch_sub(1, Ordering::SeqCst);
         });
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.worker = Some(handle);
-        }
+        (handle, flag)
     }
 
     fn set_error(&self, msg: String) {
@@ -392,11 +455,19 @@ fn open_detector(
     }
     match OrtDetector::load(desc.clone(), resources_dir) {
         Ok(det) => Ok((Box::new(det), None)),
-        Err(DetectorError::RuntimeMissing(reason)) => {
-            tracing::warn!("ONNX Runtime unavailable ({reason}); trying Python sidecar");
-            start_sidecar(desc, resources_dir)
+        Err(e) => {
+            log_sidecar_fallback_once(&e.to_string());
+            start_sidecar(desc, resources_dir).map_err(|sidecar_err| {
+                DetectorError::Inference(format!("{e}; sidecar: {sidecar_err}"))
+            })
         }
-        Err(e) => Err(e),
+    }
+}
+
+fn log_sidecar_fallback_once(reason: &str) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::SeqCst) {
+        tracing::warn!("OrtDetector load failed ({reason}); trying Python sidecar");
     }
 }
 
@@ -505,8 +576,11 @@ mod tests {
         assert_eq!(got, expected);
 
         let svc = TrackingService::new(PathBuf::from("."));
-        svc.enable_with_detector(mock_tracking_detector(expected.clone()), vec![0])
+        let provider = svc
+            .enable_with_detector(mock_tracking_detector(expected.clone()), vec![0])
             .unwrap();
+        assert_eq!(provider, "mock");
+        assert_eq!(svc.provider(), "mock");
         svc.submit_frame("cam-1", frame);
         let mut received = None;
         for _ in 0..50 {
@@ -595,6 +669,77 @@ mod tests {
         assert!(svc.is_enabled());
         svc.disable();
         assert_eq!(svc.workers_alive(), 0);
+    }
+
+    fn run_with_timeout(label: &str, body: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            body();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("{label} hung"));
+    }
+
+    fn assert_enabled_matches_worker(svc: &TrackingService) {
+        let enabled = svc.is_enabled();
+        assert_eq!(
+            enabled,
+            svc.worker_present(),
+            "enabled must match worker presence"
+        );
+        if enabled {
+            assert_eq!(svc.workers_alive(), 1);
+        } else {
+            assert_eq!(svc.workers_alive(), 0);
+        }
+    }
+
+    #[test]
+    fn concurrent_enables_stress_keeps_one_worker() {
+        run_with_timeout("concurrent enables x200", || {
+            let svc = Arc::new(TrackingService::new(PathBuf::from(".")));
+            for _ in 0..200 {
+                let mut joins = Vec::new();
+                for _ in 0..2 {
+                    let svc = Arc::clone(&svc);
+                    joins.push(thread::spawn(move || {
+                        let _ = svc.enable_with_loader(|| {
+                            Box::new(crate::services::detector::MockDetector::new(Vec::new()))
+                        });
+                    }));
+                }
+                for join in joins {
+                    join.join().unwrap();
+                }
+                assert!(svc.is_enabled());
+                assert_enabled_matches_worker(&svc);
+            }
+            svc.disable();
+            assert_enabled_matches_worker(&svc);
+        });
+    }
+
+    #[test]
+    fn enable_disable_race_stress_keeps_invariant() {
+        run_with_timeout("enable racing disable x200", || {
+            let svc = Arc::new(TrackingService::new(PathBuf::from(".")));
+            for _ in 0..200 {
+                let enable_svc = Arc::clone(&svc);
+                let disable_svc = Arc::clone(&svc);
+                let enable = thread::spawn(move || {
+                    let _ = enable_svc.enable_with_loader(|| {
+                        Box::new(crate::services::detector::MockDetector::new(Vec::new()))
+                    });
+                });
+                let disable = thread::spawn(move || disable_svc.disable());
+                enable.join().unwrap();
+                disable.join().unwrap();
+                assert_enabled_matches_worker(&svc);
+            }
+            svc.disable();
+            assert_enabled_matches_worker(&svc);
+        });
     }
 
     #[test]

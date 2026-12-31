@@ -76,7 +76,7 @@ This epic integrates machine learning capabilities to detect and track subjects 
 - Estimated effort: M
 
 **Task 1.5 - Python Sidecar Detector**
-- Description: `SidecarDetector` implements `Detector`, starts the python helper when the ONNX runtime is missing, and exchanges frames/results as JSON-RPC over stdin/stdout. Sidecar output is converted to the same normalized `Detection` list.
+- Description: `SidecarDetector` implements `Detector`, starts the python helper when OrtDetector load fails (runtime missing or session build failure on all providers), and exchanges frames/results as JSON-RPC over stdin/stdout. Sidecar output is converted to the same normalized `Detection` list.
 - Files to create/modify: `src-tauri/src/services/detector/sidecar_detector.rs` (new)
 - Dependencies: Task 1.1
 - Acceptance: helper starts, frames are parsed, and results match the `Detection` shape used by the ONNX path.
