@@ -3,11 +3,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   invoke: vi.fn(async (_cmd: string, _args?: Record<string, unknown>): Promise<unknown> => undefined),
+  eventHandlers: new Map<string, (payload: unknown) => void>(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke }));
 
-import type { CameraPreset, CameraSource } from "../lib/constants";
+vi.mock("../hooks/use-tauri-event", () => ({
+  useTauriEvent: (event: string, handler: (payload: unknown) => void) => {
+    h.eventHandlers.set(event, handler);
+  },
+}));
+
+import { EVENTS, type CameraPreset, type CameraSource } from "../lib/constants";
+import { useCameraEvents } from "../hooks/use-camera-events";
 import { isStillOn, selectionToken, selectionTokenFor, useCameraStore } from "./camera-store";
 
 const dto = { code: "Internal", message: "camera unavailable", detail: null };
@@ -102,6 +110,7 @@ function camera(partial: Partial<CameraSource> & Pick<CameraSource, "id">): Came
 
 beforeEach(() => {
   h.invoke.mockReset();
+  h.eventHandlers.clear();
   vi.spyOn(console, "error").mockImplementation(() => {});
   useCameraStore.setState({
     cameras: [],
@@ -1389,5 +1398,166 @@ describe("late failures after a camera switch", () => {
 
     expect(useCameraStore.getState().activeCameraId).toBe("cam-2");
     expect(useCameraStore.getState().error).toBe("select C failed");
+  });
+});
+
+describe("CAMERA_UPDATED event handler", () => {
+  beforeEach(() => {
+    useCameraEvents();
+  });
+
+  function emit(event: string, payload: unknown): void {
+    const handler = h.eventHandlers.get(event);
+    if (!handler) throw new Error(`no handler registered for ${event}`);
+    handler(payload);
+  }
+
+  it("ignores a late CAMERA_UPDATED after removeCameraLocal and keeps activeCameraId unchanged", () => {
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "First", is_active: true }));
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-2", source_name: "Other" }));
+
+    useCameraStore.getState().removeCameraLocal("cam-1");
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-2"]);
+    expect(useCameraStore.getState().activeCameraId).toBeNull();
+
+    emit(
+      EVENTS.CAMERA_UPDATED,
+      camera({ id: "cam-1", source_name: "Late", is_active: true, status: "Connected" }),
+    );
+
+    let state = useCameraStore.getState();
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-2"]);
+    expect(state.activeCameraId).toBeNull();
+    expect(state.cameras[0]?.is_active).toBe(false);
+
+    useCameraStore.getState().applyActiveCameraId("cam-2");
+    emit(
+      EVENTS.CAMERA_UPDATED,
+      camera({ id: "cam-1", source_name: "Late again", is_active: true, status: "Connected" }),
+    );
+
+    state = useCameraStore.getState();
+    expect(state.cameras.map((item) => item.id)).toEqual(["cam-2"]);
+    expect(state.activeCameraId).toBe("cam-2");
+    expect(state.cameras[0]?.is_active).toBe(true);
+  });
+
+  it("a late CAMERA_UPDATED does not clear removed-during-load tracking", async () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1" }), camera({ id: "cam-2" })],
+    });
+    let resolveList!: (value: CameraSource[]) => void;
+    const gate = new Promise<CameraSource[]>((resolve) => {
+      resolveList = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_cameras") return gate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pending = useCameraStore.getState().loadCamerasKeepingEvents();
+    await Promise.resolve();
+    useCameraStore.getState().removeCameraLocal("cam-1");
+    emit(EVENTS.CAMERA_UPDATED, camera({ id: "cam-1", source_name: "Late" }));
+
+    resolveList([camera({ id: "cam-1" }), camera({ id: "cam-2" })]);
+    await pending;
+
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-2"]);
+  });
+
+  it("applies CAMERA_UPDATED to an existing camera with upsert semantics and keeps live status", () => {
+    const live = camera({
+      id: "cam-1",
+      source_name: "Old",
+      status: "Streaming",
+      is_active: true,
+      presets: [preset(1), preset(2)],
+      preset_offset: [0.2, -0.4, 0.6],
+    });
+    const other = camera({ id: "cam-2", source_name: "Other", status: "Connected" });
+    useCameraStore.getState().upsertCamera(live);
+    useCameraStore.getState().upsertCamera(other);
+
+    const control = {
+      protocol: "ViscaSerial" as const,
+      ip_address: "10.0.0.9",
+      port: 52381,
+      serial_port: "COM4",
+      default_pan_tilt_speed: 12,
+      default_zoom_speed: 6,
+    };
+    emit(
+      EVENTS.CAMERA_UPDATED,
+      camera({
+        id: "cam-1",
+        source_name: "Renamed",
+        status: "Disconnected",
+        is_active: true,
+        control,
+        presets: [preset(3)],
+        preset_offset: [0, 0, 0],
+      }),
+    );
+
+    const state = useCameraStore.getState();
+    expect(state.cameras).toHaveLength(2);
+    expect(state.cameras[0]).toEqual({
+      ...live,
+      source_name: "Renamed",
+      status: "Streaming",
+      control,
+      presets: [preset(3)],
+      preset_offset: [0, 0, 0],
+    });
+    expect(state.cameras[1]).toEqual(other);
+    expect(state.activeCameraId).toBe("cam-1");
+    expect(h.invoke).not.toHaveBeenCalledWith("update_camera", expect.anything());
+  });
+
+  it("re-adds a removed camera on CAMERA_ADDED and applies subsequent CAMERA_UPDATED", () => {
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "First" }));
+    useCameraStore.getState().removeCameraLocal("cam-1");
+    expect(useCameraStore.getState().cameras).toEqual([]);
+
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "Second", status: "Connected" }));
+    expect(useCameraStore.getState().cameras.map((item) => item.source_name)).toEqual(["Second"]);
+
+    emit(EVENTS.CAMERA_UPDATED, camera({ id: "cam-1", source_name: "Third", status: "Disconnected" }));
+
+    const state = useCameraStore.getState();
+    expect(state.cameras).toHaveLength(1);
+    expect(state.cameras[0]?.source_name).toBe("Third");
+    expect(state.cameras[0]?.status).toBe("Connected");
+  });
+
+  it("inserts a CAMERA_UPDATED for an unknown camera before any load", () => {
+    expect(useCameraStore.getState().cameras).toEqual([]);
+
+    emit(EVENTS.CAMERA_UPDATED, camera({ id: "cam-before-load", source_name: "Early" }));
+
+    expect(useCameraStore.getState().cameras).toEqual([
+      camera({ id: "cam-before-load", source_name: "Early" }),
+    ]);
+  });
+
+  it("applies CAMERA_UPDATED to a removed camera restored by fetchCameras", async () => {
+    const id = "cam-imported";
+    emit(EVENTS.CAMERA_ADDED, camera({ id, source_name: "Original" }));
+    useCameraStore.getState().removeCameraLocal(id);
+    expect(useCameraStore.getState().cameras).toEqual([]);
+
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_cameras") return Promise.resolve([camera({ id, source_name: "Imported" })]);
+      return Promise.reject(new Error("unexpected invoke " + cmd));
+    });
+    await useCameraStore.getState().fetchCameras();
+    expect(useCameraStore.getState().cameras.map((item) => item.source_name)).toEqual(["Imported"]);
+
+    emit(EVENTS.CAMERA_UPDATED, camera({ id, source_name: "Updated" }));
+
+    expect(useCameraStore.getState().cameras.map((item) => [item.id, item.source_name])).toEqual([
+      [id, "Updated"],
+    ]);
   });
 });
