@@ -349,4 +349,75 @@ describe("VideoTestPreview lifecycle", () => {
     expect(starts).toBe(1);
     expect(stopCalls().length).toBeGreaterThanOrEqual(1);
   });
+
+  it("draws at most once per delivered JPEG frame", async () => {
+    const cbs: FrameRequestCallback[] = [];
+    const prevRaf = globals.requestAnimationFrame;
+    const prevCancel = globals.cancelAnimationFrame;
+    globals.requestAnimationFrame = (cb) => {
+      cbs.push(cb);
+      return cbs.length;
+    };
+    globals.cancelAnimationFrame = () => {};
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage,
+      putImageData: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    stubCreateImageBitmap(async () => fakeBitmap());
+    const tick = () => {
+      const queued = cbs.splice(0);
+      for (const cb of queued) cb(0);
+    };
+    try {
+      const view = await renderPreview();
+      await act(async () => {
+        h.channels[0].onmessage(jpegFrame("preview"));
+      });
+      await flush();
+      for (let i = 0; i < 5; i += 1) tick();
+      expect(drawImage).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        h.channels[0].onmessage(jpegFrame("preview"));
+      });
+      await flush();
+      for (let i = 0; i < 5; i += 1) tick();
+      expect(drawImage).toHaveBeenCalledTimes(2);
+      await view.unmount();
+    } finally {
+      globals.requestAnimationFrame = prevRaf;
+      globals.cancelAnimationFrame = prevCancel;
+    }
+  });
+
+  it("holds frames while hidden and decodes only the newest on visible", async () => {
+    let hiddenFlag = true;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hiddenFlag,
+    });
+    const createBitmap = vi.fn(async () => fakeBitmap());
+    stubCreateImageBitmap(createBitmap);
+    try {
+      const view = await renderPreview();
+      for (let i = 0; i < 3; i += 1) {
+        await act(async () => {
+          h.channels[0].onmessage(jpegFrame("preview"));
+        });
+      }
+      await flush();
+      expect(createBitmap).not.toHaveBeenCalled();
+
+      hiddenFlag = false;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await flush();
+      expect(createBitmap).toHaveBeenCalledTimes(1);
+      await view.unmount();
+    } finally {
+      Reflect.deleteProperty(document, "hidden");
+    }
+  });
 });

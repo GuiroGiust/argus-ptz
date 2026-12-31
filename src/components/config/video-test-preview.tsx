@@ -39,6 +39,7 @@ export function VideoTestPreview({
 }: VideoTestPreviewProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const decodedBitmapRef = useRef<ImageBitmap | null>(null);
+  const frameDirtyRef = useRef(false);
   const prevBitmapRef = useRef<ImageBitmap | null>(null);
   const rgbaRef = useRef<ImageData | null>(null);
   const rAFIdRef = useRef(0);
@@ -62,6 +63,8 @@ export function VideoTestPreview({
     if (!c) return;
     const ctx = c.getContext("2d");
     if (!ctx) return;
+    if (!frameDirtyRef.current) return;
+    frameDirtyRef.current = false;
 
     const bm = decodedBitmapRef.current;
     if (bm) {
@@ -107,6 +110,49 @@ export function VideoTestPreview({
     firstFrameRef.current = false;
     let decodeGen = 0;
     let jpegDecodeBusy = false;
+    // Newest frame that arrived while the window was hidden; decoded on visible.
+    let hiddenFrame: Uint8Array<ArrayBuffer> | null = null;
+
+    const decodeJpeg = (bytes: Uint8Array<ArrayBuffer>): Promise<void> | void => {
+      if (jpegDecodeBusy) return;
+      if (document.hidden) {
+        hiddenFrame = bytes.slice();
+        return;
+      }
+      jpegDecodeBusy = true;
+      const gen = ++decodeGen;
+      try {
+        const blob = new Blob([bytes], { type: "image/jpeg" });
+        return createImageBitmap(blob)
+          .then((bm) => {
+            const c = canvasRef.current;
+            if (cancelled || gen !== decodeGen || !c || !c.getContext("2d")) {
+              bm.close();
+              return;
+            }
+            if (prevBitmapRef.current) prevBitmapRef.current.close();
+            prevBitmapRef.current = bm;
+            decodedBitmapRef.current = bm;
+            frameDirtyRef.current = true;
+            rgbaRef.current = null;
+          })
+          .catch(() => {})
+          .finally(() => {
+            jpegDecodeBusy = false;
+          });
+      } catch {
+        jpegDecodeBusy = false;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden || !hiddenFrame) return;
+      const bytes = hiddenFrame;
+      hiddenFrame = null;
+      void decodeJpeg(bytes);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
     onStatusRef.current?.("Opening device…", "info");
 
@@ -147,32 +193,7 @@ export function VideoTestPreview({
         }
 
         if (packet.format === PixelFormat.Jpeg) {
-          if (jpegDecodeBusy) return;
-          jpegDecodeBusy = true;
-          const gen = ++decodeGen;
-          try {
-            const bytes = jpegBytesForDecode(raw, packet.data);
-            const blob = new Blob([bytes], { type: "image/jpeg" });
-            return createImageBitmap(blob)
-              .then((bm) => {
-                const c = canvasRef.current;
-                if (cancelled || gen !== decodeGen || !c || !c.getContext("2d")) {
-                  bm.close();
-                  return;
-                }
-                if (prevBitmapRef.current) prevBitmapRef.current.close();
-                prevBitmapRef.current = bm;
-                decodedBitmapRef.current = bm;
-                rgbaRef.current = null;
-              })
-              .catch(() => {})
-              .finally(() => {
-                jpegDecodeBusy = false;
-              });
-          } catch {
-            jpegDecodeBusy = false;
-          }
-          return;
+          return decodeJpeg(jpegBytesForDecode(raw, packet.data));
         }
 
         // Rgba8 from software scale path. ImageData.set copies before release.
@@ -185,6 +206,7 @@ export function VideoTestPreview({
         const img = new ImageData(packet.width, packet.height);
         img.data.set(packet.data);
         rgbaRef.current = img;
+        frameDirtyRef.current = true;
         decodedBitmapRef.current = null;
       } catch (e) {
         console.error("[VideoTestPreview] frame parse failed", e);
@@ -242,6 +264,9 @@ export function VideoTestPreview({
     return () => {
       cancelled = true;
       unregisterShared();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      hiddenFrame = null;
+      frameDirtyRef.current = false;
       decodedBitmapRef.current = null;
       rgbaRef.current = null;
       if (prevBitmapRef.current) {
