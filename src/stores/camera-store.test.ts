@@ -1631,6 +1631,53 @@ describe("CAMERA_UPDATED event handler", () => {
     expect(state.cameras.some((item) => item.id === "cam-1")).toBe(false);
   });
 
+  it("does not probe control for a late CAMERA_SELECTED of a removed (tombstoned, absent) id", async () => {
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", is_active: true }));
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-2" }));
+    useCameraStore.getState().removeCameraLocal("cam-1");
+    useCameraStore.getState().applyActiveCameraId("cam-2");
+    h.invoke.mockResolvedValue(undefined);
+
+    emit(EVENTS.CAMERA_SELECTED, "cam-1");
+    await settleSpawnedConnect();
+
+    expect(h.invoke).not.toHaveBeenCalledWith("connect_camera", { id: "cam-1" });
+  });
+
+  it("probes control for a CAMERA_SELECTED of a present id", async () => {
+    useCameraStore.getState().upsertCamera(camera({ id: "cam-1" }));
+    h.invoke.mockResolvedValue(undefined);
+
+    emit(EVENTS.CAMERA_SELECTED, "cam-1");
+    await settleSpawnedConnect();
+
+    expect(h.invoke).toHaveBeenCalledWith("connect_camera", { id: "cam-1" });
+  });
+
+  it("applies selection but does not probe control when probeControl is false", async () => {
+    h.eventHandlers.clear();
+    useCameraEvents({ probeControl: false });
+    useCameraStore.getState().upsertCamera(camera({ id: "cam-1" }));
+    h.invoke.mockResolvedValue(undefined);
+
+    emit(EVENTS.CAMERA_SELECTED, "cam-1");
+    await settleSpawnedConnect();
+
+    expect(useCameraStore.getState().activeCameraId).toBe("cam-1");
+    expect(h.invoke).not.toHaveBeenCalledWith("connect_camera", { id: "cam-1" });
+  });
+
+  it("probes control for a CAMERA_SELECTED of an unknown, non-tombstoned id before load", async () => {
+    useCameraStore.setState({ cameras: [], activeCameraId: null });
+    h.invoke.mockResolvedValue(undefined);
+
+    emit(EVENTS.CAMERA_SELECTED, "cam-preload");
+    await settleSpawnedConnect();
+
+    expect(useCameraStore.getState().activeCameraId).toBe("cam-preload");
+    expect(h.invoke).toHaveBeenCalledWith("connect_camera", { id: "cam-preload" });
+  });
+
   it("applies a normal select of a present camera and updates is_active", () => {
     useCameraStore.setState({
       cameras: [camera({ id: "cam-1", is_active: true }), camera({ id: "cam-2" })],

@@ -40,10 +40,10 @@ export function useCameraEvents({ probeControl = true }: { probeControl?: boolea
   useTauriEvent<string>(EVENTS.CAMERA_SELECTED, (id) => {
     if (!id) return;
     const store = useCameraStore.getState();
-    store.applyActiveCameraId(id);
+    const applied = store.applyActiveCameraId(id);
     // Controller Select/Next: probe control for the new active camera.
     // The pop-out passes probeControl: false; the main window owns the probe.
-    if (probeControl) void store.connectCamera(id);
+    if (probeControl && applied) void store.connectCamera(id);
   });
 
   useTauriEvent<string>(EVENTS.CAMERA_DESELECTED, () => {
