@@ -1101,11 +1101,16 @@ async fn commit_started_video(
 
 async fn persist_resolved_uvc(
     camera_manager: &RwLock<CameraManager>,
-    camera: crate::models::CameraSource,
+    camera_id: &uuid::Uuid,
+    device_index: u32,
+    device_name: String,
 ) -> Option<crate::services::PersistReport> {
     let snapshot = {
         let mut cm = camera_manager.write().ok()?;
-        cm.update_camera_deferred(camera).ok()?
+        let mut current = cm.get_camera(camera_id)?.clone();
+        current.uvc.device_index = device_index;
+        current.uvc.device_name = device_name;
+        cm.update_camera_deferred(current).ok()?
     };
     let report = match snapshot.save_blocking().await {
         Ok(report) => report,
@@ -1285,7 +1290,13 @@ pub async fn start_video(
     let mut camera = camera;
     camera.uvc.device_index = resolved_index;
     camera.uvc.device_name = resolved_name.clone();
-    let persist = persist_resolved_uvc(&state.camera_manager, camera.clone()).await;
+    let persist = persist_resolved_uvc(
+        &state.camera_manager,
+        &uuid,
+        resolved_index,
+        resolved_name.clone(),
+    )
+    .await;
     if let Some(report) = persist {
         crate::commands::camera_commands::emit_persist_report(&app, &report);
     }
@@ -3044,12 +3055,11 @@ mod reconnect_lifecycle_tests {
             crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
         });
 
-        let mut first_cam = cm.read().unwrap().get_camera(&id).unwrap().clone();
-        first_cam.uvc.device_name = "Resolved One".into();
         let task = {
             let cm = Arc::clone(&cm);
-            let cam = first_cam.clone();
-            tokio::spawn(async move { persist_resolved_uvc(&cm, cam).await })
+            tokio::spawn(
+                async move { persist_resolved_uvc(&cm, &id, 0, "Resolved One".into()).await },
+            )
         };
 
         tokio::time::timeout(Duration::from_secs(5), started_rx)
@@ -3114,9 +3124,7 @@ mod reconnect_lifecycle_tests {
             Err("disk full".into())
         });
 
-        let mut camera = cm.read().unwrap().get_camera(&id).unwrap().clone();
-        camera.uvc.device_name = "Unwritable".into();
-        let report = persist_resolved_uvc(&cm, camera).await;
+        let report = persist_resolved_uvc(&cm, &id, 0, "Unwritable".into()).await;
         match report {
             Some(crate::services::PersistReport::Failed { message }) => {
                 assert!(message.contains("disk full"), "message: {message}");
@@ -3130,13 +3138,99 @@ mod reconnect_lifecycle_tests {
         );
         assert_eq!(writes.load(Ordering::SeqCst), 1);
 
-        let mut missing = cm.read().unwrap().get_camera(&id).unwrap().clone();
-        missing.id = uuid::Uuid::new_v4();
-        assert!(persist_resolved_uvc(&cm, missing).await.is_none());
+        let missing = uuid::Uuid::new_v4();
+        assert!(persist_resolved_uvc(&cm, &missing, 0, "Missing".into())
+            .await
+            .is_none());
         assert_eq!(
             writes.load(Ordering::SeqCst),
             1,
             "missing camera must not save"
         );
+    }
+
+    #[tokio::test]
+    async fn uvc_start_preserves_edits_made_during_slow_device_open() {
+        let (cm, _vm, _gate, id, dir) = setup(CameraConnectionStatus::Disconnected);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = {
+            let cm = Arc::clone(&cm);
+            tokio::spawn(async move {
+                let _ = release_rx.await;
+                persist_resolved_uvc(&cm, &id, 7, "Resolved Camera".into()).await
+            })
+        };
+
+        let snapshot = {
+            let mut guard = cm.write().unwrap();
+            let mut edited = guard.get_camera(&id).unwrap().clone();
+            edited.source_name = "Edited Camera".into();
+            edited.control.ip_address = "10.9.8.7".into();
+            edited.control.port = 5678;
+            edited.uvc.width = 1280;
+            guard.update_camera_deferred(edited).unwrap()
+        };
+        snapshot.save_blocking().await.unwrap();
+
+        let _ = release_tx.send(());
+        let report = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("persist task timed out")
+            .unwrap();
+        assert!(
+            matches!(report, Some(crate::services::PersistReport::Saved)),
+            "unexpected report: {report:?}"
+        );
+
+        let check = |camera: &CameraSource| {
+            assert_eq!(camera.source_name, "Edited Camera");
+            assert_eq!(camera.control.ip_address, "10.9.8.7");
+            assert_eq!(camera.control.port, 5678);
+            assert_eq!(camera.uvc.width, 1280);
+            assert_eq!(camera.uvc.device_index, 7);
+            assert_eq!(camera.uvc.device_name, "Resolved Camera");
+        };
+        let in_memory = cm.read().unwrap().get_camera(&id).unwrap().clone();
+        check(&in_memory);
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        check(loaded.get_camera(&id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn uvc_start_deleted_camera_is_not_recreated() {
+        let (cm, _vm, _gate, id, dir) = setup(CameraConnectionStatus::Disconnected);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_writer = Arc::clone(&writes);
+        cm.write().unwrap().set_save_writer(move |path, content| {
+            writes_writer.fetch_add(1, Ordering::SeqCst);
+            crate::models::persist::write_atomic(path, content).map_err(|e| e.to_string())
+        });
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = {
+            let cm = Arc::clone(&cm);
+            tokio::spawn(async move {
+                let _ = release_rx.await;
+                persist_resolved_uvc(&cm, &id, 3, "Resolved Camera".into()).await
+            })
+        };
+
+        let (_, snapshot) = cm.write().unwrap().remove_camera_deferred(&id).unwrap();
+        snapshot.save_blocking().await.unwrap();
+        let writes_after_delete = writes.load(Ordering::SeqCst);
+
+        let _ = release_tx.send(());
+        let report = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("persist task timed out")
+            .unwrap();
+        assert!(report.is_none());
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            writes_after_delete,
+            "deleted camera must not trigger another save"
+        );
+        assert!(cm.read().unwrap().get_camera(&id).is_none());
+        let loaded = CameraManager::load(dir.path().to_path_buf()).unwrap();
+        assert!(loaded.get_camera(&id).is_none());
     }
 }
