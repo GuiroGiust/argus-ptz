@@ -1,10 +1,6 @@
 # Last Session Notes
 
-**Updated:** 2026-12-31
-
-## US-006-1 AI detection & tracking service
-
-Landed the model-agnostic detector stack: `Detector` / `Detection` / `NormalizedBox`, descriptor parse, letterbox/stretch preprocess, four decoder families, `OrtDetector` (`ort` load-dynamic, cpu/directml/cuda with CPU fallback), Python JSON-RPC sidecar, and `TrackingService` (latest JPEG only, person filter, descriptor id). Enable/disable is `set_tracking_enabled`. Weights are fetched with `src-tauri/resources/tracking/fetch-models.sh` and are not committed. PTZ motion (US-006-2) is not wired. Needs-laptop: >20 FPS / <30 ms and memory delta with 1 and 4 cameras.
+**Updated:** 2026-10-28
 
 ## B-035 second UVC camera (1080p60)
 

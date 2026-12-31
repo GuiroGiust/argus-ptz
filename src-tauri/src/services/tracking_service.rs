@@ -1,16 +1,16 @@
 //! Tracking service: latest-frame-only detection, person filter, descriptor-selected model.
 //!
-//! Does not drive PTZ (US-006-2). Person boxes are published on a channel.
+//! Does not drive PTZ (US-006-2). Person boxes are kept latest-only per camera.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use super::detector::descriptor::{load_shipped_descriptor, resolve_model_path, ModelDescriptor};
 use super::detector::ort_detector::OrtDetector;
-use super::detector::sidecar_detector::SidecarDetector;
+use super::detector::sidecar_detector::{SidecarDetector, SidecarKill};
 use super::detector::{Detection, Detector, DetectorError, Frame};
 use super::tracking_geometry::BoundingBox;
 
@@ -35,36 +35,41 @@ struct Shared {
 struct Inner {
     resources_dir: PathBuf,
     descriptor_id: String,
+    provider: String,
     worker: Option<JoinHandle<()>>,
+    sidecar_kill: Option<SidecarKill>,
 }
 
 pub struct TrackingService {
     inner: Mutex<Inner>,
     shared: Arc<Shared>,
-    tx: Sender<PersonBoxes>,
-    rx: Mutex<Receiver<PersonBoxes>>,
+    latest: Arc<Mutex<HashMap<String, PersonBoxes>>>,
     last_error: Mutex<Option<String>>,
     enabled: AtomicBool,
+    generation: AtomicU64,
+    workers_alive: Arc<AtomicUsize>,
 }
 
 impl TrackingService {
     pub fn new(resources_dir: PathBuf) -> Self {
-        let (tx, rx) = mpsc::channel();
         Self {
             inner: Mutex::new(Inner {
                 resources_dir,
                 descriptor_id: "default".into(),
+                provider: String::new(),
                 worker: None,
+                sidecar_kill: None,
             }),
             shared: Arc::new(Shared {
                 pending: Mutex::new(None),
                 cv: Condvar::new(),
                 running: AtomicBool::new(false),
             }),
-            tx,
-            rx: Mutex::new(rx),
+            latest: Arc::new(Mutex::new(HashMap::new())),
             last_error: Mutex::new(None),
             enabled: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            workers_alive: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -87,17 +92,34 @@ impl TrackingService {
             .unwrap_or_else(|_| "default".into())
     }
 
+    pub fn provider(&self) -> String {
+        self.inner
+            .lock()
+            .map(|g| g.provider.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn workers_alive(&self) -> usize {
+        self.workers_alive.load(Ordering::SeqCst)
+    }
+
     /// Load the runtime/model for `descriptor_id` (`default`, `fallback`, or `{id}.json`).
     pub fn enable(&self, descriptor_id: &str) -> Result<(), DetectorError> {
-        self.disable();
-        let resources_dir = {
+        let gen = self.begin_transition();
+        {
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|e| DetectorError::Inference(e.to_string()))?;
             inner.descriptor_id = descriptor_id.to_string();
-            inner.resources_dir.clone()
-        };
+        }
+        let resources_dir = self
+            .inner
+            .lock()
+            .map_err(|e| DetectorError::Inference(e.to_string()))?
+            .resources_dir
+            .clone();
         let desc = match load_shipped_descriptor(&resources_dir, descriptor_id) {
             Ok(d) => d,
             Err(e) => {
@@ -111,20 +133,20 @@ impl TrackingService {
                 return Err(e);
             }
         }
-        let detector = match open_detector(desc, &resources_dir) {
-            Ok(d) => d,
+        // Load with no lifecycle lock held so disable can cancel this generation.
+        let (detector, kill) = match open_detector(desc, &resources_dir) {
+            Ok(pair) => pair,
             Err(e) => {
                 self.set_error(e.to_string());
                 return Err(e);
             }
         };
-        self.start_worker(detector, load_person_ids(&resources_dir, descriptor_id));
-        self.enabled.store(true, Ordering::SeqCst);
-        self.set_error(String::new());
-        if let Ok(mut err) = self.last_error.lock() {
-            *err = None;
-        }
-        Ok(())
+        self.finish_enable(
+            gen,
+            detector,
+            kill,
+            load_person_ids(&resources_dir, descriptor_id),
+        )
     }
 
     /// Test helper: enable with an already-built detector (no model load).
@@ -134,24 +156,23 @@ impl TrackingService {
         detector: Box<dyn Detector>,
         person_ids: Vec<u32>,
     ) -> Result<(), DetectorError> {
-        self.disable();
-        self.start_worker(detector, person_ids);
-        self.enabled.store(true, Ordering::SeqCst);
-        Ok(())
+        let gen = self.begin_transition();
+        self.finish_enable(gen, detector, None, person_ids)
+    }
+
+    /// Test helper: run `loader` unlocked, then install only if this generation is still current.
+    #[cfg(test)]
+    pub fn enable_with_loader<F>(&self, loader: F) -> Result<(), DetectorError>
+    where
+        F: FnOnce() -> Box<dyn Detector>,
+    {
+        let gen = self.begin_transition();
+        let detector = loader();
+        self.finish_enable(gen, detector, None, vec![0])
     }
 
     pub fn disable(&self) {
-        self.enabled.store(false, Ordering::SeqCst);
-        self.shared.running.store(false, Ordering::SeqCst);
-        self.shared.cv.notify_all();
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(handle) = inner.worker.take() {
-                let _ = handle.join();
-            }
-        }
-        if let Ok(mut slot) = self.shared.pending.lock() {
-            *slot = None;
-        }
+        self.begin_transition();
         while self.try_recv().is_some() {}
     }
 
@@ -184,8 +205,16 @@ impl TrackingService {
         }
     }
 
+    /// Take the latest person boxes for one camera, if any.
     pub fn try_recv(&self) -> Option<PersonBoxes> {
-        self.rx.lock().ok().and_then(|rx| rx.try_recv().ok())
+        let mut map = self.latest.lock().ok()?;
+        let key = map.keys().next()?.clone();
+        map.remove(&key)
+    }
+
+    #[cfg(test)]
+    pub fn latest_for(&self, camera_id: &str) -> Option<PersonBoxes> {
+        self.latest.lock().ok()?.get(camera_id).cloned()
     }
 
     /// Synchronous path used by tests: run the detector once and filter persons.
@@ -199,10 +228,81 @@ impl TrackingService {
         Ok(filter_persons(dets, person_ids))
     }
 
+    fn begin_transition(&self) -> u64 {
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.enabled.store(false, Ordering::SeqCst);
+        self.shared.running.store(false, Ordering::SeqCst);
+        self.shared.cv.notify_all();
+        let (handle, kill) = match self.inner.lock() {
+            Ok(mut inner) => (inner.worker.take(), inner.sidecar_kill.take()),
+            Err(_) => (None, None),
+        };
+        if let Some(kill) = kill {
+            kill.kill();
+        }
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        if let Ok(mut slot) = self.shared.pending.lock() {
+            *slot = None;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.provider.clear();
+        }
+        gen
+    }
+
+    fn finish_enable(
+        &self,
+        gen: u64,
+        detector: Box<dyn Detector>,
+        kill: Option<SidecarKill>,
+        person_ids: Vec<u32>,
+    ) -> Result<(), DetectorError> {
+        if self.generation.load(Ordering::SeqCst) != gen {
+            drop(detector);
+            if let Some(kill) = kill {
+                kill.kill();
+            }
+            let err = DetectorError::Inference("tracking enable cancelled".into());
+            self.set_error(err.to_string());
+            return Err(err);
+        }
+        let provider = detector.provider_name().to_string();
+        self.start_worker(detector, person_ids);
+        if let Ok(mut inner) = self.inner.lock() {
+            if self.generation.load(Ordering::SeqCst) != gen {
+                let handle = inner.worker.take();
+                drop(inner);
+                if let Some(handle) = handle {
+                    self.shared.running.store(false, Ordering::SeqCst);
+                    self.shared.cv.notify_all();
+                    let _ = handle.join();
+                }
+                if let Some(kill) = kill {
+                    kill.kill();
+                }
+                let err = DetectorError::Inference("tracking enable cancelled".into());
+                self.set_error(err.to_string());
+                return Err(err);
+            }
+            inner.provider = provider.clone();
+            inner.sidecar_kill = kill;
+        }
+        self.enabled.store(true, Ordering::SeqCst);
+        if let Ok(mut err) = self.last_error.lock() {
+            *err = None;
+        }
+        tracing::info!(provider = %provider, "tracking enabled");
+        Ok(())
+    }
+
     fn start_worker(&self, mut detector: Box<dyn Detector>, person_ids: Vec<u32>) {
         self.shared.running.store(true, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
-        let tx = self.tx.clone();
+        let latest = Arc::clone(&self.latest);
+        let alive = Arc::clone(&self.workers_alive);
+        alive.fetch_add(1, Ordering::SeqCst);
         let handle = thread::spawn(move || {
             while shared.running.load(Ordering::SeqCst) {
                 let pending = {
@@ -213,7 +313,10 @@ impl TrackingService {
                     while slot.is_none() && shared.running.load(Ordering::SeqCst) {
                         slot = match shared.cv.wait(slot) {
                             Ok(g) => g,
-                            Err(_) => return,
+                            Err(_) => {
+                                alive.fetch_sub(1, Ordering::SeqCst);
+                                return;
+                            }
                         };
                     }
                     slot.take()
@@ -221,7 +324,6 @@ impl TrackingService {
                 let Some(pending) = pending else {
                     continue;
                 };
-                // Inference runs with no lock held.
                 match Frame::from_jpeg(&pending.jpeg).and_then(|frame| detector.detect(&frame)) {
                     Ok(dets) => {
                         let detections = filter_persons(dets, &person_ids);
@@ -240,13 +342,16 @@ impl TrackingService {
                             detection_count = msg.detections.len(),
                             "tracking person boxes"
                         );
-                        let _ = tx.send(msg);
+                        if let Ok(mut map) = latest.lock() {
+                            map.insert(msg.camera_id.clone(), msg);
+                        }
                     }
                     Err(e) => {
                         tracing::warn!("tracking detect failed: {e}");
                     }
                 }
             }
+            alive.fetch_sub(1, Ordering::SeqCst);
         });
         if let Ok(mut inner) = self.inner.lock() {
             inner.worker = Some(handle);
@@ -281,35 +386,28 @@ fn load_person_ids(resources_dir: &Path, id: &str) -> Vec<u32> {
 fn open_detector(
     desc: ModelDescriptor,
     resources_dir: &Path,
-) -> Result<Box<dyn Detector>, DetectorError> {
+) -> Result<(Box<dyn Detector>, Option<SidecarKill>), DetectorError> {
     if desc.backend == "sidecar" {
         return start_sidecar(desc, resources_dir);
     }
     match OrtDetector::load(desc.clone(), resources_dir) {
-        Ok(det) => Ok(Box::new(det)),
+        Ok(det) => Ok((Box::new(det), None)),
         Err(DetectorError::RuntimeMissing(reason)) => {
             tracing::warn!("ONNX Runtime unavailable ({reason}); trying Python sidecar");
             start_sidecar(desc, resources_dir)
         }
-        Err(e) => {
-            tracing::warn!("OrtDetector load failed ({e}); trying Python sidecar");
-            start_sidecar(desc, resources_dir).map_err(|sidecar_err| {
-                DetectorError::Inference(format!("{e}; sidecar: {sidecar_err}"))
-            })
-        }
+        Err(e) => Err(e),
     }
 }
 
 fn start_sidecar(
     desc: ModelDescriptor,
     resources_dir: &Path,
-) -> Result<Box<dyn Detector>, DetectorError> {
+) -> Result<(Box<dyn Detector>, Option<SidecarKill>), DetectorError> {
     let script = resources_dir.join("sidecar_detector.py");
-    Ok(Box::new(SidecarDetector::start(
-        desc,
-        resources_dir,
-        &script,
-    )?))
+    let detector = SidecarDetector::start(desc, resources_dir, &script)?;
+    let kill = detector.kill_handle();
+    Ok((Box::new(detector), Some(kill)))
 }
 
 #[cfg(test)]
@@ -358,12 +456,43 @@ mod tests {
     use crate::services::detector::ort_detector::decode_with_descriptor;
     use crate::services::detector::preprocess::{map_box_to_input, preprocess};
     use crate::services::detector::NormalizedBox;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    fn wait_latest(svc: &TrackingService, camera_id: &str) {
+        for _ in 0..80 {
+            if svc.latest_for(camera_id).is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no latest boxes for {camera_id}");
+    }
 
     fn person(x: f32, y: f32, w: f32, h: f32) -> Detection {
         Detection {
             bbox: NormalizedBox { x, y, w, h },
             class_id: 0,
             confidence: 0.9,
+        }
+    }
+
+    struct DropFlag {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Detector for DropFlag {
+        fn detect(&mut self, _frame: &Frame) -> Result<Vec<Detection>, DetectorError> {
+            Ok(Vec::new())
+        }
+        fn provider_name(&self) -> &str {
+            "test"
+        }
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
         }
     }
 
@@ -385,7 +514,7 @@ mod tests {
                 received = Some(msg);
                 break;
             }
-            thread::sleep(std::time::Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
         let msg = received.expect("tracking worker published boxes");
         assert_eq!(msg.camera_id, "cam-1");
@@ -393,6 +522,97 @@ mod tests {
         assert_eq!(msg.boxes, vec![expected[0].bbox.to_bounding_box()]);
         svc.disable();
         assert!(!svc.is_enabled());
+    }
+
+    #[test]
+    fn person_boxes_are_latest_only_per_camera() {
+        let svc = TrackingService::new(PathBuf::from("."));
+        svc.enable_with_detector(
+            mock_tracking_detector(vec![person(0.1, 0.1, 0.2, 0.2)]),
+            vec![0],
+        )
+        .unwrap();
+        let frame = Frame::solid(8, 8, [1, 2, 3]);
+        svc.submit_frame("cam-a", frame.clone());
+        wait_latest(&svc, "cam-a");
+        svc.submit_frame("cam-b", frame.clone());
+        wait_latest(&svc, "cam-b");
+        for _ in 0..6 {
+            svc.submit_frame("cam-a", frame.clone());
+        }
+        wait_latest(&svc, "cam-a");
+        assert!(svc.latest_for("cam-a").is_some());
+        assert!(svc.latest_for("cam-b").is_some());
+        let first = svc.try_recv().unwrap();
+        let second = svc.try_recv().unwrap();
+        assert_ne!(first.camera_id, second.camera_id);
+        assert!(svc.try_recv().is_none());
+        svc.disable();
+    }
+
+    #[test]
+    fn disable_during_load_leaves_model_unloaded() {
+        let svc = Arc::new(TrackingService::new(PathBuf::from(".")));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_loader = Arc::clone(&dropped);
+        let svc_loader = Arc::clone(&svc);
+        let handle = thread::spawn(move || {
+            svc_loader.enable_with_loader(|| {
+                thread::sleep(Duration::from_millis(200));
+                Box::new(DropFlag {
+                    dropped: dropped_loader,
+                })
+            })
+        });
+        thread::sleep(Duration::from_millis(40));
+        svc.disable();
+        let result = handle.join().unwrap();
+        assert!(result.is_err(), "cancelled enable must not succeed");
+        assert!(!svc.is_enabled());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "cancelled load must drop the detector"
+        );
+        assert_eq!(svc.workers_alive(), 0);
+    }
+
+    #[test]
+    fn concurrent_enables_start_one_worker() {
+        let svc = Arc::new(TrackingService::new(PathBuf::from(".")));
+        let mut joins = Vec::new();
+        for _ in 0..2 {
+            let svc = Arc::clone(&svc);
+            joins.push(thread::spawn(move || {
+                svc.enable_with_loader(|| {
+                    thread::sleep(Duration::from_millis(80));
+                    Box::new(crate::services::detector::MockDetector::new(Vec::new()))
+                })
+            }));
+        }
+        let results: Vec<_> = joins.into_iter().map(|j| j.join().unwrap()).collect();
+        assert!(results.iter().any(|r| r.is_ok()));
+        assert_eq!(svc.workers_alive(), 1);
+        assert!(svc.is_enabled());
+        svc.disable();
+        assert_eq!(svc.workers_alive(), 0);
+    }
+
+    #[test]
+    fn disable_frees_model() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let svc = TrackingService::new(PathBuf::from("."));
+        svc.enable_with_detector(
+            Box::new(DropFlag {
+                dropped: Arc::clone(&dropped),
+            }),
+            vec![0],
+        )
+        .unwrap();
+        assert!(!dropped.load(Ordering::SeqCst));
+        svc.disable();
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!svc.is_enabled());
+        assert_eq!(svc.workers_alive(), 0);
     }
 
     #[test]

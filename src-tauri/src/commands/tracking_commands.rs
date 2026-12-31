@@ -30,6 +30,7 @@ pub async fn set_tracking_enabled(
                 .map_err(|e| AppErrorDto::from(AppError::Internal(e.to_string())))?;
             tracing::info!(
                 descriptor = %tracking.descriptor_id(),
+                provider = %tracking.provider(),
                 "tracking enabled"
             );
         } else {

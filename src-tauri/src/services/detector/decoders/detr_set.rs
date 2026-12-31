@@ -32,7 +32,11 @@ fn decode_triplet(
     let format = desc.decoder.box_format.as_deref().unwrap_or("cxcywh_norm");
     let mut dets = Vec::new();
     for i in 0..n {
-        let score = scores.data[i];
+        let score = if desc.decoder.logits {
+            super::sigmoid(scores.data[i])
+        } else {
+            scores.data[i]
+        };
         if score < desc.thresholds.confidence {
             continue;
         }
@@ -52,8 +56,8 @@ fn decode_triplet(
 
 fn decode_packed(desc: &ModelDescriptor, out: &TensorOut) -> Result<Vec<RawDet>, DetectorError> {
     let (n, cols) = match out.shape.as_slice() {
-        [n, c] => (*n as usize, *c as usize),
-        [1, n, c] => (*n as usize, *c as usize),
+        [n, c] if *n >= 0 && *c >= 0 => (*n as usize, *c as usize),
+        [1, n, c] if *n >= 0 && *c >= 0 => (*n as usize, *c as usize),
         other => {
             return Err(DetectorError::Inference(format!(
                 "detr_set packed unexpected shape {other:?}"
@@ -96,8 +100,8 @@ fn find<'a>(outputs: &'a [TensorOut], names: &[&str]) -> Option<&'a TensorOut> {
 
 fn num_queries(shape: &[i64]) -> Result<usize, DetectorError> {
     match shape {
-        [n, 4] => Ok(*n as usize),
-        [1, n, 4] => Ok(*n as usize),
+        [n, 4] if *n >= 0 => Ok(*n as usize),
+        [1, n, 4] if *n >= 0 => Ok(*n as usize),
         other => Err(DetectorError::Inference(format!(
             "detr_set boxes shape {other:?}"
         ))),
@@ -128,7 +132,7 @@ fn to_xyxy(b: &[f32], format: &str, w: u32, h: u32) -> (f32, f32, f32, f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{decode as decode_all, test_meta, TensorOut};
+    use super::super::{decode as decode_all, tensor_from_i64, test_meta, TensorOut};
     use crate::services::detector::descriptor::parse_descriptor;
 
     #[test]
@@ -170,5 +174,36 @@ mod tests {
         assert!((dets[0].bbox.y - 0.4).abs() < 1e-5);
         assert!((dets[0].bbox.w - 0.4).abs() < 1e-5);
         assert!((dets[0].bbox.h - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn detr_set_reads_int64_labels() {
+        let json = r#"{
+          "id": "t",
+          "backend": "onnx",
+          "model_path": "models/x.onnx",
+          "input": { "width": 100, "height": 100 },
+          "decoder": { "kind": "detr_set", "box_format": "cxcywh_norm" },
+          "classes": { "person_ids": [0], "keep_ids": [0, 1], "num_classes": 91 },
+          "thresholds": { "confidence": 0.5 },
+          "execution_provider": ["cpu"]
+        }"#;
+        let desc = parse_descriptor(json).unwrap();
+        let outputs = [
+            TensorOut {
+                name: "boxes".into(),
+                shape: vec![1, 1, 4],
+                data: vec![0.5, 0.5, 0.4, 0.2],
+            },
+            TensorOut {
+                name: "scores".into(),
+                shape: vec![1, 1],
+                data: vec![0.88],
+            },
+            tensor_from_i64("labels", vec![1, 1], &[1]),
+        ];
+        let dets = decode_all(&desc, &outputs, test_meta(100, 100, 100, 100)).unwrap();
+        assert_eq!(dets.len(), 1);
+        assert_eq!(dets[0].class_id, 1);
     }
 }

@@ -37,12 +37,13 @@ pub fn decode(desc: &ModelDescriptor, outputs: &[TensorOut]) -> Result<Vec<RawDe
     let mut dets = Vec::new();
     for i in 0..n {
         let row = &out.data[i * stride_c..(i + 1) * stride_c];
-        let obj = row[4];
+        let obj = score_value(row[4], desc.decoder.logits);
         let mut best_id = 0usize;
-        let mut best_cls = row[5];
+        let mut best_cls = score_value(row[5], desc.decoder.logits);
         for (c, score) in row[5..5 + num_classes].iter().enumerate().skip(1) {
-            if *score > best_cls {
-                best_cls = *score;
+            let score = score_value(*score, desc.decoder.logits);
+            if score > best_cls {
+                best_cls = score;
                 best_id = c;
             }
         }
@@ -70,10 +71,18 @@ pub fn decode(desc: &ModelDescriptor, outputs: &[TensorOut]) -> Result<Vec<RawDe
     Ok(dets)
 }
 
+fn score_value(v: f32, logits: bool) -> f32 {
+    if logits {
+        super::sigmoid(v)
+    } else {
+        v
+    }
+}
+
 fn rows_cols(shape: &[i64]) -> Result<(usize, usize), DetectorError> {
     match shape {
-        [n, c] => Ok((*n as usize, *c as usize)),
-        [1, n, c] | [n, c, 1] => Ok((*n as usize, *c as usize)),
+        [n, c] if *n >= 0 && *c >= 0 => Ok((*n as usize, *c as usize)),
+        [1, n, c] | [n, c, 1] if *n >= 0 && *c >= 0 => Ok((*n as usize, *c as usize)),
         other => Err(DetectorError::Inference(format!(
             "yolo_anchor_free unexpected shape {other:?}"
         ))),

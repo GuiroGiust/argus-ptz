@@ -6,12 +6,12 @@ use std::sync::OnceLock;
 
 use ort::ep::{ExecutionProvider, ExecutionProviderDispatch};
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::{Tensor, TensorElementType, ValueType};
 
-use super::decoders::{decode, TensorOut};
+use super::decoders::{decode, tensor_from_i64, TensorOut};
 use super::descriptor::{resolve_model_path, ModelDescriptor};
 use super::preprocess::preprocess;
-use super::{detections_match, Detection, Detector, DetectorError, Frame};
+use super::{Detection, Detector, DetectorError, Frame};
 
 static CPU_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
@@ -29,14 +29,27 @@ impl ProviderProbe for RuntimeProviderProbe {
     }
 }
 
-/// First available provider in `order`, else CPU. Unknown names are skipped.
-pub fn select_provider(order: &[String], probe: &dyn ProviderProbe) -> String {
+/// Available providers in descriptor order, then CPU if it was not already listed.
+pub fn provider_fallback_order(order: &[String], probe: &dyn ProviderProbe) -> Vec<String> {
+    let mut out = Vec::new();
     for name in order {
-        if probe.is_available(name) {
-            return name.clone();
+        if probe.is_available(name) && !out.iter().any(|n| n == name) {
+            out.push(name.clone());
         }
     }
-    "cpu".into()
+    if !out.iter().any(|n| n == "cpu") {
+        out.push("cpu".into());
+    }
+    out
+}
+
+/// First available provider in `order`, else CPU. Unknown names are skipped.
+#[cfg(test)]
+pub fn select_provider(order: &[String], probe: &dyn ProviderProbe) -> String {
+    provider_fallback_order(order, probe)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "cpu".into())
 }
 
 fn provider_compiled_and_available(name: &str) -> bool {
@@ -152,7 +165,6 @@ pub struct OrtDetector {
     session: Session,
     input_name: String,
     provider: String,
-    gpu_checked: bool,
     env: ort::environment::Environment,
     model_path: PathBuf,
 }
@@ -161,90 +173,120 @@ impl OrtDetector {
     pub fn load(descriptor: ModelDescriptor, resources_dir: &Path) -> Result<Self, DetectorError> {
         let model_path = resolve_model_path(&descriptor, resources_dir)?;
         let env = ensure_ort_env()?;
-        let requested = select_provider(&descriptor.execution_provider, &RuntimeProviderProbe);
-        if requested
-            != descriptor
-                .execution_provider
-                .first()
-                .map(String::as_str)
-                .unwrap_or("cpu")
-            && requested == "cpu"
-        {
-            log_cpu_fallback_once(&format!(
-                "requested {:?} but first available is cpu",
-                descriptor.execution_provider
-            ));
-        }
-        let (session, provider) = match build_session(&env, &model_path, &requested) {
-            Ok(session) => (session, requested),
-            Err(e) if requested != "cpu" => {
-                log_cpu_fallback_once(&format!("{requested} session failed: {e}"));
-                (build_session(&env, &model_path, "cpu")?, "cpu".into())
+        let order = provider_fallback_order(&descriptor.execution_provider, &RuntimeProviderProbe);
+        let mut last_err = None;
+        for (idx, provider) in order.iter().enumerate() {
+            match build_session(&env, &model_path, provider) {
+                Ok(session) => {
+                    let input_name = image_input_name(&session)?;
+                    let mut detector = Self {
+                        descriptor: descriptor.clone(),
+                        session,
+                        input_name,
+                        provider: provider.clone(),
+                        env: env.clone(),
+                        model_path: model_path.clone(),
+                    };
+                    if provider != "cpu" {
+                        match detector.gpu_matches_cpu() {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                log_cpu_fallback_once(&format!(
+                                    "{provider} raw outputs disagreed with CPU"
+                                ));
+                                last_err = Some(DetectorError::Inference(format!(
+                                    "{provider} parity check failed"
+                                )));
+                                continue;
+                            }
+                            Err(e) => {
+                                log_cpu_fallback_once(&format!(
+                                    "{provider} parity check failed: {e}"
+                                ));
+                                last_err = Some(e);
+                                continue;
+                            }
+                        }
+                    }
+                    if idx > 0
+                        || provider == "cpu" && order.first().map(String::as_str) != Some("cpu")
+                    {
+                        tracing::info!(
+                            provider = provider.as_str(),
+                            "OrtDetector selected provider"
+                        );
+                    }
+                    tracing::info!(provider = detector.provider(), "OrtDetector session ready");
+                    return Ok(detector);
+                }
+                Err(e) => {
+                    if provider != "cpu" {
+                        log_cpu_fallback_once(&format!("{provider} session failed: {e}"));
+                    }
+                    last_err = Some(e);
+                }
             }
-            Err(e) => return Err(e),
-        };
-        let input_name = image_input_name(&session)?;
-        let mut detector = Self {
-            descriptor,
-            session,
-            input_name,
-            provider,
-            gpu_checked: false,
-            env,
-            model_path,
-        };
-        detector.first_load_gpu_check()?;
-        tracing::info!(provider = detector.provider(), "OrtDetector session ready");
-        Ok(detector)
+        }
+        Err(last_err
+            .unwrap_or_else(|| DetectorError::Inference("no execution provider succeeded".into())))
     }
 
-    fn first_load_gpu_check(&mut self) -> Result<(), DetectorError> {
-        if self.gpu_checked || self.provider == "cpu" {
-            self.gpu_checked = true;
-            return Ok(());
-        }
-        self.gpu_checked = true;
-        let dummy = Frame::solid(
-            self.descriptor.input.width,
-            self.descriptor.input.height,
-            [114, 114, 114],
-        );
-        let gpu_boxes = self.detect_with_session(dummy.clone(), false)?;
-        let mut cpu_session = match build_session(&self.env, &self.model_path, "cpu") {
-            Ok(s) => s,
-            Err(e) => {
-                log_cpu_fallback_once(&format!("CPU sanity session failed: {e}"));
-                return Ok(());
-            }
-        };
-        let cpu_boxes = run_session(&mut cpu_session, &self.input_name, &self.descriptor, &dummy)?;
-        if !detections_match(&gpu_boxes, &cpu_boxes, 0.05) {
-            log_cpu_fallback_once(&format!(
-                "{} output disagreed with CPU on first load",
-                self.provider
-            ));
-            self.session = cpu_session;
-            self.provider = "cpu".into();
-        }
-        Ok(())
-    }
-
-    fn detect_with_session(
-        &mut self,
-        frame: Frame,
-        _log: bool,
-    ) -> Result<Vec<Detection>, DetectorError> {
-        run_session(
+    fn gpu_matches_cpu(&mut self) -> Result<bool, DetectorError> {
+        let probe =
+            synthetic_probe_frame(self.descriptor.input.width, self.descriptor.input.height);
+        let gpu = run_session_tensors(
             &mut self.session,
             &self.input_name,
             &self.descriptor,
-            &frame,
-        )
+            &probe,
+        )?;
+        let mut cpu_session = build_session(&self.env, &self.model_path, "cpu")?;
+        let cpu =
+            run_session_tensors(&mut cpu_session, &self.input_name, &self.descriptor, &probe)?;
+        Ok(tensors_match(&gpu, &cpu, 0.05))
     }
 
     pub fn provider(&self) -> &str {
         &self.provider
     }
+}
+
+/// Non-blank checker so GPU/CPU parity is not a trivial empty-score match.
+pub fn synthetic_probe_frame(width: u32, height: u32) -> Frame {
+    let w = width.max(8);
+    let h = height.max(8);
+    let mut rgb = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 3) as usize;
+            let on = ((x / 4) + (y / 4)) % 2 == 0;
+            rgb[i] = if on { 220 } else { 20 };
+            rgb[i + 1] = ((x * 13 + y * 7) % 256) as u8;
+            rgb[i + 2] = if on { 40 } else { 200 };
+        }
+    }
+    Frame {
+        width: w,
+        height: h,
+        rgb,
+    }
+}
+
+pub fn tensors_match(a: &[TensorOut], b: &[TensorOut], tol: f32) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (left, right) in a.iter().zip(b.iter()) {
+        if left.shape != right.shape || left.data.len() != right.data.len() {
+            return false;
+        }
+        for (x, y) in left.data.iter().zip(right.data.iter()) {
+            if (x - y).abs() > tol {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn image_input_name(session: &Session) -> Result<String, DetectorError> {
@@ -255,6 +297,69 @@ fn image_input_name(session: &Session) -> Result<String, DetectorError> {
         .or_else(|| session.inputs().first())
         .map(|o| o.name().to_string())
         .ok_or_else(|| DetectorError::Inference("model has no inputs".into()))
+}
+
+fn extract_output(name: &str, value: &ort::value::DynValue) -> Result<TensorOut, DetectorError> {
+    match value.dtype() {
+        ValueType::Tensor {
+            ty: TensorElementType::Float32,
+            ..
+        } => {
+            let (shape, data) = value
+                .try_extract_tensor::<f32>()
+                .map_err(|e| DetectorError::Inference(e.to_string()))?;
+            Ok(TensorOut {
+                name: name.to_string(),
+                shape: shape.iter().copied().collect(),
+                data: data.to_vec(),
+            })
+        }
+        ValueType::Tensor {
+            ty: TensorElementType::Int64,
+            ..
+        } => {
+            let (shape, data) = value
+                .try_extract_tensor::<i64>()
+                .map_err(|e| DetectorError::Inference(e.to_string()))?;
+            Ok(tensor_from_i64(name, shape.iter().copied().collect(), data))
+        }
+        ValueType::Tensor {
+            ty: TensorElementType::Int32,
+            ..
+        } => {
+            let (shape, data) = value
+                .try_extract_tensor::<i32>()
+                .map_err(|e| DetectorError::Inference(e.to_string()))?;
+            let widened: Vec<i64> = data.iter().map(|v| i64::from(*v)).collect();
+            Ok(tensor_from_i64(
+                name,
+                shape.iter().copied().collect(),
+                &widened,
+            ))
+        }
+        other => Err(DetectorError::Inference(format!(
+            "unsupported output dtype for '{name}': {other:?}"
+        ))),
+    }
+}
+
+fn run_session_tensors(
+    session: &mut Session,
+    input_name: &str,
+    desc: &ModelDescriptor,
+    frame: &Frame,
+) -> Result<Vec<TensorOut>, DetectorError> {
+    let prep = preprocess(frame, desc)?;
+    let tensor = Tensor::from_array((prep.shape.map(|d| d as i64), prep.tensor.into_boxed_slice()))
+        .map_err(|e| DetectorError::Inference(e.to_string()))?;
+    let outputs = session
+        .run(ort::inputs![input_name => tensor])
+        .map_err(|e| DetectorError::Inference(e.to_string()))?;
+    let mut extracted = Vec::new();
+    for (name, value) in outputs {
+        extracted.push(extract_output(name, &value)?);
+    }
+    Ok(extracted)
 }
 
 fn run_session(
@@ -270,15 +375,8 @@ fn run_session(
         .run(ort::inputs![input_name => tensor])
         .map_err(|e| DetectorError::Inference(e.to_string()))?;
     let mut extracted = Vec::new();
-    for (name, value) in outputs.iter() {
-        let (shape, data) = value
-            .try_extract_tensor::<f32>()
-            .map_err(|e| DetectorError::Inference(e.to_string()))?;
-        extracted.push(TensorOut {
-            name: name.to_string(),
-            shape: shape.iter().copied().collect(),
-            data: data.to_vec(),
-        });
+    for (name, value) in outputs {
+        extracted.push(extract_output(name, &value)?);
     }
     let dets = decode(desc, &extracted, prep.meta)?;
     if !dets.is_empty() {
@@ -292,7 +390,11 @@ fn run_session(
 
 impl Detector for OrtDetector {
     fn detect(&mut self, frame: &Frame) -> Result<Vec<Detection>, DetectorError> {
-        self.detect_with_session(frame.clone(), true)
+        run_session(&mut self.session, &self.input_name, &self.descriptor, frame)
+    }
+
+    fn provider_name(&self) -> &str {
+        self.provider()
     }
 }
 
@@ -305,6 +407,21 @@ pub fn decode_with_descriptor(
 ) -> Result<Vec<Detection>, DetectorError> {
     let prep = preprocess(frame, desc)?;
     decode(desc, outputs, prep.meta)
+}
+
+/// Stubbed provider walk used by tests: session/parity failures advance to the next provider.
+#[cfg(test)]
+pub fn simulate_provider_fallback(
+    order: &[String],
+    probe: &dyn ProviderProbe,
+    mut attempt: impl FnMut(&str) -> Result<(), &'static str>,
+) -> String {
+    for name in provider_fallback_order(order, probe) {
+        if attempt(&name).is_ok() {
+            return name;
+        }
+    }
+    "cpu".into()
 }
 
 #[cfg(test)]
@@ -333,5 +450,48 @@ mod tests {
             available: &["cuda", "cpu"],
         };
         assert_eq!(select_provider(&order, &probe), "cuda");
+    }
+
+    #[test]
+    fn provider_fallback_order_tries_remaining_then_cpu() {
+        let order = vec!["directml".into(), "cuda".into(), "cpu".into()];
+        let probe = StubProbe {
+            available: &["directml", "cuda", "cpu"],
+        };
+        assert_eq!(
+            provider_fallback_order(&order, &probe),
+            vec!["directml", "cuda", "cpu"]
+        );
+
+        let chosen = simulate_provider_fallback(&order, &probe, |name| match name {
+            "directml" => Err("session failed"),
+            "cuda" => Err("parity failed"),
+            _ => Ok(()),
+        });
+        assert_eq!(chosen, "cpu");
+
+        let chosen = simulate_provider_fallback(&order, &probe, |name| match name {
+            "directml" => Err("parity failed"),
+            _ => Ok(()),
+        });
+        assert_eq!(chosen, "cuda");
+    }
+
+    #[test]
+    fn synthetic_probe_is_not_blank_and_tensors_compare() {
+        let frame = synthetic_probe_frame(16, 16);
+        assert!(frame.rgb.iter().any(|v| *v != frame.rgb[0]));
+        let a = [TensorOut {
+            name: "out".into(),
+            shape: vec![1, 2],
+            data: vec![0.1, 0.2],
+        }];
+        let b = [TensorOut {
+            name: "out".into(),
+            shape: vec![1, 2],
+            data: vec![0.11, 0.2],
+        }];
+        assert!(tensors_match(&a, &b, 0.05));
+        assert!(!tensors_match(&a, &b, 0.001));
     }
 }

@@ -7,9 +7,9 @@ use crate::services::detector::DetectorError;
 pub fn decode(desc: &ModelDescriptor, outputs: &[TensorOut]) -> Result<Vec<RawDet>, DetectorError> {
     let out = first_output(outputs)?;
     let (n, cols) = match out.shape.as_slice() {
-        [n, c] => (*n as usize, *c as usize),
-        [1, n, c] => (*n as usize, *c as usize),
-        [n, c, _] if *c == 6 => (*n as usize, 6),
+        [n, c] if *n >= 0 && *c >= 0 => (*n as usize, *c as usize),
+        [1, n, c] if *n >= 0 && *c >= 0 => (*n as usize, *c as usize),
+        [n, c, _] if *n >= 0 && *c == 6 => (*n as usize, 6),
         other => {
             return Err(DetectorError::Inference(format!(
                 "yolo_e2e unexpected shape {other:?}"
@@ -24,20 +24,47 @@ pub fn decode(desc: &ModelDescriptor, outputs: &[TensorOut]) -> Result<Vec<RawDe
     let mut dets = Vec::new();
     for i in 0..n {
         let row = &out.data[i * cols..i * cols + 6];
-        let score = row[4];
+        let score = if desc.decoder.logits {
+            super::sigmoid(row[4])
+        } else {
+            row[4]
+        };
         if score < desc.thresholds.confidence {
             continue;
         }
+        let format = desc.decoder.box_format.as_deref().unwrap_or("xyxy_px");
+        let (x1, y1, x2, y2) = box_to_xyxy(row, format, desc.input.width, desc.input.height);
         dets.push(RawDet {
-            x1: row[0],
-            y1: row[1],
-            x2: row[2],
-            y2: row[3],
+            x1,
+            y1,
+            x2,
+            y2,
             class_id: row[5].round().max(0.0) as u32,
             confidence: score,
         });
     }
     Ok(dets)
+}
+
+fn box_to_xyxy(row: &[f32], format: &str, w: u32, h: u32) -> (f32, f32, f32, f32) {
+    match format {
+        "cxcywh_px" => {
+            let (cx, cy, bw, bh) = (row[0], row[1], row[2], row[3]);
+            (cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5)
+        }
+        "cxcywh_norm" => {
+            let (cx, cy, bw, bh) = (row[0], row[1], row[2], row[3]);
+            let pw = w as f32;
+            let ph = h as f32;
+            (
+                (cx - bw * 0.5) * pw,
+                (cy - bh * 0.5) * ph,
+                (cx + bw * 0.5) * pw,
+                (cy + bh * 0.5) * ph,
+            )
+        }
+        _ => (row[0], row[1], row[2], row[3]),
+    }
 }
 
 #[cfg(test)]

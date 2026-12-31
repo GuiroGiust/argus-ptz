@@ -49,6 +49,7 @@ impl Frame {
         Self::new(width, height, rgb.into_raw())
     }
 
+    #[cfg(test)]
     pub fn solid(width: u32, height: u32, rgb: [u8; 3]) -> Self {
         let mut data = vec![0u8; (width * height * 3) as usize];
         for px in data.chunks_exact_mut(3) {
@@ -118,6 +119,11 @@ pub enum DetectorError {
 /// tracking can run off the video/PTZ hot paths.
 pub trait Detector: Send {
     fn detect(&mut self, frame: &Frame) -> Result<Vec<Detection>, DetectorError>;
+
+    /// Execution provider or backend name chosen at load. Logged by TrackingService.
+    fn provider_name(&self) -> &str {
+        "unknown"
+    }
 }
 
 /// Test double that returns a fixed detection list and never loads a model.
@@ -139,36 +145,8 @@ impl Detector for MockDetector {
     fn detect(&mut self, _frame: &Frame) -> Result<Vec<Detection>, DetectorError> {
         Ok(self.detections.clone())
     }
-}
 
-/// Compare two detection lists for the first-load GPU vs CPU sanity check.
-pub fn detections_match(a: &[Detection], b: &[Detection], tol: f32) -> bool {
-    if a.len() != b.len() {
-        return false;
+    fn provider_name(&self) -> &str {
+        "mock"
     }
-    let mut used = vec![false; b.len()];
-    for det in a {
-        let mut found = false;
-        for (i, other) in b.iter().enumerate() {
-            if used[i] || det.class_id != other.class_id {
-                continue;
-            }
-            if (det.confidence - other.confidence).abs() > tol.max(0.05) {
-                continue;
-            }
-            if (det.bbox.x - other.bbox.x).abs() <= tol
-                && (det.bbox.y - other.bbox.y).abs() <= tol
-                && (det.bbox.w - other.bbox.w).abs() <= tol
-                && (det.bbox.h - other.bbox.h).abs() <= tol
-            {
-                used[i] = true;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return false;
-        }
-    }
-    true
 }

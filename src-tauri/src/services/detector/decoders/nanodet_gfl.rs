@@ -31,7 +31,11 @@ pub fn decode(desc: &ModelDescriptor, outputs: &[TensorOut]) -> Result<Vec<RawDe
             centers.len()
         )));
     }
-    let cls_are_probs = class_scores_look_like_probs(&out.data, n, channels, num_classes);
+    let cls_are_probs = if desc.decoder.logits {
+        false
+    } else {
+        class_scores_look_like_probs(&out.data, n, channels, num_classes)
+    };
     let mut dets = Vec::new();
     for i in 0..n {
         let row = &out.data[i * channels..(i + 1) * channels];
@@ -100,8 +104,8 @@ fn class_scores_look_like_probs(
 
 fn rows_cols(shape: &[i64]) -> Result<(usize, usize), DetectorError> {
     match shape {
-        [n, c] => Ok((*n as usize, *c as usize)),
-        [1, n, c] => Ok((*n as usize, *c as usize)),
+        [n, c] if *n >= 0 && *c >= 0 => Ok((*n as usize, *c as usize)),
+        [1, n, c] if *n >= 0 && *c >= 0 => Ok((*n as usize, *c as usize)),
         other => Err(DetectorError::Inference(format!(
             "nanodet_gfl unexpected shape {other:?}"
         ))),

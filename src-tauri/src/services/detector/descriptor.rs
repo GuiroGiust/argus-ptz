@@ -88,6 +88,9 @@ pub struct DecoderDesc {
     /// `xyxy_px`, `cxcywh_px`, or `cxcywh_norm`. Used by `yolo_e2e` / `detr_set`.
     #[serde(default)]
     pub box_format: Option<String>,
+    /// When true, class/objectness scores are logits and decoders apply sigmoid.
+    #[serde(default)]
+    pub logits: bool,
 }
 
 fn default_nms() -> f32 {
@@ -136,6 +139,12 @@ pub fn parse_descriptor(json: &str) -> Result<ModelDescriptor, DetectorError> {
 pub fn validate_structure(desc: &ModelDescriptor) -> Result<(), DetectorError> {
     if desc.id.trim().is_empty() {
         return Err(DetectorError::Descriptor("descriptor id is empty".into()));
+    }
+    if !descriptor_id_is_safe(&desc.id) {
+        return Err(DetectorError::Descriptor(format!(
+            "descriptor id '{}' must match [A-Za-z0-9_-]",
+            desc.id
+        )));
     }
     if !KNOWN_BACKENDS.contains(&desc.backend.as_str()) {
         return Err(DetectorError::Descriptor(format!(
@@ -241,11 +250,24 @@ pub fn load_descriptor_file(path: &Path) -> Result<ModelDescriptor, DetectorErro
     parse_descriptor(&json)
 }
 
+/// Descriptor ids from IPC become `{id}.json`. Only `[A-Za-z0-9_-]` is allowed.
+pub fn descriptor_id_is_safe(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 /// Load `default` or `fallback` (or any `{id}.json`) from the tracking resources dir.
 pub fn load_shipped_descriptor(
     resources_dir: &Path,
     id: &str,
 ) -> Result<ModelDescriptor, DetectorError> {
+    if !descriptor_id_is_safe(id) {
+        return Err(DetectorError::Descriptor(format!(
+            "descriptor id '{id}' must match [A-Za-z0-9_-]"
+        )));
+    }
     let file = match id {
         "default" => DEFAULT_DESCRIPTOR_FILE,
         "fallback" => FALLBACK_DESCRIPTOR_FILE,
@@ -312,5 +334,21 @@ mod tests {
         let desc = parse_descriptor(&valid_json()).unwrap();
         let missing = resolve_model_path(&desc, Path::new("/definitely/missing/tracking"));
         assert!(matches!(missing, Err(DetectorError::ModelMissing(_))));
+    }
+
+    #[test]
+    fn descriptor_id_rejects_path_chars() {
+        for bad in ["../etc", "a/b", "a\\b", "id.json", ""] {
+            let err = load_shipped_descriptor(&shipped_tracking_dir(), bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("[A-Za-z0-9_-]") || err.contains("empty"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(descriptor_id_is_safe("default"));
+        assert!(descriptor_id_is_safe("fallback"));
+        assert!(descriptor_id_is_safe("my_model-2"));
     }
 }

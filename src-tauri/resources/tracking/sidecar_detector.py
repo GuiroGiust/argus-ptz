@@ -22,31 +22,51 @@ DESCRIPTOR = None
 RESOURCES_DIR = None
 
 
+def _resize_bilinear(rgb, sw, sh, dw, dh):
+    if sw == dw and sh == dh:
+        return list(rgb)
+    dst = [0] * (dw * dh * 3)
+    for y in range(dh):
+        fy = (y + 0.5) * (sh / dh) - 0.5
+        y0 = int(max(0, min(sh - 1, fy // 1)))
+        y1 = min(y0 + 1, sh - 1)
+        wy = max(0.0, min(1.0, fy - y0))
+        for x in range(dw):
+            fx = (x + 0.5) * (sw / dw) - 0.5
+            x0 = int(max(0, min(sw - 1, fx // 1)))
+            x1 = min(x0 + 1, sw - 1)
+            wx = max(0.0, min(1.0, fx - x0))
+            for c in range(3):
+                p00 = rgb[(y0 * sw + x0) * 3 + c]
+                p10 = rgb[(y0 * sw + x1) * 3 + c]
+                p01 = rgb[(y1 * sw + x0) * 3 + c]
+                p11 = rgb[(y1 * sw + x1) * 3 + c]
+                v = (
+                    p00 * (1.0 - wx) * (1.0 - wy)
+                    + p10 * wx * (1.0 - wy)
+                    + p01 * (1.0 - wx) * wy
+                    + p11 * wx * wy
+                )
+                dst[(y * dw + x) * 3 + c] = int(max(0, min(255, round(v))))
+    return dst
+
+
 def _letterbox(rgb, src_w, src_h, dst_w, dst_h, pad_value):
     scale = min(dst_w / src_w, dst_h / src_h)
     new_w = max(1, int(round(src_w * scale)))
     new_h = max(1, int(round(src_h * scale)))
+    resized = _resize_bilinear(rgb, src_w, src_h, new_w, new_h)
     out = [pad_value] * (dst_w * dst_h * 3)
-    for y in range(new_h):
-        sy = min(src_h - 1, int(y / scale))
-        for x in range(new_w):
-            sx = min(src_w - 1, int(x / scale))
-            si = (sy * src_w + sx) * 3
+    for y in range(min(new_h, dst_h)):
+        for x in range(min(new_w, dst_w)):
+            si = (y * new_w + x) * 3
             di = (y * dst_w + x) * 3
-            out[di : di + 3] = rgb[si : si + 3]
+            out[di : di + 3] = resized[si : si + 3]
     return out, scale, 0, 0, new_w, new_h
 
 
 def _stretch(rgb, src_w, src_h, dst_w, dst_h):
-    out = [0] * (dst_w * dst_h * 3)
-    for y in range(dst_h):
-        sy = min(src_h - 1, int(y * src_h / dst_h))
-        for x in range(dst_w):
-            sx = min(src_w - 1, int(x * src_w / dst_w))
-            si = (sy * src_w + sx) * 3
-            di = (y * dst_w + x) * 3
-            out[di : di + 3] = rgb[si : si + 3]
-    return out
+    return _resize_bilinear(rgb, src_w, src_h, dst_w, dst_h)
 
 
 def preprocess(rgb, width, height, desc):
@@ -74,6 +94,14 @@ def preprocess(rgb, width, height, desc):
     scale_v = float(inp.get("scale", 1.0))
     mean = inp.get("mean", [0, 0, 0])
     std = inp.get("std", [1, 1, 1])
+    layout = inp.get("layout", "nchw")
+    if layout == "nhwc":
+        tensor = [0.0] * (dst_w * dst_h * 3)
+        for i in range(dst_w * dst_h):
+            for c in range(3):
+                v = pixels[i * 3 + c] * scale_v
+                tensor[i * 3 + c] = (v - float(mean[c])) / float(std[c])
+        return tensor, meta
     chw = [0.0] * (3 * dst_w * dst_h)
     for y in range(dst_h):
         for x in range(dst_w):
@@ -90,7 +118,11 @@ def _nms(boxes, iou_thr):
     while boxes:
         best = boxes.pop(0)
         keep.append(best)
-        boxes = [b for b in boxes if _iou(best["bbox"], b["bbox"]) <= iou_thr]
+        boxes = [
+            b
+            for b in boxes
+            if b["class_id"] != best["class_id"] or _iou(best["bbox"], b["bbox"]) <= iou_thr
+        ]
     return keep
 
 
@@ -275,7 +307,11 @@ def detect(params):
         raise ValueError("rgb_b64 length does not match width*height*3")
     chw, meta = preprocess(rgb, width, height, desc)
     inp_w, inp_h = int(desc["input"]["width"]), int(desc["input"]["height"])
-    tensor = np.asarray(chw, dtype=np.float32).reshape(1, 3, inp_h, inp_w)
+    layout = desc["input"].get("layout", "nchw")
+    if layout == "nhwc":
+        tensor = np.asarray(chw, dtype=np.float32).reshape(1, inp_h, inp_w, 3)
+    else:
+        tensor = np.asarray(chw, dtype=np.float32).reshape(1, 3, inp_h, inp_w)
     input_name = SESSION.get_inputs()[0].name
     outputs = SESSION.run(None, {input_name: tensor})
     kind = desc["decoder"]["kind"]
@@ -340,6 +376,12 @@ def main():
             req_id = req.get("id")
             method = req.get("method")
             if method == "ping":
+                result = {"ok": True}
+            elif method == "load":
+                params = req.get("params") or {}
+                desc = params["descriptor"]
+                resources_dir = params.get("resources_dir") or os.path.dirname(os.path.abspath(__file__))
+                ensure_session(desc, resources_dir)
                 result = {"ok": True}
             elif method == "detect":
                 result = {"detections": detect(req.get("params") or {})}

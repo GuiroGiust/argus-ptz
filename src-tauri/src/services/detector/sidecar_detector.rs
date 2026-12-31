@@ -3,6 +3,10 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use base64::Engine;
 use serde::Deserialize;
@@ -11,13 +15,31 @@ use serde_json::json;
 use super::descriptor::ModelDescriptor;
 use super::{Detection, Detector, DetectorError, Frame, NormalizedBox};
 
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Shared kill switch so disable/window-close can unblock a stuck sidecar read.
+#[derive(Clone)]
+pub struct SidecarKill {
+    child: Arc<Mutex<Child>>,
+}
+
+impl SidecarKill {
+    pub fn kill(&self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 pub struct SidecarDetector {
-    child: Child,
+    kill: SidecarKill,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    lines: Receiver<Result<String, String>>,
     next_id: u64,
     descriptor: ModelDescriptor,
     resources_dir: PathBuf,
+    timeout: Duration,
 }
 
 impl SidecarDetector {
@@ -25,6 +47,15 @@ impl SidecarDetector {
         descriptor: ModelDescriptor,
         resources_dir: &Path,
         script_path: &Path,
+    ) -> Result<Self, DetectorError> {
+        Self::start_with_timeout(descriptor, resources_dir, script_path, DEFAULT_READ_TIMEOUT)
+    }
+
+    pub fn start_with_timeout(
+        descriptor: ModelDescriptor,
+        resources_dir: &Path,
+        script_path: &Path,
+        timeout: Duration,
     ) -> Result<Self, DetectorError> {
         if !script_path.is_file() {
             return Err(DetectorError::Sidecar(format!(
@@ -50,16 +81,32 @@ impl SidecarDetector {
             .stdout
             .take()
             .ok_or_else(|| DetectorError::Sidecar("sidecar stdout missing".into()))?;
+        let kill = SidecarKill {
+            child: Arc::new(Mutex::new(child)),
+        };
+        let lines = spawn_line_reader(stdout);
         let mut detector = Self {
-            child,
+            kill,
             stdin,
-            stdout: BufReader::new(stdout),
+            lines,
             next_id: 1,
-            descriptor,
+            descriptor: descriptor.clone(),
             resources_dir: resources_dir.to_path_buf(),
+            timeout,
         };
         detector.rpc("ping", json!({}))?;
+        detector.rpc(
+            "load",
+            json!({
+                "descriptor": descriptor,
+                "resources_dir": resources_dir,
+            }),
+        )?;
         Ok(detector)
+    }
+
+    pub fn kill_handle(&self) -> SidecarKill {
+        self.kill.clone()
     }
 
     fn rpc(
@@ -74,18 +121,26 @@ impl SidecarDetector {
         self.stdin
             .flush()
             .map_err(|e| DetectorError::Sidecar(e.to_string()))?;
-        let mut line = String::new();
-        self.stdout
-            .read_line(&mut line)
-            .map_err(|e| DetectorError::Sidecar(e.to_string()))?;
-        parse_rpc_result(&line)
+        match self.lines.recv_timeout(self.timeout) {
+            Ok(Ok(line)) => parse_rpc_result(&line),
+            Ok(Err(e)) => Err(DetectorError::Sidecar(e)),
+            Err(RecvTimeoutError::Timeout) => {
+                self.kill.kill();
+                Err(DetectorError::Sidecar(format!(
+                    "sidecar read timed out after {} ms",
+                    self.timeout.as_millis()
+                )))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(DetectorError::Sidecar("sidecar stdout closed".into()))
+            }
+        }
     }
 }
 
 impl Drop for SidecarDetector {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill.kill();
     }
 }
 
@@ -102,6 +157,33 @@ impl Detector for SidecarDetector {
         let result = self.rpc("detect", params)?;
         detections_from_result(&result)
     }
+
+    fn provider_name(&self) -> &str {
+        "sidecar"
+    }
+}
+
+fn spawn_line_reader(stdout: ChildStdout) -> Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+    rx
 }
 
 fn find_python() -> Option<PathBuf> {
@@ -186,6 +268,8 @@ pub fn parse_detection_response(line: &str) -> Result<Vec<Detection>, DetectorEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::detector::descriptor::parse_descriptor;
+    use std::time::Instant;
 
     #[test]
     fn sidecar_detector_parses_response() {
@@ -198,5 +282,41 @@ mod tests {
         assert!((dets[0].bbox.y - 0.2).abs() < 1e-6);
         assert!((dets[0].bbox.w - 0.3).abs() < 1e-6);
         assert!((dets[0].bbox.h - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sidecar_read_timeout_kills_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hang.py");
+        std::fs::write(
+            &script,
+            "import sys, time\nfor line in sys.stdin:\n    time.sleep(30)\n",
+        )
+        .unwrap();
+        let desc = parse_descriptor(
+            r#"{
+              "id": "t",
+              "backend": "sidecar",
+              "model_path": "models/x.onnx",
+              "input": { "width": 8, "height": 8 },
+              "decoder": { "kind": "yolo_e2e" },
+              "classes": { "person_ids": [0], "keep_ids": [0], "num_classes": 80 },
+              "thresholds": { "confidence": 0.5 },
+              "execution_provider": ["cpu"]
+            }"#,
+        )
+        .unwrap();
+        let started = Instant::now();
+        let err = match SidecarDetector::start_with_timeout(
+            desc,
+            dir.path(),
+            &script,
+            Duration::from_millis(300),
+        ) {
+            Ok(_) => panic!("hanging sidecar should time out"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }
