@@ -6,6 +6,7 @@ import { getErrorMessage } from "../../lib/error-message";
 import { EVENTS } from "../../lib/constants";
 import { PixelFormat, parseBinaryFrame } from "../../lib/frame-packet";
 import { jpegBytesForDecode } from "../camera/jpeg-decode";
+import { registerSharedBufferCamera } from "../../lib/shared-buffer-frames";
 
 /** Config Test Video always uses thumbnail-class budget (US-004-5). */
 const PREVIEW_W = 320;
@@ -131,7 +132,7 @@ export function VideoTestPreview({
       });
     }
 
-    channel.onmessage = (raw) => {
+    const acceptFrame = (raw: unknown): Promise<void> | void => {
       if (cancelled) return;
       try {
         const packet = parseBinaryFrame(raw);
@@ -152,7 +153,7 @@ export function VideoTestPreview({
           try {
             const bytes = jpegBytesForDecode(raw, packet.data);
             const blob = new Blob([bytes], { type: "image/jpeg" });
-            createImageBitmap(blob)
+            return createImageBitmap(blob)
               .then((bm) => {
                 const c = canvasRef.current;
                 if (cancelled || gen !== decodeGen || !c || !c.getContext("2d")) {
@@ -171,23 +172,31 @@ export function VideoTestPreview({
           } catch {
             jpegDecodeBusy = false;
           }
-        } else {
-          // Rgba8 from software scale path
-          const c = canvasRef.current;
-          if (!c) return;
-          if (c.width !== packet.width || c.height !== packet.height) {
-            c.width = packet.width;
-            c.height = packet.height;
-          }
-          const img = new ImageData(packet.width, packet.height);
-          img.data.set(packet.data);
-          rgbaRef.current = img;
-          decodedBitmapRef.current = null;
+          return;
         }
+
+        // Rgba8 from software scale path. ImageData.set copies before release.
+        const c = canvasRef.current;
+        if (!c) return;
+        if (c.width !== packet.width || c.height !== packet.height) {
+          c.width = packet.width;
+          c.height = packet.height;
+        }
+        const img = new ImageData(packet.width, packet.height);
+        img.data.set(packet.data);
+        rgbaRef.current = img;
+        decodedBitmapRef.current = null;
       } catch (e) {
         console.error("[VideoTestPreview] frame parse failed", e);
       }
     };
+
+    channel.onmessage = (raw) => {
+      void acceptFrame(raw);
+    };
+    const unregisterShared = registerSharedBufferCamera("preview", (raw) =>
+      acceptFrame(raw),
+    );
 
     void previousTurn.catch(() => {}).then(() => {
       if (cancelled) {
@@ -232,6 +241,7 @@ export function VideoTestPreview({
 
     return () => {
       cancelled = true;
+      unregisterShared();
       decodedBitmapRef.current = null;
       rgbaRef.current = null;
       if (prevBitmapRef.current) {

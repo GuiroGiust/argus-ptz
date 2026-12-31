@@ -88,6 +88,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+ "webview2-com",
  "winapi",
  "windows 0.61.3",
 ]
