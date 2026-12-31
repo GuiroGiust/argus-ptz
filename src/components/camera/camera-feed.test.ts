@@ -504,6 +504,53 @@ describe("CameraFeed recovery lifecycle", () => {
       else Reflect.deleteProperty(globalThis, "createImageBitmap");
     }
   });
+
+  it("drops a held hidden frame when a newer visible frame decodes before visibilitychange", async () => {
+    let hiddenFlag = true;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hiddenFlag,
+    });
+    const original = globalThis.createImageBitmap;
+    const tags: number[] = [];
+    const tagged = (tag: number) => {
+      const frame = jpegFrame("cam");
+      frame[frame.length - 1] = tag;
+      return frame;
+    };
+    const createBitmap = vi.fn(async (input: Blob) => {
+      const bytes = new Uint8Array(await input.arrayBuffer());
+      tags.push(bytes[bytes.length - 1]);
+      return { width: 2, height: 2, close: vi.fn() } as unknown as ImageBitmap;
+    });
+    globalThis.createImageBitmap =
+      createBitmap as unknown as typeof createImageBitmap;
+    try {
+      const view = await render({ cameraId: "cam", status: "Streaming" });
+      await act(async () => {
+        h.channels[0].onmessage(tagged(1));
+      });
+      await flush();
+
+      hiddenFlag = false;
+      await act(async () => {
+        h.channels[0].onmessage(tagged(2));
+      });
+      await flush();
+
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await flush();
+
+      expect(tags).toEqual([2]);
+      await view.unmount();
+    } finally {
+      Reflect.deleteProperty(document, "hidden");
+      if (original) globalThis.createImageBitmap = original;
+      else Reflect.deleteProperty(globalThis, "createImageBitmap");
+    }
+  });
 });
 
 describe("CameraFeed video lease ownership", () => {
