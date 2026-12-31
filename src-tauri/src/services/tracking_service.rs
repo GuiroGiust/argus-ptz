@@ -24,6 +24,12 @@ pub struct PersonBoxes {
 struct Pending {
     camera_id: String,
     jpeg: Vec<u8>,
+    generation: u64,
+}
+
+struct StoredBoxes {
+    generation: u64,
+    msg: PersonBoxes,
 }
 
 struct Shared {
@@ -37,6 +43,7 @@ struct Inner {
     provider: String,
     generation: u64,
     enabled: bool,
+    worker_generation: u64,
     worker: Option<JoinHandle<()>>,
     worker_running: Option<Arc<AtomicBool>>,
     sidecar_kill: Option<SidecarKill>,
@@ -45,21 +52,27 @@ struct Inner {
 pub struct TrackingService {
     /// Guards generation, enabled, and the worker handle together.
     inner: Mutex<Inner>,
+    /// Lock-free mirror of `Inner.enabled`. Updated only while holding `inner`.
+    enabled_fast: AtomicBool,
     shared: Arc<Shared>,
-    latest: Arc<Mutex<HashMap<String, PersonBoxes>>>,
+    latest: Arc<Mutex<HashMap<String, StoredBoxes>>>,
     last_error: Mutex<Option<String>>,
     workers_alive: Arc<AtomicUsize>,
+    #[cfg(test)]
+    inner_locks: AtomicUsize,
 }
 
 impl TrackingService {
     pub fn new(resources_dir: PathBuf) -> Self {
         Self {
+            enabled_fast: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 resources_dir,
                 descriptor_id: "default".into(),
                 provider: String::new(),
                 generation: 0,
                 enabled: false,
+                worker_generation: 0,
                 worker: None,
                 worker_running: None,
                 sidecar_kill: None,
@@ -71,6 +84,8 @@ impl TrackingService {
             latest: Arc::new(Mutex::new(HashMap::new())),
             last_error: Mutex::new(None),
             workers_alive: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            inner_locks: AtomicUsize::new(0),
         }
     }
 
@@ -79,7 +94,23 @@ impl TrackingService {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.inner.lock().map(|g| g.enabled).unwrap_or(false)
+        self.enabled_fast.load(Ordering::Acquire)
+    }
+
+    fn lock_inner(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Inner>> {
+        #[cfg(test)]
+        self.inner_locks.fetch_add(1, Ordering::SeqCst);
+        self.inner.lock()
+    }
+
+    fn set_enabled_locked(&self, inner: &mut Inner, enabled: bool) {
+        inner.enabled = enabled;
+        self.enabled_fast.store(enabled, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn inner_lock_count(&self) -> usize {
+        self.inner_locks.load(Ordering::SeqCst)
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -87,16 +118,14 @@ impl TrackingService {
     }
 
     pub fn descriptor_id(&self) -> String {
-        self.inner
-            .lock()
+        self.lock_inner()
             .map(|g| g.descriptor_id.clone())
             .unwrap_or_else(|_| "default".into())
     }
 
     #[cfg(test)]
     pub fn provider(&self) -> String {
-        self.inner
-            .lock()
+        self.lock_inner()
             .map(|g| g.provider.clone())
             .unwrap_or_default()
     }
@@ -108,8 +137,7 @@ impl TrackingService {
 
     #[cfg(test)]
     pub fn worker_present(&self) -> bool {
-        self.inner
-            .lock()
+        self.lock_inner()
             .map(|g| g.worker.is_some())
             .unwrap_or(false)
     }
@@ -120,8 +148,7 @@ impl TrackingService {
         let gen = self.claim_generation()?;
         let resources_dir = {
             let mut inner = self
-                .inner
-                .lock()
+                .lock_inner()
                 .map_err(|e| DetectorError::Inference(e.to_string()))?;
             inner.descriptor_id = descriptor_id.to_string();
             inner.resources_dir.clone()
@@ -178,17 +205,19 @@ impl TrackingService {
     }
 
     pub fn disable(&self) {
-        let (handle, kill) = match self.inner.lock() {
+        let (handle, kill, disabled_gen) = match self.lock_inner() {
             Ok(mut inner) => {
+                let disabled_gen = inner.worker_generation;
                 inner.generation = inner.generation.wrapping_add(1);
-                inner.enabled = false;
+                self.set_enabled_locked(&mut inner, false);
+                inner.worker_generation = 0;
                 inner.provider.clear();
                 if let Some(flag) = inner.worker_running.take() {
                     self.stop_worker_signal(&flag);
                 }
-                (inner.worker.take(), inner.sidecar_kill.take())
+                (inner.worker.take(), inner.sidecar_kill.take(), disabled_gen)
             }
-            Err(_) => (None, None),
+            Err(_) => (None, None, 0),
         };
         // Join outside the lifecycle lock so window close cannot deadlock on the worker.
         if let Some(kill) = kill {
@@ -197,27 +226,34 @@ impl TrackingService {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
-        if let Ok(mut slot) = self.shared.pending.lock() {
-            *slot = None;
-        }
-        while self.try_recv().is_some() {}
+        // A newer enable may have published while this join was in flight.
+        self.clear_generation_state(disabled_gen);
     }
 
     pub fn set_resources_dir(&self, resources_dir: PathBuf) {
-        if let Ok(mut inner) = self.inner.lock() {
+        if let Ok(mut inner) = self.lock_inner() {
             inner.resources_dir = resources_dir;
         }
     }
 
     /// Keep only the newest JPEG. Safe to call from the video path: no decode or inference here.
     pub fn submit_jpeg(&self, camera_id: impl Into<String>, jpeg: Vec<u8>) {
-        if !self.is_enabled() || jpeg.is_empty() {
+        // Tracking-off path: no lifecycle lock and the caller does not need to clone.
+        if !self.enabled_fast.load(Ordering::Acquire) || jpeg.is_empty() {
+            return;
+        }
+        let generation = match self.lock_inner() {
+            Ok(inner) if inner.enabled => inner.worker_generation,
+            _ => return,
+        };
+        if generation == 0 {
             return;
         }
         if let Ok(mut slot) = self.shared.pending.lock() {
             *slot = Some(Pending {
                 camera_id: camera_id.into(),
                 jpeg,
+                generation,
             });
         }
         self.shared.cv.notify_one();
@@ -233,15 +269,48 @@ impl TrackingService {
     }
 
     /// Take the latest person boxes for one camera, if any.
+    #[cfg(test)]
     pub fn try_recv(&self) -> Option<PersonBoxes> {
         let mut map = self.latest.lock().ok()?;
         let key = map.keys().next()?.clone();
-        map.remove(&key)
+        map.remove(&key).map(|stored| stored.msg)
     }
 
     #[cfg(test)]
     pub fn latest_for(&self, camera_id: &str) -> Option<PersonBoxes> {
-        self.latest.lock().ok()?.get(camera_id).cloned()
+        self.latest
+            .lock()
+            .ok()?
+            .get(camera_id)
+            .map(|stored| stored.msg.clone())
+    }
+
+    fn clear_generation_state(&self, generation: u64) {
+        if generation == 0 {
+            return;
+        }
+        if let Ok(mut slot) = self.shared.pending.lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|pending| pending.generation == generation)
+            {
+                *slot = None;
+            }
+        }
+        if let Ok(mut map) = self.latest.lock() {
+            map.retain(|_, stored| {
+                if stored.generation == generation {
+                    tracing::debug!(
+                        camera_id = %stored.msg.camera_id,
+                        box_count = stored.msg.boxes.len(),
+                        "dropping tracking results for disabled generation"
+                    );
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 
     /// Synchronous path used by tests: run the detector once and filter persons.
@@ -269,8 +338,7 @@ impl TrackingService {
 
     fn claim_generation(&self) -> Result<u64, DetectorError> {
         let mut inner = self
-            .inner
-            .lock()
+            .lock_inner()
             .map_err(|e| DetectorError::Inference(e.to_string()))?;
         inner.generation = inner.generation.wrapping_add(1);
         Ok(inner.generation)
@@ -285,8 +353,7 @@ impl TrackingService {
     ) -> Result<String, DetectorError> {
         let stale = {
             let inner = self
-                .inner
-                .lock()
+                .lock_inner()
                 .map_err(|e| DetectorError::Inference(e.to_string()))?;
             inner.generation != gen
         };
@@ -297,14 +364,14 @@ impl TrackingService {
         // Stop the previous worker under the lock, then join outside it.
         let (old_handle, old_kill) = {
             let mut inner = self
-                .inner
-                .lock()
+                .lock_inner()
                 .map_err(|e| DetectorError::Inference(e.to_string()))?;
             if inner.generation != gen {
                 drop(inner);
                 return self.cancel_enable(detector, kill);
             }
-            inner.enabled = false;
+            self.set_enabled_locked(&mut inner, false);
+            inner.worker_generation = 0;
             if let Some(flag) = inner.worker_running.take() {
                 self.stop_worker_signal(&flag);
             }
@@ -318,20 +385,20 @@ impl TrackingService {
         }
 
         let mut inner = self
-            .inner
-            .lock()
+            .lock_inner()
             .map_err(|e| DetectorError::Inference(e.to_string()))?;
         if inner.generation != gen {
             drop(inner);
             return self.cancel_enable(detector, kill);
         }
         let provider = detector.provider_name().to_string();
-        let (handle, flag) = self.spawn_worker(detector, person_ids);
+        let (handle, flag) = self.spawn_worker(detector, person_ids, gen);
         inner.worker = Some(handle);
         inner.worker_running = Some(flag);
+        inner.worker_generation = gen;
         inner.sidecar_kill = kill;
         inner.provider = provider.clone();
-        inner.enabled = true;
+        self.set_enabled_locked(&mut inner, true);
         drop(inner);
         if let Ok(mut err) = self.last_error.lock() {
             *err = None;
@@ -358,6 +425,7 @@ impl TrackingService {
         &self,
         mut detector: Box<dyn Detector>,
         person_ids: Vec<u32>,
+        generation: u64,
     ) -> (JoinHandle<()>, Arc<AtomicBool>) {
         let flag = Arc::new(AtomicBool::new(true));
         if let Ok(mut slot) = self.shared.pending.lock() {
@@ -408,7 +476,7 @@ impl TrackingService {
                             "tracking person boxes"
                         );
                         if let Ok(mut map) = latest.lock() {
-                            map.insert(msg.camera_id.clone(), msg);
+                            map.insert(msg.camera_id.clone(), StoredBoxes { generation, msg });
                         }
                     }
                     Err(e) => {
@@ -740,6 +808,92 @@ mod tests {
             svc.disable();
             assert_enabled_matches_worker(&svc);
         });
+    }
+
+    #[test]
+    fn tracking_off_path_does_not_lock_inner() {
+        let svc = TrackingService::new(PathBuf::from("."));
+        let before = svc.inner_lock_count();
+        assert!(!svc.is_enabled());
+        svc.submit_jpeg("cam-1", vec![1, 2, 3, 4]);
+        assert_eq!(
+            svc.inner_lock_count(),
+            before,
+            "tracking-off submit must not lock inner"
+        );
+    }
+
+    struct GateDetect {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl Detector for GateDetect {
+        fn detect(&mut self, _frame: &Frame) -> Result<Vec<Detection>, DetectorError> {
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(Vec::new())
+        }
+        fn provider_name(&self) -> &str {
+            "gate"
+        }
+    }
+
+    #[test]
+    fn delayed_disable_keeps_newer_enable_results() {
+        let svc = Arc::new(TrackingService::new(PathBuf::from(".")));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        svc.enable_with_detector(
+            Box::new(GateDetect {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            vec![0],
+        )
+        .unwrap();
+        svc.submit_frame("cam-old", Frame::solid(8, 8, [1, 2, 3]));
+        for _ in 0..80 {
+            if entered.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "worker should be inside detect"
+        );
+
+        let disable_svc = Arc::clone(&svc);
+        let disable = thread::spawn(move || disable_svc.disable());
+        for _ in 0..80 {
+            if !svc.is_enabled() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !svc.is_enabled(),
+            "disable should clear enabled before join finishes"
+        );
+
+        let expected = vec![person(0.2, 0.3, 0.4, 0.5)];
+        svc.enable_with_detector(mock_tracking_detector(expected.clone()), vec![0])
+            .unwrap();
+        svc.submit_frame("cam-new", Frame::solid(8, 8, [4, 5, 6]));
+        wait_latest(&svc, "cam-new");
+
+        release.store(true, Ordering::SeqCst);
+        disable.join().unwrap();
+
+        assert!(svc.is_enabled());
+        let kept = svc
+            .latest_for("cam-new")
+            .expect("delayed disable must keep the newer enable's results");
+        assert_eq!(kept.detections, expected);
+        svc.disable();
     }
 
     #[test]
