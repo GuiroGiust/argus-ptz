@@ -1614,4 +1614,62 @@ describe("CAMERA_UPDATED event handler", () => {
       [id, "Updated"],
     ]);
   });
+
+  it("ignores a late CAMERA_SELECTED for a removed camera and keeps the active camera unchanged", async () => {
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", is_active: true }));
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-2" }));
+    useCameraStore.getState().removeCameraLocal("cam-1");
+    useCameraStore.getState().applyActiveCameraId("cam-2");
+    h.invoke.mockResolvedValue(undefined);
+
+    emit(EVENTS.CAMERA_SELECTED, "cam-1");
+    await settleSpawnedConnect();
+
+    const state = useCameraStore.getState();
+    expect(state.activeCameraId).toBe("cam-2");
+    expect(state.cameras.find((item) => item.id === "cam-2")?.is_active).toBe(true);
+    expect(state.cameras.some((item) => item.id === "cam-1")).toBe(false);
+  });
+
+  it("applies a normal select of a present camera and updates is_active", () => {
+    useCameraStore.setState({
+      cameras: [camera({ id: "cam-1", is_active: true }), camera({ id: "cam-2" })],
+      activeCameraId: "cam-1",
+    });
+
+    useCameraStore.getState().applyActiveCameraId("cam-2");
+
+    const state = useCameraStore.getState();
+    expect(state.activeCameraId).toBe("cam-2");
+    expect(state.cameras.find((item) => item.id === "cam-1")?.is_active).toBe(false);
+    expect(state.cameras.find((item) => item.id === "cam-2")?.is_active).toBe(true);
+  });
+
+  it("applies select of an unknown, non-tombstoned id before camera load", () => {
+    useCameraStore.setState({ cameras: [], activeCameraId: null });
+
+    useCameraStore.getState().applyActiveCameraId("cam-preload");
+
+    const state = useCameraStore.getState();
+    expect(state.activeCameraId).toBe("cam-preload");
+    expect(state.cameras).toEqual([]);
+  });
+
+  it("keeps a failed re-add tombstoned so a later CAMERA_ADDED echo is ignored", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const draft = camera({ id: "cam-1", source_name: "Draft" });
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "First" }));
+    useCameraStore.getState().removeCameraLocal("cam-1");
+    h.invoke.mockRejectedValue(dto);
+
+    const result = await useCameraStore.getState().addCamera(draft);
+
+    expect(result).toBeNull();
+    expect(useCameraStore.getState().cameras).toEqual([]);
+
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "Late echo" }));
+
+    expect(useCameraStore.getState().cameras).toEqual([]);
+    errorSpy.mockRestore();
+  });
 });
