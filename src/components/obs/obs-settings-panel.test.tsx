@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-import { useCameraStore } from "../../stores/camera-store";
+import { resetCameraStoreModuleStateForTests, useCameraStore } from "../../stores/camera-store";
 import { ObsSettingsPanel } from "./obs-settings-panel";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -39,6 +39,7 @@ function field(name: string): HTMLInputElement {
 }
 
 function resetCameraStore() {
+  resetCameraStoreModuleStateForTests();
   useCameraStore.setState({
     cameras: [],
     activeCameraId: null,

@@ -61,6 +61,17 @@ let fetchInFlightCount = 0;
 /** Bumped per selectActiveCamera call; only the latest select may report its failure. */
 let selectRequestSeq = 0;
 
+/** Test-only: clear leaked in-flight/tombstone/event-tracker module state between tests. */
+export function resetCameraStoreModuleStateForTests(): void {
+  connectInFlight.clear();
+  removedWhileAddInFlight.clear();
+  removedCameraIds.clear();
+  eventTrackers.clear();
+  addInFlightCount = 0;
+  fetchInFlightCount = 0;
+  // Monotonic counters/tokens stay as-is so a stale promise from an earlier test can never match a reset value.
+}
+
 function plainCamera(source: CameraSource): CameraSource {
   return JSON.parse(JSON.stringify(source)) as CameraSource;
 }
