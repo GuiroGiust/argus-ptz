@@ -1515,12 +1515,29 @@ describe("CAMERA_UPDATED event handler", () => {
     expect(h.invoke).not.toHaveBeenCalledWith("update_camera", expect.anything());
   });
 
-  it("re-adds a removed camera on CAMERA_ADDED and applies subsequent CAMERA_UPDATED", () => {
+  it("ignores a late CAMERA_ADDED echo after remove and keeps camera absent", () => {
     emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "First" }));
     useCameraStore.getState().removeCameraLocal("cam-1");
     expect(useCameraStore.getState().cameras).toEqual([]);
 
-    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "Second", status: "Connected" }));
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "Late event" }));
+    expect(useCameraStore.getState().cameras).toEqual([]);
+
+    useCameraStore.getState().applyCameraAdded(camera({ id: "cam-1", source_name: "Late echo" }));
+    expect(useCameraStore.getState().cameras).toEqual([]);
+  });
+
+  it("re-adds a removed camera via user addCamera and applies subsequent CAMERA_UPDATED", async () => {
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "First" }));
+    useCameraStore.getState().removeCameraLocal("cam-1");
+    expect(useCameraStore.getState().cameras).toEqual([]);
+
+    const readded = camera({ id: "cam-1", source_name: "Second", status: "Connected" });
+    h.invoke.mockResolvedValue(readded);
+    const result = await useCameraStore.getState().addCamera(camera({ id: "cam-1", source_name: "Draft" }));
+
+    expect(h.invoke).toHaveBeenCalledWith("add_camera", { source: camera({ id: "cam-1", source_name: "Draft" }) });
+    expect(result).toEqual(readded);
     expect(useCameraStore.getState().cameras.map((item) => item.source_name)).toEqual(["Second"]);
 
     emit(EVENTS.CAMERA_UPDATED, camera({ id: "cam-1", source_name: "Third", status: "Disconnected" }));
@@ -1529,6 +1546,43 @@ describe("CAMERA_UPDATED event handler", () => {
     expect(state.cameras).toHaveLength(1);
     expect(state.cameras[0]?.source_name).toBe("Third");
     expect(state.cameras[0]?.status).toBe("Connected");
+  });
+
+  it("keeps a user re-add present when a late CAMERA_ADDED echo arrives before the add reply", async () => {
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "First" }));
+    useCameraStore.getState().removeCameraLocal("cam-1");
+    expect(useCameraStore.getState().cameras).toEqual([]);
+
+    const created = camera({ id: "cam-1", source_name: "Readded" });
+    let resolveAdd!: (value: CameraSource) => void;
+    const gate = new Promise<CameraSource>((resolve) => {
+      resolveAdd = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "add_camera") return gate;
+      return Promise.reject(new Error(`unexpected invoke ${cmd}`));
+    });
+
+    const pending = useCameraStore.getState().addCamera(camera({ id: "cam-1", source_name: "Draft" }));
+    await Promise.resolve();
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-1", source_name: "Late echo" }));
+    expect(useCameraStore.getState().cameras.map((item) => item.id)).toEqual(["cam-1"]);
+
+    resolveAdd(created);
+    const result = await pending;
+
+    expect(result).toEqual(created);
+    const state = useCameraStore.getState();
+    expect(state.cameras).toHaveLength(1);
+    expect(state.cameras[0]).toMatchObject({ id: "cam-1", source_name: "Readded" });
+  });
+
+  it("inserts a new CAMERA_ADDED id", () => {
+    emit(EVENTS.CAMERA_ADDED, camera({ id: "cam-new", source_name: "New cam" }));
+
+    expect(useCameraStore.getState().cameras.map((item) => [item.id, item.source_name])).toEqual([
+      ["cam-new", "New cam"],
+    ]);
   });
 
   it("inserts a CAMERA_UPDATED for an unknown camera before any load", () => {

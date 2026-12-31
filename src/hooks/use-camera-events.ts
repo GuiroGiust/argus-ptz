@@ -52,7 +52,7 @@ export function useCameraEvents({ probeControl = true }: { probeControl?: boolea
 
   useTauriEvent<CameraSource>(EVENTS.CAMERA_ADDED, (source) => {
     if (!source?.id) return;
-    useCameraStore.getState().upsertCamera(source);
+    useCameraStore.getState().applyCameraAdded(source);
   });
 
   useTauriEvent<CameraSource>(EVENTS.CAMERA_UPDATED, (source) => {
